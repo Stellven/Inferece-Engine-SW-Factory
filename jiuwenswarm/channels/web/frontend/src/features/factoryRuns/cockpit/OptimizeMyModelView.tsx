@@ -215,8 +215,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     [activeCampaign, blockerMessage],
   );
   const bestResult = useMemo(
-    () => extractBestSimpleResult(snapshot, plan.targetProfile, plan.modelLabel || plan.modelId),
-    [snapshot, plan.targetProfile, plan.modelLabel, plan.modelId],
+    () => extractBestSimpleResult(snapshot, plan.targetProfile, [plan.modelId, plan.modelLabel]),
+    [snapshot, plan.targetProfile, plan.modelId, plan.modelLabel],
   );
   const recentImprovements = useMemo(
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),

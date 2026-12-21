@@ -447,22 +447,42 @@ function honestWaveModelLabel(raw: string | null | undefined): string {
   return trimmed;
 }
 
+function matchesSelectedModelTokens(waveModelRaw: string | null | undefined, selectedTokens: string[]): boolean {
+  const waveModel = (waveModelRaw ?? '').trim();
+  if (!waveModel || waveModel.toLowerCase() === 'unknown') return false;
+  const waveToken = normalizeModelToken(waveModel);
+  if (!waveToken) return false;
+  return selectedTokens.some((tok) => {
+    if (tok === waveToken) return true;
+    // Allow vendor-prefixed display labels (e.g. "IBM Granite-4.0-H-Tiny" vs "Granite-4.0-H-Tiny")
+    if (waveToken.length >= 4 && tok.endsWith(waveToken)) return true;
+    if (tok.length >= 4 && waveToken.endsWith(tok)) return true;
+    return false;
+  });
+}
+
 export function extractBestSimpleResult(
   snapshot: CockpitSnapshot | null,
   targetProfile: HardwareProfileId,
-  selectedModel?: string | null,
+  selectedModel?: string | readonly (string | null | undefined)[] | null,
 ): SimpleOptimizationResult | null {
   const waves = snapshot?.cdr_waves?.waves ?? [];
-  const selectedToken = normalizeModelToken(selectedModel);
+  const rawSelected = Array.isArray(selectedModel)
+    ? selectedModel
+    : selectedModel !== undefined && selectedModel !== null
+      ? [selectedModel]
+      : [];
+  const hasSelection = rawSelected.some((v) => typeof v === 'string' && v.trim().length > 0);
+  const selectedTokens = rawSelected
+    .map((v) => normalizeModelToken(v))
+    .filter((tok) => tok.length > 0 && tok !== 'unknown' && tok !== 'unavailable');
+  if (hasSelection && selectedTokens.length === 0) return null;
+
   const scoped = waves.filter((w) => {
     if (w.target_profile !== targetProfile) return false;
     if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) return false;
     if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) return false;
-    if (selectedToken) {
-      const waveModel = (w.model ?? '').trim();
-      if (!waveModel || waveModel.toLowerCase() === 'unknown') return false;
-      if (normalizeModelToken(waveModel) !== selectedToken) return false;
-    }
+    if (hasSelection && !matchesSelectedModelTokens(w.model, selectedTokens)) return false;
     return true;
   });
   if (scoped.length === 0) return null;

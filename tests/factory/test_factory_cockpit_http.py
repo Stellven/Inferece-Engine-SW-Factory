@@ -1993,9 +1993,15 @@ def test_continuous_runs_does_not_hijack_quant_or_kv_fields_into_fresh_bluezone(
     normal_start.assert_called_once_with(payload)
     fresh_start.assert_not_called()
 
-    # Fresh-Bluezone route still enforces _check_fresh_operator (denied without operator auth)
+    # Fresh-Bluezone route still enforces _check_fresh_operator (denied without operator auth or bad Origin)
     denied = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers=ok_origin)
     assert denied.status_code == 403
+    bad_origin = client.post(
+        FRESH_BLUEZONE_ROUTE,
+        json=payload,
+        headers={'Origin': 'https://evil.example', 'X-Test-Operator': '1'},
+    )
+    assert bad_origin.status_code == 403
     fresh_start.assert_not_called()
 
     allowed = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers={**ok_origin, 'X-Test-Operator': '1'})

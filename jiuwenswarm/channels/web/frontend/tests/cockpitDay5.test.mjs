@@ -1149,11 +1149,34 @@ test('issue #510 (T4): simple results require explicit parity+stage1 proof and n
   assert.equal(recent[2].modelLabel, 'Unlabeled model');
   assert.equal(recent[2].parityVerified, false);
 
-  // Selected-model scoping prevents showing another model's wave
+  // Selected-model scoping prevents showing another model's wave, while matching catalog ID + vendor-prefixed label
   const scopedNone = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'IBM Granite-4.0-H-Tiny');
   assert.equal(scopedNone, null);
-  const scopedLfm = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'unknown'), null);
+  assert.equal(extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', '///'), null);
+  const scopedLfm = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', ['model/lfm2.5-24b-a2b', 'LiquidAI LFM2.5-24B-A2B']);
   assert.ok(scopedLfm);
   assert.equal(scopedLfm.modelLabel, 'LiquidAI LFM2.5-24B-A2B');
   assert.equal(scopedLfm.parityVerified, false);
+
+  const vendorPrefixedSnap = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-granite-short',
+          target_profile: 'bluezone-sm89',
+          model: 'Granite-4.0-H-Tiny',
+          stock_baseline_decode: 295.0,
+          best_decode_tok_s: 586.0,
+          best_speedup_x: 1.99,
+          best_candidate_id: 'cand-g1',
+          candidates: [{ id: 'cand-g1', decode_tok_s: 586.0, parity: true, stage1: true }],
+        },
+      ],
+    },
+  };
+  const matchedGranite = extractBestSimpleResult(vendorPrefixedSnap, 'bluezone-sm89', ['model/granite-4.0-h-tiny', 'IBM Granite-4.0-H-Tiny']);
+  assert.ok(matchedGranite);
+  assert.equal(matchedGranite.afterTokS, 586.0);
+  assert.equal(matchedGranite.parityVerified, true);
 });

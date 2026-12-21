@@ -508,7 +508,7 @@ export interface ContinuousRunIteration {
 }
 
 const attemptStatuses = [
-  'running', 'awaiting_lifecycle', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete',
+  'running', 'awaiting_lifecycle', 'paused', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete',
 ] as const;
 const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab_queued', 'lab', 'worker'] as const;
 
@@ -555,7 +555,26 @@ export interface ModelBridgeDiagnostic {
   raw_error?: string;
 }
 
+export interface FreshPausePreview {
+  previous_receipt_id?: string;
+  previous_release_id?: string;
+  node_id?: string;
+  dispatch_digest?: string;
+  correction_sha256?: string;
+  prepared_sha256?: string;
+  campaign_id: string;
+  wave_id: string;
+  iteration: number;
+  attempt_id: string;
+  task_id: string;
+  pause_id: string;
+  checkpoint: string;
+}
+
 export interface ContinuousRunCampaign {
+  factory_pause?: { schema: string; task_id: string; pause_id: string };
+  recovery_receipt?: { receipt_id: string; release_id: string };
+  follow_up_receipt?: { release_id: string };
   schema: string;
   campaign_id: string;
   submitted_by?: string | null;
@@ -1394,6 +1413,22 @@ export interface RegisterModelPayload {
 }
 
 export const cockpitApi = {
+  previewFreshPause(campaignId: string, followUp = false) {
+    return fetchJson<FreshPausePreview>('/api/factory/cockpit/campaign-recovery', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: followUp ? 'preview_follow_up' : 'preview', campaign_id: campaignId }),
+    });
+  },
+
+  resumeFreshPause(confirmation: FreshPausePreview, followUp = false) {
+    return fetchJson<{ release_id: string }>('/api/factory/cockpit/campaign-recovery', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: followUp ? 'resume_follow_up' : 'resume', confirmation }),
+    });
+  },
+
   getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
     return fetchJson<unknown>('/api/factory/cockpit/snapshot', { signal }).then(validateSnapshot);
   },

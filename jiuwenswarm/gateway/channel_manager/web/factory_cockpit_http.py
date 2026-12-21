@@ -858,6 +858,22 @@ def attach_cockpit_routes(
             return await call(resolved_service.start_fresh_bluezone, payload)
         return await call(resolved_service.start_continuous_run, payload)
 
+    @app.post(PREFIX + '/campaign-recovery')
+    async def cockpit_campaign_recovery(request: Request):
+        from jiuwenswarm.factory.store import FactoryError
+        import sqlite3
+
+        _check_fresh_operator(request)
+        if (not request.headers.get('origin')
+                or request.headers.get('content-type', '').split(';', 1)[0].strip() != 'application/json'):
+            raise HTTPException(403, 'Recovery requires an authenticated same-origin JSON request')
+        payload = await _read_optional_json(request, max_bytes=2048)
+        try:
+            result = await asyncio.to_thread(resolved_service.continuous_controller.recover_fresh, payload)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError, FactoryError, sqlite3.Error):
+            raise HTTPException(409, 'Factory pause unavailable, changed or already claimed. Refresh before retrying.') from None
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
     @app.post(FRESH_BLUEZONE_ROUTE)
     async def cockpit_fresh_bluezone_start(request: Request):
         _check_fresh_operator(request)

@@ -763,6 +763,19 @@ test('issue #488 shows a GPU wait and reports incomplete delivery counts', () =>
   assert.match(queued.detail, /Waiting for an available run slot/);
 });
 
+test('paused Factory campaigns cannot offer Stop After Round even when the last phase is running', () => {
+  const paused = deriveSimpleProgressState({
+    status: 'paused',
+    phase: 'running',
+    wave_attempts: [{ stage: 'factory', status: 'paused' }],
+  });
+  assert.equal(paused.stage, 'paused');
+  assert.equal(paused.isRunning, false);
+  assert.match(paused.headline, /paused/i);
+  assert.match(paused.detail, /Intent/);
+  assert.equal(paused.errorMessage, null);
+});
+
 test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, clarification, progress, and results', () => {
   assert.equal(optimizeHref(), '#factory/optimize');
   assert.deepEqual(readFactoryEntry('#factory/optimize'), { view: 'optimize' });

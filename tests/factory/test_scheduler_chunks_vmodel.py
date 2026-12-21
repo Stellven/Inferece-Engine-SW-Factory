@@ -811,6 +811,25 @@ def test_chunk4_combine_cdr_cxdr_with_quant_and_memory_options_for_nova_14b_moe(
     assert effective_gate_policy(exact_combo) == 'bit_exact'
 
 
+def test_source_read_prerequisites_survive_paging_without_granting_writes():
+    from jiuwenswarm.factory.agent_runtime import _scheduler_model_brief
+    from jiuwenswarm.factory.scheduler_brief import _fit, _source_access
+
+    task = dict(constraints=dict(local_commits=True), allowed_effects=['workspace.write', 'workspace.read', 'process.exec'])
+    node = dict(kind='inspect', authority_ceiling=dict(workspace='read', effects=['workspace.read', 'process.exec']))
+    catalog = {'factory.source_workbench': dict(capabilities=['inspect', 'read', 'edit'],
+                                              capability_roles=dict(inspect='actor', read='actor', edit='actor'))}
+    access = _source_access(task, node, catalog, False)
+    brief = _fit(dict(draft_final=node, source_access=access, extra='x' * 9000), 7800)
+    packet = _scheduler_model_brief({'outputs': {'brief': brief}}, 'r')['brief']
+    assert packet['source_access']['node_source_reads'] == ['inspect', 'read']
+    assert packet['draft_final']['authority_ceiling']['workspace'] == 'read'
+    task['allowed_effects'].remove('workspace.write')
+    assert not _source_access(task, node, catalog, False)['node_source_reads']
+    node['work'] = dict(eligible_ccs=['factory.engine_inspector'])
+    assert _source_access(task, node, catalog, False) is None
+
+
 def test_binding_only_granite_preserves_planner_text_in_preview_and_admission(store, tmp_path, monkeypatch):
     tid = 'granite-replay'
     criterion = ('[description_status] Engine ontology description is stale (stored description is at 9048bad8, '

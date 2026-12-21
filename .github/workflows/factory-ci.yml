@@ -25,6 +25,7 @@ jobs:
         run: |
           PYTHONPATH=. pytest -o addopts="" -q \
             tests/factory/test_scheduler_chunks_vmodel.py::test_binding_only_granite_preserves_planner_text_in_preview_and_admission \
+            tests/factory/test_scheduler_chunks_vmodel.py::test_source_read_prerequisites_survive_paging_without_granting_writes \
             tests/factory/test_variant_matrix.py \
             tests/factory/test_declarative_cdr_waves.py \
             tests/factory/test_cdr_traits_and_scheduler_ccs.py \

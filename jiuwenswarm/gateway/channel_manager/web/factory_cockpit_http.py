@@ -51,6 +51,7 @@ from jiuwenswarm.factory.cockpit_slots import (
 )
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
     MAX_BODY,
+    _is_loopback_host,
     check_origin,
 )
 
@@ -74,6 +75,58 @@ def _check_fresh_operator(request: Request):
             same = False
         if not same:
             raise HTTPException(403, 'Fresh Bluezone launch requires the Cockpit origin')
+
+
+def _origin_host_is_non_loopback(request: Request) -> bool:
+    origin = request.headers.get('origin')
+    if not origin:
+        return False
+    try:
+        parsed = urlsplit(origin)
+        host = parsed.hostname
+    except ValueError:
+        return True
+    return not _is_loopback_host(host)
+
+
+def _forwarded_host_is_non_loopback(request: Request) -> bool:
+    raw_xfh = request.headers.get('x-forwarded-host') or ''
+    for item in raw_xfh.split(','):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        try:
+            parsed = urlsplit(f'http://{candidate}')
+            host = parsed.hostname
+        except ValueError:
+            return True
+        if not _is_loopback_host(host):
+            return True
+    return False
+
+
+def _check_model_provider_operator(request: Request) -> None:
+    """Require operator auth on mutating ``/model-providers/*`` routes when non-loopback or auth is configured."""
+    if getattr(request.state, 'cockpit_operator_authenticated', False):
+        check_origin(request)
+        return
+    app_state = getattr(getattr(request, 'app', None), 'state', None)
+    auth_configured = bool(
+        getattr(app_state, 'cockpit_auth_required', False)
+        or getattr(app_state, 'cockpit_non_loopback', False)
+        or (os.environ.get('COCKPIT_OPERATOR_TOKEN') or '').strip()
+        or (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or '').strip()
+    )
+    client_host = (request.client.host if request.client else '') or ''
+    non_loopback_request = (
+        not _is_loopback_host(request.url.hostname)
+        or (bool(client_host) and not _is_loopback_host(client_host))
+        or _origin_host_is_non_loopback(request)
+        or _forwarded_host_is_non_loopback(request)
+    )
+    if auth_configured or non_loopback_request:
+        raise HTTPException(403, 'Model provider changes require an authenticated operator Cockpit.')
+    check_origin(request)
 
 
 async def _read_optional_json(request: Request, *, max_bytes: int = MAX_BODY) -> dict[str, Any]:
@@ -192,7 +245,10 @@ class FactoryCockpitService:
         from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
 
         code = str(payload.get('code') or payload.get('callback_url') or '').strip()
-        attempt_id = str(payload.get('login_attempt_id') or '').strip() or None
+        raw_attempt_id = payload.get('login_attempt_id')
+        attempt_id = raw_attempt_id.strip() if isinstance(raw_attempt_id, str) else ''
+        if not attempt_id:
+            raise HTTPException(400, 'login_attempt_id is required.')
         if not code:
             raise HTTPException(400, 'Authorization code or callback URL is required.')
         try:
@@ -940,41 +996,41 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/model-providers/routing')
     async def cockpit_model_providers_routing(request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         payload = await _read_optional_json(request, max_bytes=8192)
         return await resolved_service.model_providers_save_routing(payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/login')
     async def cockpit_model_provider_login(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         return await resolved_service.model_provider_login(provider)
 
     @app.post(PREFIX + '/model-providers/{provider}/complete')
     async def cockpit_model_provider_complete(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_complete_login(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/cancel')
     async def cockpit_model_provider_cancel(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_cancel_login(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/logout')
     async def cockpit_model_provider_logout(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         return await resolved_service.model_provider_logout(provider)
 
     @app.post(PREFIX + '/model-providers/{provider}/api-key')
     async def cockpit_model_provider_api_key(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_set_api_key(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/test')
     async def cockpit_model_provider_test(provider: str, request: Request):
-        check_origin(request)
+        _check_model_provider_operator(request)
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_test(provider, payload)
 

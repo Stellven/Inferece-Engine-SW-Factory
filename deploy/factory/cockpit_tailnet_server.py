@@ -23,6 +23,7 @@ from base64 import b64encode
 from contextlib import asynccontextmanager
 import http.client
 import hmac
+import ipaddress
 import logging
 import mimetypes
 import os
@@ -108,6 +109,22 @@ def _proxy_get(conn: http.client.HTTPConnection, path_with_query: str, headers: 
     return _proxy_request(conn, 'GET', path_with_query, headers)
 
 
+def _is_loopback_bind_host(host: str | None) -> bool:
+    """Return True only for explicit loopback bind hosts (127.0.0.0/8, ::1, localhost)."""
+    if not host:
+        return False
+    cleaned = host.strip().strip('[]').lower()
+    if cleaned == 'localhost':
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def default_dist_dir() -> Path:
     repo_root = Path(__file__).resolve().parents[2]
     return repo_root / 'jiuwenswarm' / 'channels' / 'web' / 'frontend' / 'dist'
@@ -146,6 +163,7 @@ def _collect_extra_store_dirs(
 
 def create_cockpit_app(
     *,
+    host: str = '127.0.0.1',
     dist_dir: Path | None = None,
     studio_socket: Path | None = None,
     studio_url: str | None = None,
@@ -179,6 +197,14 @@ def create_cockpit_app(
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
+    is_loopback_host = _is_loopback_bind_host(host)
+    has_operator_auth = bool(expected_auth is not None or session_operator or release_gate)
+    if not read_only and not is_loopback_host and not has_operator_auth:
+        raise ValueError(
+            f'Refusing writable Cockpit server on non-loopback host {host!r} without operator authentication '
+            '(configure COCKPIT_OPERATOR_TOKEN_FILE / COCKPIT_OPERATOR_TOKEN, enable session_operator, '
+            'or run with --read-only).'
+        )
     thin_remote_proxy = bool(remote_cockpit_proxy and studio)
     wave_executor = None if (read_only or thin_remote_proxy) else WaveExecutor()
 
@@ -206,6 +232,9 @@ def create_cockpit_app(
                 wave_executor.close()
 
     app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit', lifespan=lifespan)
+    app.state.cockpit_bind_host = host
+    app.state.cockpit_non_loopback = not is_loopback_host
+    app.state.cockpit_auth_required = bool((not is_loopback_host) or has_operator_auth)
 
     if read_only:
         @app.middleware('http')
@@ -440,17 +469,21 @@ def main() -> None:
         if (args.host, args.port) != ('127.0.0.1', RELEASE_PORT):
             raise SystemExit(f'Release Cockpit requires loopback 127.0.0.1:{RELEASE_PORT}')
     extra_store_list = [Path(p) for p in args.extra_stores.split(os.pathsep) if p.strip()] if args.extra_stores else []
-    app = create_cockpit_app(
-        dist_dir=Path(args.dist) if args.dist else None,
-        studio_socket=Path(args.studio_socket) if args.studio_socket else None,
-        studio_url=args.studio_url or None,
-        lab_url=args.lab_url or None,
-        rsi_url=args.rsi_url or None,
-        rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
-        extra_stores=extra_store_list,
-        read_only=not args.allow_writes,
-        release_gate=args.release_gate,
-    )
+    try:
+        app = create_cockpit_app(
+            host=args.host,
+            dist_dir=Path(args.dist) if args.dist else None,
+            studio_socket=Path(args.studio_socket) if args.studio_socket else None,
+            studio_url=args.studio_url or None,
+            lab_url=args.lab_url or None,
+            rsi_url=args.rsi_url or None,
+            rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
+            extra_stores=extra_store_list,
+            read_only=not args.allow_writes,
+            release_gate=args.release_gate,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)
 
 

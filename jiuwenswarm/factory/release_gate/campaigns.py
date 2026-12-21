@@ -1,7 +1,7 @@
 """Release persistence around the existing Cockpit continuous-run controller."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 from pathlib import Path
 
@@ -44,7 +44,14 @@ class ReleaseCampaigns:
         campaign = read_object(path)
         if campaign['status'] in ACTIVE:
             try:
-                with self.claim(), lease(self.wave_root / '.gui-wave.lock'):
+                wave_id = campaign.get('wave_id')
+                if not wave_id and isinstance(campaign.get('campaign_id'), str) and campaign['campaign_id']:
+                    wave_id = f"gui-wave-{campaign['campaign_id']}-iter1"
+                with ExitStack() as stack:
+                    stack.enter_context(self.claim())
+                    stack.enter_context(lease(self.wave_root / '.gui-wave.lock'))
+                    if isinstance(wave_id, str) and wave_id and '/' not in wave_id and '\\' not in wave_id and '..' not in wave_id:
+                        stack.enter_context(lease(self.wave_root / f'.gui-wave-{wave_id}.lock'))
                     campaign = read_object(path)
                     if campaign['status'] in ACTIVE:
                         campaign.update(status='failed', release_error='campaign_interrupted',

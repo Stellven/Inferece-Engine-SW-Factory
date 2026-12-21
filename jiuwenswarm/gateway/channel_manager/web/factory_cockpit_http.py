@@ -80,6 +80,7 @@ def _check_fresh_operator(request: Request):
 _INPUT_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
 _MAX_API_KEY_LENGTH = 2048
 _MAX_AUTH_CODE_LENGTH = 4096
+_MAX_LOGIN_ATTEMPT_ID_LENGTH = 128
 
 
 def _safe_error_detail(exc: BaseException, *, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -208,6 +209,12 @@ class FactoryCockpitService:
             raise HTTPException(400, 'Authorization code or callback URL is invalid.')
         code = (raw_code or '').strip()
         raw_attempt_id = payload.get('login_attempt_id')
+        if raw_attempt_id is not None and not isinstance(raw_attempt_id, str):
+            raise HTTPException(400, 'login_attempt_id must be a string.')
+        if isinstance(raw_attempt_id, str) and (
+            _INPUT_CTRL_RE.search(raw_attempt_id) or len(raw_attempt_id) > _MAX_LOGIN_ATTEMPT_ID_LENGTH
+        ):
+            raise HTTPException(400, 'login_attempt_id is invalid.')
         attempt_id = raw_attempt_id.strip() if isinstance(raw_attempt_id, str) else ''
         if not attempt_id:
             raise HTTPException(400, 'login_attempt_id is required.')
@@ -228,6 +235,10 @@ class FactoryCockpitService:
         raw_attempt_id = payload.get('login_attempt_id')
         if raw_attempt_id is not None and not isinstance(raw_attempt_id, str):
             raise HTTPException(400, 'login_attempt_id must be a string.')
+        if isinstance(raw_attempt_id, str) and (
+            _INPUT_CTRL_RE.search(raw_attempt_id) or len(raw_attempt_id) > _MAX_LOGIN_ATTEMPT_ID_LENGTH
+        ):
+            raise HTTPException(400, 'login_attempt_id is invalid.')
         attempt_id = raw_attempt_id.strip() if isinstance(raw_attempt_id, str) else ''
         try:
             res = await self._get_model_pool().cancel_login(provider, login_attempt_id=attempt_id or None)

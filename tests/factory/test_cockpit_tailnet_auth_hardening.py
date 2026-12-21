@@ -597,3 +597,141 @@ def test_authenticated_operator_with_cross_site_fetch_rejected(
         headers={'Origin': 'http://100.95.174.50:19210', 'Sec-Fetch-Site': 'cross-site'},
     )
     assert r.status_code == 403
+
+
+def test_release_gate_auth_propagates_only_after_scope_and_ownership_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release-mode POSTs pass require_operator_auth iff token, route, and campaign ownership pass."""
+    import json
+    from jiuwenswarm.factory.release_gate import http as release_http
+    from jiuwenswarm.factory.release_gate.contract import CAP, MODEL, RUNS, TARGET, campaign_id, prompt
+
+    sha = 'a' * 40
+    other_sha = 'b' * 40
+    owned_cid = campaign_id(sha)
+    other_cid = campaign_id(other_sha)
+    token = 'release-gate-test-token-123'
+    stub_dep = {'executor_sha': sha, 'dist_sha256': '0' * 64}
+
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'release-runs'))
+    monkeypatch.setenv('COCKPIT_RELEASE_TOKEN', token)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.setattr(release_http, 'deployment', lambda _dist: dict(stub_dep))
+    monkeypatch.setattr(release_http, 'admission', lambda _sha, _dist: {'m2_sha': _sha, **stub_dep, **release_http.workload()})
+
+    app = create_cockpit_app(
+        host='100.95.174.50',
+        dist_dir=tmp_path,
+        lab_url='',
+        rsi_url='',
+        read_only=False,
+        release_gate=True,
+    )
+    assert app.state.cockpit_auth_required is True
+    svc = app.state.factory_cockpit_service
+    launched: list[dict[str, Any]] = []
+    stopped: list[str] = []
+
+    def _stub_start(payload: dict[str, Any], release_gate=None) -> dict[str, Any]:
+        assert isinstance(release_gate, dict) and release_gate.get('m2_sha') == sha
+        launched.append(dict(payload))
+        return {'campaign_id': owned_cid, 'status': 'running'}
+
+    def _stub_stop(cid: str) -> dict[str, Any]:
+        stopped.append(cid)
+        return {'campaign_id': cid, 'status': 'stopping_after_current'}
+
+    monkeypatch.setattr(svc, 'start_continuous_run', _stub_start)
+    monkeypatch.setattr(svc, 'stop_continuous_run_after_current', _stub_stop)
+
+    # Write owned active campaign record into the release store so stop-after-current ownership passes.
+    store = svc.continuous_controller.release_campaigns
+    store.path(sha).parent.mkdir(parents=True, exist_ok=True)
+    store.path(sha).write_text(
+        json.dumps({'campaign_id': owned_cid, 'status': 'running'}),
+        encoding='utf-8',
+    )
+
+    client = TestClient(app, base_url='http://100.95.174.50:19444')
+    same_origin = {'Origin': 'http://100.95.174.50:19444'}
+    valid_headers = {
+        **same_origin,
+        'X-Bluezone-Release-Token': token,
+        'X-Bluezone-Release-Sha': sha,
+    }
+    valid_release_payload = {
+        'prompt': prompt(),
+        'target_profile': TARGET,
+        'iterations_k': 1,
+        'deliveries_per_run': CAP,
+        'dimension_shape': '4x1x4',
+        'weight_quant': MODEL['quant'],
+        'kv_cache': MODEL['kv']['k'],
+        'carry_over_best': False,
+    }
+
+    # 1) Invalid release token -> 401
+    r_bad_tok = client.post(
+        RUNS,
+        json=valid_release_payload,
+        headers={**same_origin, 'X-Bluezone-Release-Token': 'wrong-token', 'X-Bluezone-Release-Sha': sha},
+    )
+    assert r_bad_tok.status_code == 401
+
+    # 2) Valid release token + allowed campaign launch -> 200 (not 403 from require_operator_auth)
+    r_launch = client.post(RUNS, json=valid_release_payload, headers=valid_headers)
+    assert r_launch.status_code == 200, r_launch.text
+    assert r_launch.json()['campaign_id'] == owned_cid
+    assert len(launched) == 1
+
+    # 3) Valid release token + owned active campaign stop -> 200 (while campaign holds its lease)
+    with store.claim():
+        r_stop = client.post(f'{RUNS}/{owned_cid}/stop-after-current', headers=valid_headers)
+        assert r_stop.status_code == 200, r_stop.text
+        assert stopped == [owned_cid]
+
+        # 4) Valid release token + wrong campaign ID (route mismatch) -> 403
+        r_wrong_cid = client.post(f'{RUNS}/{other_cid}/stop-after-current', headers=valid_headers)
+        assert r_wrong_cid.status_code == 403
+        assert r_wrong_cid.json()['reason'] == 'release_route_forbidden'
+
+        # 5) Valid release token + unowned campaign record for other_sha -> 403
+        r_unowned = client.post(
+            f'{RUNS}/{other_cid}/stop-after-current',
+            headers={**same_origin, 'X-Bluezone-Release-Token': token, 'X-Bluezone-Release-Sha': other_sha},
+        )
+        assert r_unowned.status_code == 403
+        assert r_unowned.json()['reason'] == 'release_campaign_not_owned'
+
+        # 6) Valid release token + unrelated mutation -> 403
+        for path in ('/api/factory/cockpit/model-providers/routing', '/api/factory/cockpit/models/register'):
+            r_unrelated = client.post(path, json={}, headers=valid_headers)
+            assert r_unrelated.status_code == 403, f'{path} -> {r_unrelated.status_code}'
+            assert r_unrelated.json()['reason'] == 'release_route_forbidden'
+
+
+def test_complete_and_cancel_validate_login_attempt_id_bounds_and_control_chars() -> None:
+    app = FastAPI()
+    attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=_StubModelPool()))
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+
+    # Reject oversized or control-char login_attempt_id on both complete and cancel
+    for bad_id in ('a' * 129, 'att\r\n1', 'att\x001', 123):
+        r_comp = client.post(
+            '/api/factory/cockpit/model-providers/gemini/complete',
+            json={'code': 'valid-code-1234', 'login_attempt_id': bad_id},
+        )
+        assert r_comp.status_code == 400, f'complete bad_id={bad_id!r} -> {r_comp.status_code}'
+        r_canc = client.post(
+            '/api/factory/cockpit/model-providers/gemini/cancel',
+            json={'login_attempt_id': bad_id},
+        )
+        assert r_canc.status_code == 400, f'cancel bad_id={bad_id!r} -> {r_canc.status_code}'
+
+    # Optional cancellation semantics preserved when login_attempt_id is omitted
+    r_cancel_opt = client.post('/api/factory/cockpit/model-providers/gemini/cancel', json={})
+    assert r_cancel_opt.status_code == 200
+

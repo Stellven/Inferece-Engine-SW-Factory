@@ -1092,3 +1092,68 @@ test('Cockpit Model Settings route and provider summary helpers support Codex + 
   assert.equal(isProviderOAuthEnabled({ ...snap.providers.gemini, oauth_enabled: true }), true);
   assert.equal(isProviderOAuthEnabled(snap.providers.codex), true);
 });
+
+test('issue #510 (T4): simple results require explicit parity+stage1 proof and never fabricate Granite fallback', () => {
+  const snapshotWithUnverified = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-missing-cand',
+          target_profile: 'bluezone-sm89',
+          model: 'unknown',
+          stock_baseline_decode: 200.0,
+          best_decode_tok_s: 320.0,
+          best_speedup_x: 1.6,
+          best_candidate_id: 'cand-missing',
+          candidates: [],
+          updated_at_iso: '2026-12-21T10:00:00Z',
+        },
+        {
+          wave_id: 'w-undef-flags',
+          target_profile: 'bluezone-sm89',
+          model: '',
+          stock_baseline_decode: 200.0,
+          best_decode_tok_s: 280.0,
+          best_speedup_x: 1.4,
+          best_candidate_id: 'cand-undef',
+          candidates: [{ id: 'cand-undef', decode_tok_s: 280.0 }],
+          updated_at_iso: '2026-12-21T11:00:00Z',
+        },
+        {
+          wave_id: 'w-stage1-false',
+          target_profile: 'bluezone-sm89',
+          model: 'LiquidAI LFM2.5-24B-A2B',
+          stock_baseline_decode: 110.0,
+          best_decode_tok_s: 165.0,
+          best_speedup_x: 1.5,
+          best_candidate_id: 'cand-s1-false',
+          candidates: [{ id: 'cand-s1-false', decode_tok_s: 165.0, parity: true, stage1: false }],
+          updated_at_iso: '2026-12-21T12:00:00Z',
+        },
+      ],
+    },
+  };
+
+  const best = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89');
+  assert.ok(best);
+  assert.equal(best.parityVerified, false);
+  assert.equal(best.modelLabel, 'Unlabeled model');
+  assert.notEqual(best.modelLabel, 'IBM Granite-4.0-H-Tiny');
+
+  const recent = extractRecentSimpleImprovements(snapshotWithUnverified, 'bluezone-sm89', 4);
+  assert.equal(recent.length, 3);
+  assert.equal(recent[0].modelLabel, 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(recent[0].parityVerified, false);
+  assert.equal(recent[1].modelLabel, 'Unlabeled model');
+  assert.equal(recent[1].parityVerified, false);
+  assert.equal(recent[2].modelLabel, 'Unlabeled model');
+  assert.equal(recent[2].parityVerified, false);
+
+  // Selected-model scoping prevents showing another model's wave
+  const scopedNone = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'IBM Granite-4.0-H-Tiny');
+  assert.equal(scopedNone, null);
+  const scopedLfm = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'LiquidAI LFM2.5-24B-A2B');
+  assert.ok(scopedLfm);
+  assert.equal(scopedLfm.modelLabel, 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(scopedLfm.parityVerified, false);
+});

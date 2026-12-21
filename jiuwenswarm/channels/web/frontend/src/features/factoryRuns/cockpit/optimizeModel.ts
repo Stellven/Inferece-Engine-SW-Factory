@@ -431,19 +431,40 @@ export interface SimpleOptimizationResult {
   updatedAtIso: string | null;
 }
 
+function normalizeModelToken(raw: string | null | undefined): string {
+  return (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^.*\//, '')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function honestWaveModelLabel(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') {
+    return 'Unlabeled model';
+  }
+  return trimmed;
+}
+
 export function extractBestSimpleResult(
   snapshot: CockpitSnapshot | null,
   targetProfile: HardwareProfileId,
+  selectedModel?: string | null,
 ): SimpleOptimizationResult | null {
   const waves = snapshot?.cdr_waves?.waves ?? [];
-  const scoped = waves.filter(
-    (w) =>
-      w.target_profile === targetProfile &&
-      typeof w.best_decode_tok_s === 'number' &&
-      w.best_decode_tok_s > 0 &&
-      typeof w.stock_baseline_decode === 'number' &&
-      w.stock_baseline_decode > 0,
-  );
+  const selectedToken = normalizeModelToken(selectedModel);
+  const scoped = waves.filter((w) => {
+    if (w.target_profile !== targetProfile) return false;
+    if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) return false;
+    if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) return false;
+    if (selectedToken) {
+      const waveModel = (w.model ?? '').trim();
+      if (!waveModel || waveModel.toLowerCase() === 'unknown') return false;
+      if (normalizeModelToken(waveModel) !== selectedToken) return false;
+    }
+    return true;
+  });
   if (scoped.length === 0) return null;
 
   const bestWave = scoped.reduce((best, cur) =>
@@ -454,7 +475,7 @@ export function extractBestSimpleResult(
   const speedupX = bestWave.best_speedup_x ?? Number((afterTokS / beforeTokS).toFixed(2));
   const bestCandidate = bestWave.candidates.find((c) => c.id === bestWave.best_candidate_id)
     ?? bestWave.candidates.find((c) => c.decode_tok_s === afterTokS);
-  const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
+  const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
   const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === targetProfile)?.shortLabel ?? targetProfile;
 
   return {
@@ -462,7 +483,7 @@ export function extractBestSimpleResult(
     afterTokS,
     speedupX,
     parityVerified,
-    modelLabel: bestWave.model && bestWave.model !== 'unknown' ? bestWave.model : 'IBM Granite-4.0-H-Tiny',
+    modelLabel: honestWaveModelLabel(bestWave.model),
     hardwareLabel: hwLabel,
     updatedAtIso: bestWave.updated_at_iso ?? null,
   };
@@ -497,9 +518,9 @@ export function extractRecentSimpleImprovements(
     const bestCandidate =
       w.candidates.find((c) => c.id === w.best_candidate_id) ??
       w.candidates.find((c) => c.decode_tok_s === afterTokS);
-    const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
+    const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
     rows.push({
-      modelLabel: w.model && w.model !== 'unknown' ? w.model : (hwLabel || w.target_profile || 'Model'),
+      modelLabel: honestWaveModelLabel(w.model),
       hardwareLabel: hwLabel,
       beforeTokS,
       afterTokS,

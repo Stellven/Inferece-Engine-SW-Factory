@@ -83,6 +83,9 @@ services:
       - "127.0.0.1:5175:5175"
     environment:
       FACTORY_AGENT_OPENAI_BASE_URL: ${FACTORY_AGENT_OPENAI_BASE_URL:-}
+      # Leave both unset unless the operator supplies an Actor-only route.
+      FACTORY_ACTOR_OPENAI_BASE_URL:
+      FACTORY_ACTOR_API_KEY_FILE:
       FACTORY_ACTOR_MODEL: ${FACTORY_ACTOR_MODEL:-}
       FACTORY_SCHEDULER_MODEL: ${FACTORY_SCHEDULER_MODEL:-}
       FACTORY_PLANNER_MODEL: ${FACTORY_PLANNER_MODEL:-}

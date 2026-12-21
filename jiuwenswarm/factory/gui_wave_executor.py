@@ -333,11 +333,14 @@ class WaveExecutor:
         return None
 
     def command_for(self, target):
+        from .agent_runtime import private_actor_route
+
         configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip()
         if os.environ.get('FACTORY_CONTINUOUS_RUN_MOCK', '').lower() in {'1', 'true', 'yes'}:
             return None
         if configured.lower() in {'off', 'mock', '0'}:
             return None
+        private_actor_route()
         if configured and configured.lower() not in {'auto', 'builtin', '1', 'true'}:
             command = shlex.split(configured)
             if command and shutil.which(command[0]):

@@ -18,6 +18,8 @@ from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 
 
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
+ACTOR_BASE_URL = 'FACTORY_ACTOR_OPENAI_BASE_URL'
+ACTOR_KEY_FILE = 'FACTORY_ACTOR_API_KEY_FILE'
 MODEL = {'actor': 'FACTORY_ACTOR_MODEL', 'scheduler': 'FACTORY_SCHEDULER_MODEL', 'planner': 'FACTORY_PLANNER_MODEL'}
 REVIEW_PRIVATE_ENV = ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD')
 try:
@@ -48,21 +50,34 @@ def valid_model_endpoint(endpoint):
         return False
 
 
-def runtime_problems(role, *, model=None):
+def _model_problems(role, model, *, shared):
     problems = []
-    if not valid_model_endpoint(os.environ.get(BASE_URL, '').strip()):
+    if shared and not valid_model_endpoint(os.environ.get(BASE_URL, '').strip()):
         problems.append(f'{BASE_URL} must name an HTTPS model API or an HTTP loopback endpoint')
     if not (model or os.environ.get(MODEL[role], '')).strip():
         problems.append(f'{MODEL[role]} must name the {role} model')
     return problems
 
 
-def read_api_key(name, *, environ=None):
+def runtime_problems(role, *, model=None):
+    """Check a native worker's route before it starts a turn."""
+    try:
+        private = role == 'actor' and private_actor_route() is not None
+    except ValueError as exc:
+        return [str(exc)]
+    return _model_problems(role, model, shared=not private)
+
+
+def read_api_key(name, *, environ=None, file_only=False):
     env = os.environ if environ is None else environ
-    if filename := env.get(f'{name}_FILE'):
+    filename = env.get(f'{name}_FILE')
+    if filename or file_only:
         try:
-            secret = Path(filename).read_text(encoding='utf-8').strip()
-        except (OSError, UnicodeError):
+            path = Path(filename or '')
+            if file_only and not path.is_file():
+                raise ValueError
+            secret = path.read_text(encoding='utf-8').strip()
+        except (OSError, ValueError):
             raise ValueError(f'{name}_FILE must name a readable key file') from None
         if not secret:
             raise ValueError(f'{name}_FILE is empty')
@@ -70,12 +85,34 @@ def read_api_key(name, *, environ=None):
     return env.get(name) or 'not-required'
 
 
+def private_actor_route():
+    """Return the operator's Actor-only (key, URL) pair, or None if entirely unset."""
+    if not any(name in os.environ for name in (ACTOR_BASE_URL, ACTOR_KEY_FILE, 'FACTORY_ACTOR_API_KEY')):
+        return None
+    endpoint = os.environ.get(ACTOR_BASE_URL, '').strip()
+    if not valid_model_endpoint(endpoint):
+        raise ValueError(f'{ACTOR_BASE_URL} must name an HTTPS model API or an HTTP loopback endpoint')
+    key = read_api_key('FACTORY_ACTOR_API_KEY', file_only=True)
+    if not key.isascii() or not key.isprintable() or key == 'not-required':
+        raise ValueError(f'{ACTOR_KEY_FILE} must contain one API credential')
+    return key, endpoint
+
+
 def model_api_settings(role, model=None):
-    """Resolve the Factory's model API credentials and model for this role."""
-    if problems := runtime_problems(role, model=model):
+    """Shared model API, including assistants that borrow the Actor model name."""
+    if problems := _model_problems(role, model, shared=True):
         raise ValueError('; '.join(problems))
     return (read_api_key('FACTORY_AGENT_API_KEY'), os.environ[BASE_URL].strip(),
             (model or os.environ[MODEL[role]]).strip())
+
+
+def _native_settings(role, model):
+    route = private_actor_route() if role == 'actor' else None
+    if route is None:
+        return model_api_settings(role, model)
+    if problems := _model_problems(role, model, shared=False):
+        raise ValueError('; '.join(problems))
+    return (*route, (model or os.environ[MODEL[role]]).strip())
 
 
 MAX_TOOL_RESULT_CHARS = 32000
@@ -557,7 +594,7 @@ async def runtime_stream(request, mcp_path, *, role):
     from .transport import TRANSIENT_TRANSPORT, TransientTransportError
 
     try:
-        settings = model_api_settings(role, request.params.get('model_name'))
+        settings = _native_settings(role, request.params.get('model_name'))
     except ValueError as exc:
         yield dict(event_type='chat.error', code='TURN_FAILED', detail=str(exc))
         return

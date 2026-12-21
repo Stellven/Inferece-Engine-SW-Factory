@@ -51,8 +51,8 @@ from jiuwenswarm.factory.cockpit_slots import (
 )
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
     MAX_BODY,
-    _is_loopback_host,
     check_origin,
+    require_operator_auth,
 )
 
 PREFIX = '/api/factory/cockpit'
@@ -77,56 +77,13 @@ def _check_fresh_operator(request: Request):
             raise HTTPException(403, 'Fresh Bluezone launch requires the Cockpit origin')
 
 
-def _origin_host_is_non_loopback(request: Request) -> bool:
-    origin = request.headers.get('origin')
-    if not origin:
-        return False
-    try:
-        parsed = urlsplit(origin)
-        host = parsed.hostname
-    except ValueError:
-        return True
-    return not _is_loopback_host(host)
+_INPUT_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_MAX_API_KEY_LENGTH = 2048
+_MAX_AUTH_CODE_LENGTH = 4096
 
 
-def _forwarded_host_is_non_loopback(request: Request) -> bool:
-    raw_xfh = request.headers.get('x-forwarded-host') or ''
-    for item in raw_xfh.split(','):
-        candidate = item.strip()
-        if not candidate:
-            continue
-        try:
-            parsed = urlsplit(f'http://{candidate}')
-            host = parsed.hostname
-        except ValueError:
-            return True
-        if not _is_loopback_host(host):
-            return True
-    return False
-
-
-def _check_model_provider_operator(request: Request) -> None:
-    """Require operator auth on mutating ``/model-providers/*`` routes when non-loopback or auth is configured."""
-    if getattr(request.state, 'cockpit_operator_authenticated', False):
-        check_origin(request)
-        return
-    app_state = getattr(getattr(request, 'app', None), 'state', None)
-    auth_configured = bool(
-        getattr(app_state, 'cockpit_auth_required', False)
-        or getattr(app_state, 'cockpit_non_loopback', False)
-        or (os.environ.get('COCKPIT_OPERATOR_TOKEN') or '').strip()
-        or (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or '').strip()
-    )
-    client_host = (request.client.host if request.client else '') or ''
-    non_loopback_request = (
-        not _is_loopback_host(request.url.hostname)
-        or (bool(client_host) and not _is_loopback_host(client_host))
-        or _origin_host_is_non_loopback(request)
-        or _forwarded_host_is_non_loopback(request)
-    )
-    if auth_configured or non_loopback_request:
-        raise HTTPException(403, 'Model provider changes require an authenticated operator Cockpit.')
-    check_origin(request)
+def _safe_error_detail(exc: BaseException, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    return str(public_cockpit_value(str(exc) or type(exc).__name__, extra_secrets=extra_secrets))[:400]
 
 
 async def _read_optional_json(request: Request, *, max_bytes: int = MAX_BODY) -> dict[str, Any]:
@@ -237,14 +194,19 @@ class FactoryCockpitService:
             res = await self._get_model_pool().login(provider)
             return self._sanitize_provider_payload(res)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except (CodexError, GeminiCliError) as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     async def model_provider_complete_login(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
         from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
 
-        code = str(payload.get('code') or payload.get('callback_url') or '').strip()
+        raw_code = payload.get('code') if 'code' in payload else payload.get('callback_url')
+        if raw_code is not None and not isinstance(raw_code, str):
+            raise HTTPException(400, 'Authorization code or callback URL must be a string.')
+        if isinstance(raw_code, str) and (_INPUT_CTRL_RE.search(raw_code) or len(raw_code) > _MAX_AUTH_CODE_LENGTH):
+            raise HTTPException(400, 'Authorization code or callback URL is invalid.')
+        code = (raw_code or '').strip()
         raw_attempt_id = payload.get('login_attempt_id')
         attempt_id = raw_attempt_id.strip() if isinstance(raw_attempt_id, str) else ''
         if not attempt_id:
@@ -255,22 +217,25 @@ class FactoryCockpitService:
             res = await self._get_model_pool().complete_login(provider, code, login_attempt_id=attempt_id)
             return self._sanitize_provider_payload(res, extra_secrets=(code,))
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=(*self._secrets(), code))) from None
         except GeminiCliError as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=(*self._secrets(), code))) from None
 
     async def model_provider_cancel_login(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
         from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
         from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
 
-        attempt_id = str(payload.get('login_attempt_id') or '').strip() or None
+        raw_attempt_id = payload.get('login_attempt_id')
+        if raw_attempt_id is not None and not isinstance(raw_attempt_id, str):
+            raise HTTPException(400, 'login_attempt_id must be a string.')
+        attempt_id = raw_attempt_id.strip() if isinstance(raw_attempt_id, str) else ''
         try:
-            res = await self._get_model_pool().cancel_login(provider, login_attempt_id=attempt_id)
+            res = await self._get_model_pool().cancel_login(provider, login_attempt_id=attempt_id or None)
             return self._sanitize_provider_payload(res)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except (CodexError, GeminiCliError) as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     async def model_provider_logout(self, provider: str) -> dict[str, Any]:
         from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
@@ -280,31 +245,41 @@ class FactoryCockpitService:
             res = await self._get_model_pool().logout(provider)
             return self._sanitize_provider_payload(res)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except (CodexError, GeminiCliError) as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     async def model_provider_set_api_key(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
         from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
 
-        raw_key = str(payload.get('api_key') or '').strip()
+        raw_val = payload.get('api_key')
+        if raw_val is not None and not isinstance(raw_val, str):
+            raise HTTPException(400, 'api_key must be a string.')
+        if isinstance(raw_val, str) and (_INPUT_CTRL_RE.search(raw_val) or len(raw_val) > _MAX_API_KEY_LENGTH):
+            raise HTTPException(400, 'api_key is invalid.')
+        raw_key = (raw_val or '').strip()
         if not raw_key:
             raise HTTPException(400, 'api_key is required.')
         try:
             res = await self._get_model_pool().set_api_key(provider, raw_key)
             return self._sanitize_provider_payload(res, extra_secrets=(raw_key,))
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=(*self._secrets(), raw_key))) from None
         except GeminiCliError as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=(*self._secrets(), raw_key))) from None
 
     async def model_provider_test(self, provider: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
+        from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
         model = str(payload.get('model') or '').strip() or None
         try:
             res = await self._get_model_pool().test_provider(provider, model=model)
             return self._sanitize_provider_payload(res)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
+        except (CodexError, GeminiCliError) as exc:
+            raise HTTPException(422, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     async def model_providers_save_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -334,7 +309,7 @@ class FactoryCockpitService:
             snap = await self._get_model_pool().snapshot()
             return self._sanitize_provider_payload({'ok': True, 'routing': routing, 'snapshot': snap})
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     def _secrets(self) -> tuple[str, ...]:
         return (*self.lab_adapter.secrets(), *self.rsi_adapter.secrets())
@@ -346,7 +321,7 @@ class FactoryCockpitService:
         try:
             chain = self.aggregator.lineage(ref_id)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         if chain is None:
             raise HTTPException(404, f'No cross-loop lineage found for {ref_id}')
         return chain
@@ -360,7 +335,7 @@ class FactoryCockpitService:
         try:
             detail = self.lab_adapter.get_request_detail(req_id, factory_adapter=self.factory_adapter)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         if detail is None:
             raise HTTPException(404, f'Unknown Lab request: {req_id}')
         return public_cockpit_value(detail, extra_secrets=self._secrets())
@@ -369,18 +344,18 @@ class FactoryCockpitService:
         try:
             result = self.lab_adapter.export_custody(req_id, factory_adapter=self.factory_adapter)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except FileNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         return public_cockpit_value(result, extra_secrets=self._secrets())
 
     def custody_archive_path(self, export_id: str):
         try:
             return self.lab_adapter.resolve_custody_archive(export_id)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except FileNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     def rsi_status(self) -> dict[str, Any]:
         return self.rsi_adapter.get_status()
@@ -416,7 +391,7 @@ class FactoryCockpitService:
             )
             return public_cockpit_value(res, extra_secrets=self._secrets())
         except SlotNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except BridgeHttpError as exc:
             detail = exc.payload if isinstance(exc.payload, dict) else {
                 'error': public_cockpit_value(exc.message, extra_secrets=self._secrets()),
@@ -469,7 +444,7 @@ class FactoryCockpitService:
         except ReviewerPreflightError as exc:
             raise HTTPException(400, exc.detail) from None
         except tla_check.PlannerRuntimeError as exc:
-            raise HTTPException(400, {'code': exc.code, 'message': str(exc)}) from None
+            raise HTTPException(400, {'code': exc.code, 'message': _safe_error_detail(exc, extra_secrets=self._secrets())}) from None
         except ValueError as exc:
             from jiuwenswarm.factory.release_gate.contract import GateError
             if isinstance(exc, GateError):
@@ -485,7 +460,7 @@ class FactoryCockpitService:
         except ReviewerPreflightError as exc:
             raise HTTPException(400, exc.detail) from None
         except tla_check.PlannerRuntimeError as exc:
-            raise HTTPException(400, {'code': exc.code, 'message': str(exc)}) from None
+            raise HTTPException(400, {'code': exc.code, 'message': _safe_error_detail(exc, extra_secrets=self._secrets())}) from None
         except (OSError, ValueError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else 'Fresh Bluezone prerequisites are unavailable'
             raise HTTPException(400, public_cockpit_value(detail, extra_secrets=self._secrets())) from None
@@ -495,24 +470,24 @@ class FactoryCockpitService:
             res = self.continuous_controller.stop_after_current(campaign_id)
             return self._public_continuous_payload(res)
         except KeyError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     def wave_artifact_path(self, wave_id: str, filename: str):
         try:
             return self.factory_adapter.resolve_wave_artifact(wave_id, filename)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except FileNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     def wave_cdr_report(self, wave_id: str) -> dict[str, Any]:
         try:
             payload = self.factory_adapter.wave_cdr_report(wave_id)
             return public_cockpit_value(payload, extra_secrets=self._secrets())
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
         except FileNotFoundError as exc:
-            raise HTTPException(404, str(exc)) from None
+            raise HTTPException(404, _safe_error_detail(exc, extra_secrets=self._secrets())) from None
 
     def wave_benchmark_row(self, wave_id: str, filename: str, row: int):
         # Return the same public projection used by the charts. Raw results files
@@ -845,7 +820,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/lab/requests/{req_id}/export-custody')
     async def cockpit_lab_export_custody(req_id: str, request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Lab custody export')
         return await call(resolved_service.export_lab_custody, req_id)
 
     @app.get(PREFIX + '/lab/custody/{export_id}/download')
@@ -869,7 +844,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/rsi/orchestration')
     async def cockpit_rsi_orchestration(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='RSI orchestration')
         payload = await _read_optional_json(request, max_bytes=8192)
         return await call(resolved_service.rsi_orchestration, payload)
 
@@ -879,7 +854,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/slots/{slot_id}/invoke')
     async def cockpit_slot_invoke(slot_id: str, request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Slot invocation')
         payload = await _read_optional_json(request)
         try:
             return await call(resolved_service.invoke_slot, slot_id, payload)
@@ -895,7 +870,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/continuous-runs')
     async def cockpit_continuous_runs_start(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Continuous run launch')
         payload = await _read_optional_json(request, max_bytes=16384)
         if not str(payload.get('submitted_by') or '').strip():
             header_user = (
@@ -930,7 +905,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
     async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Continuous run stop')
         return await call(resolved_service.stop_continuous_run_after_current, campaign_id)
 
     @app.get(PREFIX + '/waves/{wave_id}/cdr')
@@ -960,7 +935,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/cc-factory/ingest')
     async def cockpit_cc_factory_ingest(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='CC factory ingest')
         payload = await _read_optional_json(request, max_bytes=65536)
         return await call(resolved_service.cc_factory_ingest, payload)
 
@@ -970,7 +945,7 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/models/register')
     async def cockpit_models_register(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Model registration')
         payload = await _read_optional_json(request, max_bytes=32768)
         return await call(resolved_service.register_model, payload)
 
@@ -980,13 +955,13 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/remote-lab/test')
     async def cockpit_remote_lab_test(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Remote lab connection test')
         payload = await _read_optional_json(request, max_bytes=8192)
         return await call(resolved_service.test_remote_lab_connection, payload)
 
     @app.post(PREFIX + '/remote-lab/config')
     async def cockpit_remote_lab_save(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Remote lab configuration')
         payload = await _read_optional_json(request, max_bytes=8192)
         return await call(resolved_service.save_remote_lab_config, payload)
 
@@ -996,41 +971,41 @@ def attach_cockpit_routes(
 
     @app.post(PREFIX + '/model-providers/routing')
     async def cockpit_model_providers_routing(request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         payload = await _read_optional_json(request, max_bytes=8192)
         return await resolved_service.model_providers_save_routing(payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/login')
     async def cockpit_model_provider_login(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         return await resolved_service.model_provider_login(provider)
 
     @app.post(PREFIX + '/model-providers/{provider}/complete')
     async def cockpit_model_provider_complete(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_complete_login(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/cancel')
     async def cockpit_model_provider_cancel(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_cancel_login(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/logout')
     async def cockpit_model_provider_logout(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         return await resolved_service.model_provider_logout(provider)
 
     @app.post(PREFIX + '/model-providers/{provider}/api-key')
     async def cockpit_model_provider_api_key(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_set_api_key(provider, payload)
 
     @app.post(PREFIX + '/model-providers/{provider}/test')
     async def cockpit_model_provider_test(provider: str, request: Request):
-        _check_model_provider_operator(request)
+        require_operator_auth(request, action='Model provider changes')
         payload = await _read_optional_json(request, max_bytes=4096)
         return await resolved_service.model_provider_test(provider, payload)
 

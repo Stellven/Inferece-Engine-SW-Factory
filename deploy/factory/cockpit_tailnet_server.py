@@ -43,7 +43,10 @@ from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
-from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
+    FactoryPlannerService,
+    require_operator_auth,
+)
 from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import FactorySchedulerService
 
 _HOP_BY_HOP_HEADERS = {
@@ -324,6 +327,8 @@ def create_cockpit_app(
 
     @app.api_route('/api/factory/{subpath:path}', methods=proxy_methods)
     async def proxy_factory_read(subpath: str, request: Request) -> Response:
+        if request.method.upper() not in {'GET', 'HEAD', 'OPTIONS'}:
+            require_operator_auth(request, action='Proxied factory mutation')
         path = request.scope.get('raw_path') or request.url.path.encode()
         if _UNSAFE_STUDIO_PATH.search(path):
             raise HTTPException(400, 'Invalid Studio request path')

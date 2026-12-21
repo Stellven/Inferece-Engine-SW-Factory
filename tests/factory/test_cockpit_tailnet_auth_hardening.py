@@ -326,3 +326,239 @@ def test_complete_with_valid_login_attempt_id_succeeds(monkeypatch: pytest.Monke
     )
     assert r.status_code == 200, r.text
     assert pool.calls == [('complete_login', 'gemini', 'att-42')]
+
+
+# ----------------------------------------------------------------------
+# Long-tail HTTP / CSRF / URL / error-redaction negative-control tests
+# ----------------------------------------------------------------------
+
+
+_NON_PROVIDER_COCKPIT_POST_ROUTES: list[tuple[str, dict[str, Any]]] = [
+    ('/api/factory/cockpit/lab/requests/labreq-1/export-custody', {}),
+    ('/api/factory/cockpit/rsi/orchestration', {'action': 'status'}),
+    ('/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke', {}),
+    ('/api/factory/cockpit/continuous-runs', {}),
+    ('/api/factory/cockpit/continuous-runs/camp-1/stop-after-current', {}),
+    ('/api/factory/cockpit/cc-factory/ingest', {'repo': 'example'}),
+    ('/api/factory/cockpit/models/register', {'model_id': 'test-model'}),
+    ('/api/factory/cockpit/remote-lab/test', {'lab_url': 'http://127.0.0.1:19220'}),
+    ('/api/factory/cockpit/remote-lab/config', {'lab_url': 'http://127.0.0.1:19220'}),
+]
+
+_ALL_COCKPIT_MUTATING_ROUTES = _NON_PROVIDER_COCKPIT_POST_ROUTES + _MUTATING_PROVIDER_ROUTES
+
+
+def test_all_cockpit_mutating_routes_reject_spoofed_origin_and_cross_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    pool = _StubModelPool()
+    app = FastAPI()
+    attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
+
+    spoof_client = TestClient(app, base_url='http://100.95.174.50:19210')
+    for path, body in _ALL_COCKPIT_MUTATING_ROUTES:
+        r = spoof_client.post(path, json=body, headers={'Origin': 'http://100.95.174.50:19210'})
+        assert r.status_code == 403, (path, r.status_code, r.text)
+
+    local_client = TestClient(app)
+    for path, body in _ALL_COCKPIT_MUTATING_ROUTES:
+        r = local_client.post(path, json=body, headers={'Sec-Fetch-Site': 'cross-site'})
+        assert r.status_code == 403, (path, r.status_code, r.text)
+    assert pool.calls == []
+
+
+def test_all_planner_mutating_routes_require_operator_auth_when_non_loopback_or_cross_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenswarm.gateway.channel_manager.web import factory_planner_http as fph
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.setattr(production_studio, 'attach', lambda app: None)
+    app = FastAPI()
+    svc = fph.FactoryPlannerService(root=tmp_path / 'planner', intent_root=tmp_path / 'intent')
+    fph.attach_planner_routes(app, service=svc)
+
+    routes = [
+        ('/api/factory/planner/codex/login', {}),
+        ('/api/factory/planner/codex/cancel', {'login_attempt_id': 'att-1'}),
+        ('/api/factory/planner/codex/logout', {}),
+        ('/api/factory/planner/ablation/run', {}),
+        ('/api/factory/planner/runs', {}),
+        ('/api/factory/planner/runs/plan-1/resume', {}),
+    ]
+
+    spoof_client = TestClient(app, base_url='http://100.95.174.50:19210')
+    for path, body in routes:
+        r = spoof_client.post(path, json=body, headers={'Origin': 'http://100.95.174.50:19210'})
+        assert r.status_code == 403, (path, r.status_code, r.text)
+
+    net_client = TestClient(app, client=('100.95.174.99', 43210))
+    for path, body in routes:
+        r = net_client.post(path, json=body, headers={'X-Forwarded-For': '127.0.0.1'})
+        assert r.status_code == 403, (path, r.status_code, r.text)
+
+    local_client = TestClient(app)
+    for path, body in routes:
+        r = local_client.post(path, json=body, headers={'Sec-Fetch-Site': 'cross-site'})
+        assert r.status_code == 403, (path, r.status_code, r.text)
+        r_fwd = local_client.post(path, json=body, headers={'Forwarded': 'for=127.0.0.1;host=100.95.174.50:19210'})
+        assert r_fwd.status_code == 403, (path, r_fwd.status_code, r_fwd.text)
+
+
+@pytest.mark.parametrize(
+    'headers, client_host',
+    [
+        ({'Origin': 'null'}, '127.0.0.1'),
+        ({'Origin': 'http://user:pass@127.0.0.1:5175', 'Host': '127.0.0.1:5175'}, '127.0.0.1'),
+        ({'Origin': 'http://127.0.0.1:5175/evil', 'Host': '127.0.0.1:5175'}, '127.0.0.1'),
+        ({'Sec-Fetch-Site': 'cross-site', 'Origin': 'http://127.0.0.1:5175', 'Host': '127.0.0.1:5175'}, '127.0.0.1'),
+        ({'Host': 'localhost.:19210'}, '127.0.0.1'),
+        ({'Host': '127.0.0.1:19210, 100.95.174.50:19210'}, '127.0.0.1'),
+        ({'Forwarded': 'for=127.0.0.1;host=100.95.174.50:19210', 'Host': '127.0.0.1:19210'}, '127.0.0.1'),
+        ({'X-Forwarded-For': '127.0.0.1', 'Host': '127.0.0.1:19210'}, '100.95.174.99'),
+    ],
+)
+def test_header_spoofing_variants_rejected_by_require_operator_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    client_host: str,
+) -> None:
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from starlette.datastructures import Headers
+    from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import require_operator_auth
+
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    host_val = headers.get('Host', '127.0.0.1:19210').split(',')[0].strip()
+    hostname = host_val.split(':')[0]
+    req = SimpleNamespace(
+        headers=Headers(headers),
+        client=SimpleNamespace(host=client_host),
+        state=SimpleNamespace(),
+        app=SimpleNamespace(state=SimpleNamespace()),
+        url=SimpleNamespace(hostname=hostname),
+    )
+    with pytest.raises(HTTPException) as exc:
+        require_operator_auth(req)
+    assert exc.value.status_code == 403
+
+
+def test_loopback_bind_host_rejects_trailing_dot_and_numeric_obfuscation() -> None:
+    fn = cockpit_tailnet_server._is_loopback_bind_host
+    assert fn('127.0.0.1') is True
+    assert fn('::1') is True
+    assert fn('[::1]') is True
+    assert fn('localhost') is True
+    assert fn('::ffff:127.0.0.1') is True
+    for bad in ('localhost.', '127.0.0.1.', '0x7f000001', '2130706433', '0.0.0.0', '::', '100.95.174.50', ''):
+        assert fn(bad) is False, bad
+
+
+def test_safe_codex_auth_url_strict_validation() -> None:
+    from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import _safe_codex_auth_url
+
+    good = 'https://auth.openai.com/oauth/authorize?response_type=code&state=abc123'
+    assert _safe_codex_auth_url(good) == good
+    assert _safe_codex_auth_url('https://auth.chatgpt.com:443/oauth/authorize?state=ok') is not None
+    bad_urls = [
+        'http://auth.openai.com/oauth/authorize',
+        'https://user:pass@auth.openai.com/oauth/authorize',
+        'https://auth.openai.com:8443/oauth/authorize',
+        'https://auth.openai.com/oauth/authorize?x=1\r\nInjected: 1',
+        'https://auth.openai.com/oauth/authorize?x=1 2',
+        'https://auth.openai.com./oauth/authorize',
+        'https://evil.example/oauth/authorize',
+        'https://auth.openai.com/oauth/authorize?p=' + ('a' * 2048),
+        '',
+        None,
+    ]
+    for bad in bad_urls:
+        assert _safe_codex_auth_url(bad) is None, bad
+
+
+def test_model_provider_errors_are_sanitized_and_bad_inputs_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError
+
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    fake_secret = 'sk-proj-1234567890abcdef1234567890abcdef'
+    fake_path = '/home/tcpuser01/.config/factory-cockpit/secret.token'
+
+    class _ErrorPool(_StubModelPool):
+        async def login(self, provider: str):
+            raise GeminiCliError(f'failed with {fake_secret} at {fake_path}')
+
+        async def test_provider(self, provider: str, *, model: str | None = None):
+            raise GeminiCliError(f'probe failed {fake_secret} at {fake_path}')
+
+        async def set_api_key(self, provider: str, api_key: str):
+            raise ValueError(f'rejected {api_key} at {fake_path}')
+
+    app = FastAPI()
+    attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=_ErrorPool()))
+    client = TestClient(app)
+
+    r_login = client.post('/api/factory/cockpit/model-providers/gemini/login')
+    assert r_login.status_code == 422
+    assert fake_secret not in r_login.text and fake_path not in r_login.text
+
+    r_test = client.post('/api/factory/cockpit/model-providers/gemini/test', json={'model': 'gemini-3.5-flash'})
+    assert r_test.status_code == 422
+    assert fake_secret not in r_test.text and fake_path not in r_test.text
+
+    r_key_err = client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': fake_secret})
+    assert r_key_err.status_code == 400
+    assert fake_secret not in r_key_err.text and fake_path not in r_key_err.text
+
+    # Input validation on control chars, non-strings, and oversized values
+    assert client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': 'bad\r\nkey'}).status_code == 400
+    assert client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': 12345}).status_code == 400
+    assert client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': 'k' * 2049}).status_code == 400
+    assert client.post('/api/factory/cockpit/model-providers/gemini/complete', json={'code': 'abc\ndef', 'login_attempt_id': 'att-1'}).status_code == 400
+    assert client.post('/api/factory/cockpit/model-providers/gemini/complete', json={'code': 12345, 'login_attempt_id': 'att-1'}).status_code == 400
+    assert client.post('/api/factory/cockpit/model-providers/gemini/cancel', json={'login_attempt_id': 123}).status_code == 400
+
+    # Body size limits (413)
+    assert client.post('/api/factory/cockpit/model-providers/gemini/api-key', content=b'{"api_key":"' + b'a' * 5000 + b'"}', headers={'content-type': 'application/json'}).status_code == 413
+    assert client.post('/api/factory/cockpit/model-providers/gemini/complete', content=b'{"code":"' + b'a' * 5000 + b'","login_attempt_id":"x"}', headers={'content-type': 'application/json'}).status_code == 413
+    assert client.post('/api/factory/cockpit/model-providers/routing', content=b'{"x":"' + b'a' * 9000 + b'"}', headers={'content-type': 'application/json'}).status_code == 413
+
+
+def test_no_wildcard_cors_headers_on_cockpit_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-operator-secret')
+    monkeypatch.setenv('FACTORY_MODEL_POOL_ROOT', str(tmp_path / 'pool'))
+    app = create_cockpit_app(host='100.95.174.50', dist_dir=tmp_path, lab_url='', rsi_url='', read_only=False)
+    client = TestClient(app, base_url='http://100.95.174.50:19210')
+    for resp in (
+        client.get('/healthz', headers={'Origin': 'https://evil.example'}),
+        client.get('/api/factory/cockpit/model-providers', auth=('operator', 'fixture-operator-secret'), headers={'Origin': 'https://evil.example'}),
+        client.post('/api/factory/cockpit/model-providers/gemini/api-key', json={'api_key': 'x'}, headers={'Origin': 'https://evil.example'}),
+    ):
+        assert 'access-control-allow-origin' not in {k.lower() for k in resp.headers}
+
+
+def test_authenticated_operator_with_cross_site_fetch_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-operator-secret')
+    app = create_cockpit_app(host='100.95.174.50', dist_dir=tmp_path, lab_url='', rsi_url='', read_only=False)
+    app.state.factory_cockpit_service._model_pool = _StubModelPool()
+    client = TestClient(app, base_url='http://100.95.174.50:19210')
+    client.auth = ('operator', 'fixture-operator-secret')
+    r = client.post(
+        '/api/factory/cockpit/model-providers/gemini/login',
+        headers={'Origin': 'http://100.95.174.50:19210', 'Sec-Fetch-Site': 'cross-site'},
+    )
+    assert r.status_code == 403

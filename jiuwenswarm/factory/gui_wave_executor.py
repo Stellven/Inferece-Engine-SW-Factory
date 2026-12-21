@@ -1427,7 +1427,7 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
     )
     if not enabled:
         return False
-    count = spec.get('deliveries_per_run')
+    count = spec.get('deliveries_budget', spec.get('deliveries_per_run'))
     try:
         count_int = int(count) if count is not None else 0
     except (TypeError, ValueError):
@@ -1444,7 +1444,8 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
             matrix_total = int(shape.get('C') or 1) * int(shape.get('D') or 1) * int(shape.get('R') or 1)
         except (TypeError, ValueError):
             matrix_total = 0
-    return count_int > 4 or matrix_total > 4
+    # The smoke wave must exercise the same opted-in path as a larger sweep.
+    return count_int > 1 or matrix_total > 1
 
 
 def _build_objective(

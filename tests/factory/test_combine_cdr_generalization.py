@@ -210,7 +210,7 @@ def test_build_objective_zero_hardcoding_across_opt_types_and_targets(
 
 
 def test_should_use_compact_combine_cdr_helper(monkeypatch):
-    """Compact 1-Plan combine_cdr expansion is opt-in and works for any C*D*R > 4 without hardcoding 4x2x4."""
+    """Use one opt-in expansion path for smoke and production matrices."""
     monkeypatch.delenv('FACTORY_COMPACT_COMBINE_CDR', raising=False)
     # Default (not opted in): preserves legacy batch splitting for backwards compatibility.
     assert gui_wave_executor._should_use_compact_combine_cdr(
@@ -224,9 +224,12 @@ def test_should_use_compact_combine_cdr_helper(monkeypatch):
     assert gui_wave_executor._should_use_compact_combine_cdr(
         {'compact_combine_cdr': True, 'deliveries_per_run': 16, 'dimension_shape': '4x2x4'},
     ) is True
-    # Small wave (<= 4) does not need matrix expansion.
+    # The smoke wave must exercise the same expansion as a larger matrix.
     assert gui_wave_executor._should_use_compact_combine_cdr(
         {'compact_combine_cdr': True, 'deliveries_per_run': 4, 'dimension_shape': '2x1x2'},
+    ) is True
+    assert gui_wave_executor._should_use_compact_combine_cdr(
+        {'compact_combine_cdr': True, 'deliveries_per_run': 1, 'dimension_shape': '1x1x1'},
     ) is False
 
     # Opted in via environment variable.

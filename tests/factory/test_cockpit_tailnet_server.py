@@ -352,7 +352,7 @@ def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path
             rsi_ops_dir=tmp_path / 'missing-rsi',
             read_only=True,
         )
-        client = TestClient(app)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
         hz = client.get('/healthz')
         assert hz.status_code == 200
@@ -752,7 +752,7 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     prefix = '/api/factory/cockpit'
-    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url=''), base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         assert client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite'}).status_code == 401
         client.auth = ('operator', 'fixture-token')
         response = client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite', 'iterations_k': 2})
@@ -830,7 +830,7 @@ def test_builtin_launch_checks_planner_before_admission(tmp_path, monkeypatch, w
     monkeypatch.setattr(WaveExecutor, 'run', lambda *args: dispatched.append(True))
 
     url = '/api/factory/cockpit/continuous-runs'
-    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url=''), base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         client.auth = ('operator', 'fixture-token')
         response = client.post(url, json={'prompt': 'Optimize Granite'})
         assert response.status_code == 400, response.text
@@ -1099,7 +1099,7 @@ def test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints(tmp
         if 'model/granite-4.0-h-tiny' in ids and 'model/granite-4.0-h-350m' in ids:
             assert ids.index('model/granite-4.0-h-tiny') < ids.index('model/granite-4.0-h-350m')
 
-        with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='', read_only=False)) as client:
+        with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='', read_only=False), base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
             snap = client.get('/api/factory/cockpit/snapshot').json()
             ag = snap['loops']['factory']['active_graph']
             ac = snap['loops']['factory']['active_contract']

@@ -330,7 +330,7 @@ def test_planner_http_lists_all_four_requirements_and_hardens_origin(tmp_path: P
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=intent_root))
     attach_planner_routes(app, service=FactoryPlannerService(root=planner_root, intent_root=intent_root))
-    api = TestClient(app)
+    api = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     reqs_resp = api.get('/api/factory/planner/requirements')
     assert reqs_resp.status_code == 200

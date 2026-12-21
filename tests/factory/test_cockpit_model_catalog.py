@@ -76,7 +76,7 @@ def _build_client(store_root: Path):
     adapter._extra_store_roots = lambda: [store_root]  # type: ignore[method-assign]
     service.factory_adapter = adapter
     attach_cockpit_routes(app, service=service)
-    return TestClient(app)
+    return TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
 
 def test_inspect_gguf_metadata_detects_hybrid_moe_and_rejects_bad_magic(tmp_path: Path) -> None:

@@ -34,7 +34,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import (
     attach_intent_routes,
 )
 
-ORIGIN = {"Origin": "http://testserver"}
+ORIGIN = {"Origin": "http://127.0.0.1"}
 PREFIX = "/api/factory/intent"
 MUSE_TID = "spec/muse-spark-open-on-dgx-spark/target"
 MIMO_TID = "spec/mimo-mxfp4-on-dgx-spark/target"
@@ -67,7 +67,7 @@ def binding_catalog():
 def _client(tmp_path: Path) -> TestClient:
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(tmp_path, ontology_dir=ONTO_ROOT))
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
 
 def _run_compiler(args: list[str], cwd: Path, *, env_overrides: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:

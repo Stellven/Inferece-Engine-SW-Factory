@@ -19,6 +19,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
     FactoryCockpitService,
     attach_cockpit_routes,
 )
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import is_loopback_host
 
 
 class _StubModelPool:
@@ -171,7 +172,7 @@ def test_loopback_allow_writes_continues_working(
     app = create_cockpit_app(host=host, dist_dir=tmp_path, lab_url='', rsi_url='', read_only=False)
     assert app.state.cockpit_non_loopback is False
     assert app.state.cockpit_auth_required is False
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     r = client.get('/healthz')
     assert r.status_code == 200
     assert r.json()['read_only'] is False
@@ -221,7 +222,7 @@ def test_spoofed_tailnet_origin_without_auth_rejected_on_direct_routes(monkeypat
         assert r.status_code in {401, 403}, (path, r.status_code, r.text)
 
     # Spoofed Origin alone against loopback Host
-    local_client = TestClient(app)
+    local_client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     for path, body in _MUTATING_PROVIDER_ROUTES:
         r = local_client.post(path, json=body, headers={'Origin': 'http://100.95.174.50:19210'})
         assert r.status_code in {401, 403}, (path, r.status_code, r.text)
@@ -241,7 +242,7 @@ def test_direct_routes_reject_unauthenticated_when_operator_token_configured(
     pool = _StubModelPool()
     app = FastAPI()
     attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     for path, body in _MUTATING_PROVIDER_ROUTES:
         r = client.post(path, json=body)
         assert r.status_code in {401, 403}, (path, r.status_code, r.text)
@@ -256,7 +257,7 @@ def test_direct_routes_reject_non_loopback_peer_even_with_loopback_host(
     pool = _StubModelPool()
     app = FastAPI()
     attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
-    client = TestClient(app, client=('100.95.174.99', 54321))
+    client = TestClient(app, base_url='http://127.0.0.1', client=('100.95.174.99', 54321))
     for path, body in _MUTATING_PROVIDER_ROUTES:
         r = client.post(path, json=body)
         assert r.status_code in {401, 403}, (path, r.status_code, r.text)
@@ -304,7 +305,7 @@ def test_complete_requires_non_empty_login_attempt_id(
     pool = _StubModelPool()
     app = FastAPI()
     attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     r = client.post('/api/factory/cockpit/model-providers/gemini/complete', json=payload)
     assert r.status_code == 400, r.text
@@ -318,7 +319,7 @@ def test_complete_with_valid_login_attempt_id_succeeds(monkeypatch: pytest.Monke
     pool = _StubModelPool()
     app = FastAPI()
     attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     r = client.post(
         '/api/factory/cockpit/model-providers/gemini/complete',
@@ -362,7 +363,7 @@ def test_all_cockpit_mutating_routes_reject_spoofed_origin_and_cross_site(
         r = spoof_client.post(path, json=body, headers={'Origin': 'http://100.95.174.50:19210'})
         assert r.status_code == 403, (path, r.status_code, r.text)
 
-    local_client = TestClient(app)
+    local_client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     for path, body in _ALL_COCKPIT_MUTATING_ROUTES:
         r = local_client.post(path, json=body, headers={'Sec-Fetch-Site': 'cross-site'})
         assert r.status_code == 403, (path, r.status_code, r.text)
@@ -397,12 +398,12 @@ def test_all_planner_mutating_routes_require_operator_auth_when_non_loopback_or_
         r = spoof_client.post(path, json=body, headers={'Origin': 'http://100.95.174.50:19210'})
         assert r.status_code == 403, (path, r.status_code, r.text)
 
-    net_client = TestClient(app, client=('100.95.174.99', 43210))
+    net_client = TestClient(app, base_url='http://127.0.0.1', client=('100.95.174.99', 43210))
     for path, body in routes:
         r = net_client.post(path, json=body, headers={'X-Forwarded-For': '127.0.0.1'})
         assert r.status_code == 403, (path, r.status_code, r.text)
 
-    local_client = TestClient(app)
+    local_client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     for path, body in routes:
         r = local_client.post(path, json=body, headers={'Sec-Fetch-Site': 'cross-site'})
         assert r.status_code == 403, (path, r.status_code, r.text)
@@ -450,14 +451,48 @@ def test_header_spoofing_variants_rejected_by_require_operator_auth(
 
 
 def test_loopback_bind_host_rejects_trailing_dot_and_numeric_obfuscation() -> None:
-    fn = cockpit_tailnet_server._is_loopback_bind_host
+    fn = is_loopback_host
+    assert cockpit_tailnet_server.is_loopback_host is is_loopback_host
     assert fn('127.0.0.1') is True
     assert fn('::1') is True
     assert fn('[::1]') is True
     assert fn('localhost') is True
     assert fn('::ffff:127.0.0.1') is True
-    for bad in ('localhost.', '127.0.0.1.', '0x7f000001', '2130706433', '0.0.0.0', '::', '100.95.174.50', ''):
+    for bad in ('testclient', 'testserver', 'localhost.', '127.0.0.1.', '0x7f000001', '2130706433', '0.0.0.0', '::', '100.95.174.50', ''):
         assert fn(bad) is False, bad
+
+
+@pytest.mark.parametrize(
+    'headers, client_addr',
+    [
+        ({'Host': 'testserver'}, ('127.0.0.1', 50000)),
+        ({'Host': 'testclient'}, ('127.0.0.1', 50000)),
+        ({'Origin': 'http://testserver'}, ('127.0.0.1', 50000)),
+        ({'X-Forwarded-Host': 'testserver'}, ('127.0.0.1', 50000)),
+        ({'Forwarded': 'host=testclient'}, ('127.0.0.1', 50000)),
+        ({}, ('testclient', 50000)),
+    ],
+)
+def test_synthetic_test_hostnames_rejected_on_unauthenticated_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    client_addr: tuple[str, int],
+) -> None:
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    pool = _StubModelPool()
+    app = FastAPI()
+    attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=pool))
+
+    real_loopback = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+    assert real_loopback.post('/api/factory/cockpit/model-providers/gemini/login', json={}).status_code == 200
+    pool.calls.clear()
+
+    client = TestClient(app, base_url='http://127.0.0.1', client=client_addr)
+    for path, body in _MUTATING_PROVIDER_ROUTES:
+        r = client.post(path, json=body, headers=headers)
+        assert r.status_code == 403, (headers, client_addr, path, r.status_code, r.text)
+    assert pool.calls == []
 
 
 def test_safe_codex_auth_url_strict_validation() -> None:
@@ -504,7 +539,7 @@ def test_model_provider_errors_are_sanitized_and_bad_inputs_rejected(
 
     app = FastAPI()
     attach_cockpit_routes(app, service=FactoryCockpitService(model_pool=_ErrorPool()))
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     r_login = client.post('/api/factory/cockpit/model-providers/gemini/login')
     assert r_login.status_code == 422

@@ -219,8 +219,8 @@ def test_without_the_scheduler_agent_finalize_and_start_fail_at_once(plan_dir, t
     app = FastAPI()
     service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
                                                                              planner_root=tmp_path / 'planner'))
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
         assert made.status_code == 201, made.text
         run_id = made.json()['run_id']
@@ -272,8 +272,8 @@ def test_scheduler_start_requires_the_actor_model(plan_dir, tmp_path, monkeypatc
     app = FastAPI()
     service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
                                                                              planner_root=tmp_path / 'planner'))
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
         assert made.status_code == 201, made.text
         run_id = made.json()['run_id']
@@ -300,8 +300,8 @@ def test_scheduler_resume_reaches_controller_without_model_api_configuration(pla
     app = FastAPI()
     service = http.attach_scheduler_routes(app, http.FactorySchedulerService(root=tmp_path / 'sched',
                                                                              planner_root=tmp_path / 'planner'))
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         made = client.post('/api/factory/scheduler/init', json={'graph_json': bundle(plan_dir)}, headers=origin)
         assert made.status_code == 201, made.text
         run_id = made.json()['run_id']

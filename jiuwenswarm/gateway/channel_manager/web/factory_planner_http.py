@@ -73,11 +73,11 @@ def _env_set(var_name: str) -> set[str]:
     return {item.strip().lower().rstrip('/') for item in raw.split(',') if item.strip()}
 
 
-def _is_loopback_host(host: str | None) -> bool:
+def is_loopback_host(host: str | None) -> bool:
     if not host:
         return False
     cleaned = host.strip().strip('[]').lower()
-    if cleaned in {'localhost', 'testclient', 'testserver'}:
+    if cleaned == 'localhost':
         return True
     try:
         addr = ipaddress.ip_address(cleaned)
@@ -86,6 +86,21 @@ def _is_loopback_host(host: str | None) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped.is_loopback
     return addr.is_loopback
+
+
+def _authority_is_non_loopback(candidate: str) -> bool:
+    try:
+        parsed = urlsplit(f'http://{candidate}')
+        _ = parsed.port
+        host = parsed.hostname
+    except ValueError:
+        return True
+    return (
+        parsed.username is not None
+        or parsed.password is not None
+        or bool(parsed.path or parsed.query or parsed.fragment)
+        or not is_loopback_host(host)
+    )
 
 
 def _extract_hostname(netloc: str) -> str:
@@ -116,25 +131,17 @@ def _origin_host_is_non_loopback(request: Request) -> bool:
         or parsed.fragment
     ):
         return True
-    return not _is_loopback_host(host)
+    return not is_loopback_host(host)
 
 
 def _host_header_is_non_loopback(request: Request) -> bool:
     url = getattr(request, 'url', None)
-    if url is not None and not _is_loopback_host(url.hostname):
+    if url is not None and not is_loopback_host(url.hostname):
         return True
     raw_host = request.headers.get('host') or ''
     for item in raw_host.split(','):
         candidate = item.strip()
-        if not candidate:
-            continue
-        try:
-            parsed = urlsplit(f'http://{candidate}')
-            _ = parsed.port
-            host = parsed.hostname
-        except ValueError:
-            return True
-        if parsed.username is not None or parsed.password is not None or not _is_loopback_host(host):
+        if candidate and _authority_is_non_loopback(candidate):
             return True
     return False
 
@@ -143,15 +150,7 @@ def _forwarded_host_is_non_loopback(request: Request) -> bool:
     raw_xfh = request.headers.get('x-forwarded-host') or ''
     for item in raw_xfh.split(','):
         candidate = item.strip()
-        if not candidate:
-            continue
-        try:
-            parsed = urlsplit(f'http://{candidate}')
-            _ = parsed.port
-            host = parsed.hostname
-        except ValueError:
-            return True
-        if parsed.username is not None or parsed.password is not None or not _is_loopback_host(host):
+        if candidate and _authority_is_non_loopback(candidate):
             return True
     raw_fwd = request.headers.get('forwarded') or ''
     for entry in raw_fwd.split(','):
@@ -160,15 +159,7 @@ def _forwarded_host_is_non_loopback(request: Request) -> bool:
             if not sep or key.strip().lower() != 'host':
                 continue
             candidate = val.strip().strip('"')
-            if not candidate:
-                return True
-            try:
-                parsed = urlsplit(f'http://{candidate}')
-                _ = parsed.port
-                host = parsed.hostname
-            except ValueError:
-                return True
-            if parsed.username is not None or parsed.password is not None or not _is_loopback_host(host):
+            if not candidate or _authority_is_non_loopback(candidate):
                 return True
     return False
 
@@ -182,7 +173,7 @@ def check_origin(request: Request):
     origin = request.headers.get('origin')
     client_host = (request.client.host if request.client else '') or ''
     trusted_proxies = _env_set('FACTORY_TRUSTED_PROXIES')
-    peer_is_trusted = (not client_host) or _is_loopback_host(client_host) or client_host.strip('[]').lower() in trusted_proxies
+    peer_is_trusted = (not client_host) or is_loopback_host(client_host) or client_host.strip('[]').lower() in trusted_proxies
 
     if not origin:
         if peer_is_trusted:
@@ -224,7 +215,7 @@ def check_origin(request: Request):
     allowed_ports = set(LOCAL_DEV_PROXY_PORTS)
     if configured_dev_port.isdigit():
         allowed_ports.add(int(configured_dev_port))
-    if _is_loopback_host(origin_host) and (not primary_host or _is_loopback_host(server_host)):
+    if is_loopback_host(origin_host) and (not primary_host or is_loopback_host(server_host)):
         if origin_port is None or origin_port in allowed_ports:
             return
     raise HTTPException(403, 'Factory action requires a same-origin request')
@@ -255,7 +246,7 @@ def require_operator_auth(request: Request, *, action: str = 'This action') -> N
     client_host = (request.client.host if request.client else '') or ''
     non_loopback_request = (
         _host_header_is_non_loopback(request)
-        or (bool(client_host) and not _is_loopback_host(client_host))
+        or (bool(client_host) and not is_loopback_host(client_host))
         or _origin_host_is_non_loopback(request)
         or _forwarded_host_is_non_loopback(request)
     )

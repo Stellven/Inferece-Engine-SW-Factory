@@ -125,8 +125,8 @@ def test_live_handoff_stages_chatgpt_worker_login_while_rehearse_stays_isolated(
     sched_svc = FactorySchedulerService(root=tmp_path / 'sched', planner_root=tmp_path / 'planner')
     attach_scheduler_routes(app, sched_svc)
 
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         # 1. Rehearse init must NOT stage worker login (preserves scheduler-only 503 preflight in rehearse)
         reh = client.post(
             '/api/factory/scheduler/init',

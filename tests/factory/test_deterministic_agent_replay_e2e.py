@@ -24,7 +24,8 @@ def test_missing_reviewer_is_a_visible_admission_blocker(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(WaveExecutor, 'run', unexpected_dispatch)
     with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='',
-                                      rsi_ops_dir=tmp_path)) as client:
+                                      rsi_ops_dir=tmp_path),
+                    base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         response = client.post(RUNS, json={'prompt': PROMPT})
         assert response.status_code == 400, response.text
         detail = response.json()['detail']
@@ -329,7 +330,9 @@ def _publish_replay_wave(root, spec, report_digest):
 
 @pytest.fixture
 def replay_cockpit(tmp_path, monkeypatch, wave_java):
+    from base64 import b64encode
     from pathlib import Path
+    import secrets
     import sys
     from threading import Thread
     from time import monotonic, sleep
@@ -343,6 +346,9 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
     root = tmp_path / 'runs'
     dist = default_dist_dir()
     assert (dist / 'index.html').is_file(), 'Build the Cockpit SPA before running replay'
+    token = secrets.token_urlsafe(32)
+    auth_header = 'Basic ' + b64encode(f'operator:{token}'.encode('utf-8')).decode('ascii')
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', token)
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(root))
     monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', str(root))
     monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intents'))
@@ -370,7 +376,10 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
             sleep(0.01)
         assert server.started
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket)), base_url='http://cockpit.test',
-                          timeout=4) as client:
+                          timeout=4) as unauth:
+            assert unauth.post(RUNS, json={'prompt': PROMPT}).status_code == 401
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket)), base_url='http://cockpit.test',
+                          headers={'Authorization': auth_header}, timeout=4) as client:
             yield client, root
     finally:
         server.should_exit = True
@@ -448,7 +457,10 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
 
             def forward(route):
                 request = route.request
-                response = client.request(request.method, request.url, headers=request.headers,
+                headers = dict(request.headers)
+                if not any(key.lower() == 'authorization' for key in headers):
+                    headers['authorization'] = client.headers['Authorization']
+                response = client.request(request.method, request.url, headers=headers,
                                           content=request.post_data_buffer)
                 route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
 

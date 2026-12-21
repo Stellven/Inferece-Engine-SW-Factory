@@ -47,7 +47,7 @@ PINNED_REPO = 'https://github.com/ggml-org/llama.cpp'
 PINNED_REV = '9048bad8d6e3a0f9f1726e238e451181c7e02613'
 
 RUNS = '/api/factory/intent/runs'
-ORIGIN = {'Origin': 'http://testserver'}
+ORIGIN = {'Origin': 'http://127.0.0.1'}
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ def dump_yaml(path: Path, data: Any) -> None:
 def client_for(root: Path, invoke=None) -> TestClient:
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root, ontology_dir=ONTO_DIR, invoke=invoke))
-    return TestClient(app)
+    return TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
 
 def poll_run(client: TestClient, run_id: str, timeout: float = 120.0) -> dict[str, Any]:

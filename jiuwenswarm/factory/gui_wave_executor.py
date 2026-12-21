@@ -350,6 +350,43 @@ class WaveExecutor:
         reviewer_preflight.preflight()
         return list(BUILTIN_WORKER)
 
+    def _spawn_worker(self, command, env, log, **launch):
+        with self._process_lock:
+            if self._closed:
+                raise RuntimeError('Cockpit is shutting down')
+            child = subprocess.Popen(command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT, **launch)
+            self._processes.add(child)
+            return child
+
+    @contextmanager
+    def prepare_recovery(self, directory, packet, result, streams):
+        """Start exactly one worker. It must finish preflight and wait for the native release."""
+        import socket
+
+        from .fresh_recovery import WaitingWorker, require
+
+        request = directory / 'wave-request.json'
+        timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
+        require(timeout > 0)
+        env = _worker_environment(fresh=True, model_snapshot=packet.get('model_snapshot'))
+        fds = tuple(stream.fileno() for stream in streams)
+        parent, child_end = socket.socketpair()
+        with parent, child_end, tempfile.TemporaryFile() as log:
+            command = [*BUILTIN_WORKER, str(request), str(result), '--recover', str(child_end.fileno()), str(fds[2])]
+            child = self._spawn_worker(command, env, log, pass_fds=(*fds, child_end.fileno()))
+            try:
+                child_end.close()
+                parent.settimeout(90)
+                require(parent.recv(1) == b'R' and child.poll() is None)
+                yield WaitingWorker(child, log, parent, timeout)
+            finally:
+                if child.poll() is None:
+                    self._terminate(child)
+                    child.wait()
+                with self._process_lock:
+                    self._processes.discard(child)
+
     def run(self, campaign, iteration, spec, command, *, recovery=None):
         if os.name == 'nt':
             raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
@@ -394,59 +431,50 @@ class WaveExecutor:
             original = owner.read()
             stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
             release = spec.get('release_gate')
-            env = _worker_environment(
-                fresh=fresh,
-                release=bool(release),
-                model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
-            )
-            # A worker in its own session may outlive Cockpit. Keep both the lab and
-            # the specific attempt leased until the last owner exits.
-            launch = {'pass_fds': (lock.fileno(), owner.fileno())}
-            extra = []
             if recovery:
+                child, log, timeout = recovery.worker.process, recovery.worker.log, recovery.worker.timeout
                 fresh_recovery.check_lease(lock.fileno(), self.root / '.gui-wave.lock')
                 fresh_recovery.check_lease(owner.fileno(), request)
-                fd = recovery.controller_lock.fileno()
-                launch['pass_fds'] += (fd,)
-                extra = ['--recover', fresh_recovery.digest(recovery.receipt), str(fd)]
-            if release:
-                from .release_gate.deployment import ROOT
-                env['PYTHONPATH'] = str(ROOT)
-                launch['cwd'] = ROOT
-            timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
-            with tempfile.TemporaryFile() as log:
+                recovery.worker.gate.sendall(fresh_recovery.digest(recovery.receipt).encode('ascii'))
+            else:
+                timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
+                env = _worker_environment(
+                    fresh=fresh,
+                    release=bool(release),
+                    model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
+                )
+                # The worker retains both leases even if Cockpit exits.
+                launch = {'pass_fds': (lock.fileno(), owner.fileno())}
+                if release:
+                    from .release_gate.deployment import ROOT
+                    env['PYTHONPATH'] = str(ROOT)
+                    launch['cwd'] = ROOT
+                log = stack.enter_context(tempfile.TemporaryFile())
+                child = self._spawn_worker([*command, str(request), str(outcome)], env, log, **launch)
+            timed_out = False
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self._terminate(child)
+                code = child.wait()
+            finally:
+                self._terminate(child)
                 with self._process_lock:
-                    if self._closed:
-                        raise RuntimeError('Cockpit is shutting down')
-                    child = subprocess.Popen(
-                        [*command, str(request), str(outcome), *extra], env=env, start_new_session=True,
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
-                    )
-                    self._processes.add(child)
-                timed_out = False
-                try:
-                    code = child.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    self._terminate(child)
-                    code = child.wait()
-                finally:
-                    self._terminate(child)
-                    with self._process_lock:
-                        self._processes.discard(child)
-                    if timed_out or child.returncode:
-                        try:
-                            # A normal error exit can leave a published report awaiting collection.
-                            self._abandon_dispatch(directory, identity.get('attempt_id'),
-                                                   cancelled=timed_out or self._closed or child.returncode < 0)
-                        except (OSError, sqlite3.Error, ValueError) as exc:
-                            # Preserve the worker's own diagnostic even when storage is unavailable.
-                            log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
-                    log.seek(0, os.SEEK_END)
-                    log.seek(max(0, log.tell() - 65536))
-                    (directory / 'worker.log').write_text(
-                        sanitize(log.read().decode(errors='replace')), encoding='utf-8',
-                    )
+                    self._processes.discard(child)
+                if timed_out or child.returncode:
+                    try:
+                        # A normal error exit can leave a published report awaiting collection.
+                        self._abandon_dispatch(directory, identity.get('attempt_id'),
+                                               cancelled=timed_out or self._closed or child.returncode < 0)
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        # Preserve the worker's own diagnostic even when storage is unavailable.
+                        log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - 65536))
+                (directory / 'worker.log').write_text(
+                    sanitize(log.read().decode(errors='replace')), encoding='utf-8',
+                )
             if (request.is_symlink() or not os.path.samestat(os.fstat(owner.fileno()), request.stat())
                     or request.read_bytes() != original):
                 raise attempts.WaveAttemptError(attempts.diagnostic('superseded', 'worker'), 'superseded')
@@ -1580,11 +1608,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     measured = fresh_pin is not None
     if recovery and not measured:
         raise ValueError('Only a fresh Bluezone pause can be recovered')
-    if measured:
+    if recovery:
+        fresh = fresh_recovery.recovery_inputs(directory, spec)
+        quant = fresh.identity['model']['quant']
+    elif measured:
         if release or spec.get('parent') or spec.get('iteration') != 1 or spec.get('wave_id') != directory.name:
             raise ValueError('Fresh Bluezone wave identity is invalid')
-        fresh_bluezone.request({key: spec[key] for key in fresh_bluezone.PUBLIC_FIELDS if key in spec},
-                               retained=bool(recovery))
+        fresh_bluezone.request({key: spec[key] for key in fresh_bluezone.PUBLIC_FIELDS if key in spec})
         fresh = fresh_bluezone.preflight(directory.parent)
         if fresh.identity != fresh_pin:
             raise ValueError('Bluezone inputs changed between Cockpit admission and worker launch')
@@ -1690,8 +1720,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             shutil.copyfile(target_spec, retained_target)
     profile_doc = directory / 'op-profile-sm89.md'
     if recovery:
-        receipt = fresh_recovery.released(directory, spec, *recovery)
         agent_profile = fresh_recovery.measured_profile(directory, fresh, gpus)
+        gate, controller_fd = recovery
+        gate.sendall(b'R')
+        with gate.makefile('rb') as ack:
+            receipt_sha = ack.read(64)
+        fresh_recovery.require(len(receipt_sha) == 64)
+        recovery = receipt_sha.decode('ascii'), controller_fd
+        gate.close()
+        receipt = fresh_recovery.released(directory, spec, *recovery)
         fresh_recovery.require(fresh_recovery.digest(agent_profile) == receipt['profile_sha256'])
         profile_bytes = profile_doc.read_bytes()
         mirror = directory / 'seed-source'
@@ -2192,7 +2229,10 @@ def main():
     if len(sys.argv) != 3:
         if len(sys.argv) != 6 or sys.argv[3] != '--recover':
             raise ValueError('Invalid wave worker invocation')
-        options['recovery'] = (sys.argv[4], int(sys.argv[5]))
+        import socket
+        gate = socket.socket(fileno=int(sys.argv[4]))
+        gate.settimeout(120)
+        options['recovery'] = (gate, int(sys.argv[5]))
     stage = 'setup'
     identity = {}
 
@@ -2208,12 +2248,19 @@ def main():
         identity = {key: spec[key] for key in ('wave_id', 'campaign_id', 'iteration', 'attempt_id') if key in spec}
         result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage, **options))
     except GateError as exc:
+        if 'recovery' in options and gate.fileno() >= 0:
+            gate.close()
+            return 1
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
         import traceback
         traceback.print_exc(file=sys.stderr)
         failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
+        if 'recovery' in options and gate.fileno() >= 0:
+            # Startup never consumed a release. Keep the paused worker files intact for retry.
+            gate.close()
+            return 1
         if stage in ('planner', 'intent') and stage == failure['stage']:
             evidence = stage_evidence(output.parent)
             if evidence.get('stage') == stage and 'stage_status' in evidence:

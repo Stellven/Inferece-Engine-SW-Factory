@@ -34,8 +34,10 @@ def _admit(store, task, batch):
                        outputs=[dict(name='request', kind='lab_request')],
                        ccs=[dict(cc='factory.evidence', outputs=['request'], checker=dict(tools=[]))])
                   for node in batch['cells']]
-    contract = write_contract(store.home, dict(format=node_contract.FORMAT, nodes=[inspection(), *deliveries]))
-    task.update(contract_id=contract, allowed_effects=['workspace.read', 'workspace.write', 'process.exec'])
+    contract = write_contract(store.home / 'planner_handoff',
+                              dict(format=node_contract.FORMAT, nodes=[inspection(), *deliveries]))
+    task['constraints']['contract_sha256'] = recovery.digest(Path(contract).read_bytes())
+    task.update(allowed_effects=['workspace.read', 'workspace.write', 'process.exec'])
     taskgraph.seed_plan(store, store.create_task(task))
     store.advance_decision(TASK, 0, {'hypothesis': 'Inspect the pinned source checkout'})
     final = node_finalize.draft_final(inspection())
@@ -50,7 +52,7 @@ def protected(tmp_path, monkeypatch, request):
     (tmp_path / 'runs').mkdir()
     item = first.start_paused(tmp_path / 'runs', monkeypatch, getattr(request, 'param', '2x1x1'), _admit)
     item.original = recovery.preview(item.root, item.cid)
-    claim = recovery.claim(item.root, item.original)
+    claim = recovery.claim(item.root, item.original, launch=first.ready_worker)
     with claim.locks, Store(item.home) as store:
         item.binding = final_binding.frozen_binding(store, TASK, NODE)
         ctrl = Controller(store=store)
@@ -157,7 +159,7 @@ def test_concurrent_confirmations_release_only_once(protected):
     def submit():
         start.wait(timeout=10)
         try:
-            claim = recovery.claim(item.root, confirmation, follow_up=True)
+            claim = recovery.claim(item.root, confirmation, follow_up=True, launch=first.ready_worker)
         except (ValueError, BlockingIOError):
             return None
         with claim.locks:
@@ -175,7 +177,7 @@ def test_concurrent_confirmations_release_only_once(protected):
 def test_worker_rechecks_prior_receipt_after_release(protected):
     item = protected
     confirmation = recovery.preview(item.root, item.cid, follow_up=True)
-    claim = recovery.claim(item.root, confirmation, follow_up=True)
+    claim = recovery.claim(item.root, confirmation, follow_up=True, launch=first.ready_worker)
     with claim.locks:
         claim.campaign.update(status='running', follow_up_receipt=claim.receipt)
         claim.history.save(claim.campaign)
@@ -234,6 +236,7 @@ def test_no_browser_supplied_correction_or_raw_repeat_start(protected):
                                  'controller-lock', 'changed-during-preflight', 'receipt-failure'])
 def test_rechecks_the_exact_checkpoint_under_lease(protected, monkeypatch, bad):
     item = protected
+    monkeypatch.setattr(item.executor, 'prepare_recovery', first.ready_worker)
     confirm = recovery.preview(item.root, item.cid, follow_up=True)
     old = item.receipt.read_bytes()
     locks = {'wave-lock': item.root / '.gui-wave.lock', 'request-lock': item.directory / 'wave-request.json',
@@ -298,6 +301,30 @@ def test_new_marker_cannot_override_a_terminal_or_foreign_dispatch(protected, in
     client, _ = first._client(item)
     assert client.post(ROUTE, json=_preview(item)).status_code == 409
     _assert_still_paused(item)
+
+
+@pytest.mark.parametrize('failure', ['thread', 'spawn', 'exit', 'history'])
+def test_follow_up_startup_can_retry_without_spending_either_receipt(protected, monkeypatch, failure):
+    original = protected.receipt.read_bytes()
+    first.check_start_failure(protected, monkeypatch, failure, follow_up=True)
+    assert protected.receipt.read_bytes() == original
+    with Store.open_readonly(protected.home) as store:
+        actions = run_pause.records(store, TASK)
+    assert [a['action'] for a in actions] == ['pause', 'resume', 'pause', 'resume', 'pause']
+    assert actions[1]['obs_id'] == protected.first['release_id']
+
+
+@pytest.mark.parametrize('change', ['model', 'contract'])
+def test_follow_up_rejects_changed_worker_request_or_contract(protected, change):
+    confirmation = recovery.preview(protected.root, protected.cid, follow_up=True)
+    if change == 'model':
+        recovery.atomic_json(protected.ledger, dict(protected.campaign, model_path='/changed/model'))
+    else:
+        (protected.home / 'planner_handoff/contract.json').unlink()
+    client, _ = first._client(protected)
+    assert client.post(ROUTE, json=_preview(protected)).status_code == 409
+    assert client.post(ROUTE, json=_resume(confirmation)).status_code == 409
+    _assert_still_paused(protected)
 
 
 @pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires the built Cockpit and Chromium')

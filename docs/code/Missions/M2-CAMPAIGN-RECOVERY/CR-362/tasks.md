@@ -19,3 +19,11 @@ PYTHONPATH=. pytest -o addopts="" -q tests/factory/test_source_claim_handoff.py
 ```
 
 The fixtures use synthetic qualification inputs, staged verification receipts and a controlled pause before any model turn. No live campaign, model, GPU or Lab run was used. The original December 15 campaign directory was unavailable for verification. Recovery fails closed when its records are incomplete.
+
+## Review follow-up
+
+Synced the first-recovery changes from #533 at `fef6ef77b`. Both release paths now wait for the same worker readiness signal and recheck the complete worker request and Scheduler contract before recording a release. The follow-up path checks the original receipt again and writes its own result.
+
+All 84 non-browser tests in the two recovery suites passed on isolated Linux with Python 3.12. The follow-up tests inject thread, spawn, early child exit and ledger write failures. Restarting Cockpit and retrying the same confirmation preserves the first receipt and gives exactly one further release. A changed model or missing handoff contract prevents both preview and confirmation. The two built-SPA tests run separately in CI.
+
+The reported 64-cell run was inspected read-only. Its native journal contains two pause/release pairs with matching receipts, followed by a third pause. It is already past both eligible checkpoints and uses an older ledger layout. Do not reconstruct missing admission records or replay either release. The positive cases use disposable 2-cell and retained 64-cell fixtures.

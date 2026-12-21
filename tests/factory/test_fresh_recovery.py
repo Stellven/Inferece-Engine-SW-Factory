@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -77,14 +78,18 @@ def _park(root, campaign, iteration, spec, admit=None):
                  contract_sha256=contract, graph_sha256=graph_sha, task_id=TASK, run_id=run_id,
                  admitted=[], source_custody=[], scheduler_outcome='paused')
     wave.write_json(directory / 'batch-1.json', batch)
+    scheduler_contract = home / 'planner_handoff/contract.json'
+    scheduler_contract.write_bytes((Path(wave.__file__).parent / 'contracts/star-deepseek-v2.json').read_bytes())
     with Store(home) as store:
-        task = dict(task_id=TASK, objective='Do not redispatch', source={'pre_integration_commit': PINS['seed']['commit']})
+        task = dict(task_id=TASK, objective='Do not redispatch', source={'pre_integration_commit': PINS['seed']['commit']},
+                    contract_id='planner_handoff/contract.json',
+                    constraints={'contract_sha256': recovery.digest(scheduler_contract.read_bytes())})
         if admit:
             admit(store, task, batch)
         else:
             store.create_task(task)
         scheduler.host_record(store, TASK, run_record.CONTRACT_KIND,
-                              dict(sha256=contract, planner_handoff=admission),
+                              dict(sha256=task['constraints']['contract_sha256'], planner_handoff=admission),
                               by='scheduler_handoff', module=run_record.__name__, limitations='test')
         ctrl = Controller(store=store)
         ctrl.pause(TASK, 'Paused at the original checkpoint')
@@ -130,12 +135,13 @@ def start_paused(tmp_path, monkeypatch, shape, admit=None):
         campaign = ctrl.wait_for_campaign(cid, timeout=12)
     if failures:
         raise failures[0]
-    assert campaign['status'] == 'paused', campaign
+    assert campaign['status'] == 'paused', str(campaign)
     assert campaign['completed_iterations'] == 0
     directory = tmp_path / wave.wave_id(cid, 1)
     ledger, start, receipt = recovery._paths(tmp_path, cid)
     return SimpleNamespace(root=tmp_path, cid=cid, directory=directory, home=directory / 'factory-1',
-                           ledger=ledger, start=start, receipt=receipt, executor=executor, campaign=campaign)
+                           ledger=ledger, start=start, receipt=receipt, executor=executor, campaign=campaign,
+                           controller=ctrl)
 
 
 def _client(item, *, operator=True):
@@ -152,6 +158,11 @@ def _client(item, *, operator=True):
 
 def _resume(confirmation):
     return {'action': 'resume', 'confirmation': confirmation}
+
+
+def ready_worker(*args):
+    """Only transaction-level tests replace the already waiting worker."""
+    return nullcontext(SimpleNamespace(process=SimpleNamespace(poll=lambda: None)))
 
 
 @pytest.mark.parametrize('paused', ['2x1x1', '8x1x8'], indirect=True)
@@ -197,6 +208,7 @@ def test_operator_recovers_one_matching_task_after_restart(paused, monkeypatch):
                                  'other-task', 'changed-pause', 'malformed'])
 def test_stale_or_busy_checkpoint_cannot_release(paused, monkeypatch, bad):
     item = paused
+    monkeypatch.setattr(item.executor, 'prepare_recovery', ready_worker)
     confirm = recovery.preview(item.root, item.cid)
     paths = {'ledger': item.ledger, 'marker': item.directory / 'wave-result.json',
              'request': item.directory / 'wave-request.json', 'start': item.start,
@@ -267,7 +279,7 @@ def test_a_pause_request_requires_a_settled_native_session(paused, unfinished):
 
 
 def test_changed_pause_bytes_after_release_prevent_worker_execution(paused):
-    claim = recovery.claim(paused.root, recovery.preview(paused.root, paused.cid))
+    claim = recovery.claim(paused.root, recovery.preview(paused.root, paused.cid), launch=ready_worker)
     with claim.locks:
         with (paused.directory / 'wave-result.json').open('ab') as marker:
             marker.write(b' ')
@@ -278,6 +290,123 @@ def test_changed_pause_bytes_after_release_prevent_worker_execution(paused):
             recovery.preview(paused.root, paused.cid)
     with Store.open_readonly(paused.home) as store:
         assert [row['action'] for row in run_pause.records(store, TASK)] == ['pause', 'resume']
+
+
+@pytest.mark.parametrize('change', ['deleted', 'replaced', 'symlink'])
+def test_scheduler_contract_is_pinned_at_confirmation(paused, change):
+    confirmation = recovery.preview(paused.root, paused.cid)
+    contract = paused.home / 'planner_handoff/contract.json'
+    copy = contract.with_suffix('.backup')
+    contract.rename(copy)
+    if change == 'replaced':
+        contract.write_bytes(copy.read_bytes() + b' ')
+    elif change == 'symlink':
+        contract.symlink_to(copy)
+    with pytest.raises((ValueError, OSError)):
+        recovery.preview(paused.root, paused.cid)
+    client, _ = _client(paused)
+    assert client.post(PREFIX + '/campaign-recovery', json=_resume(confirmation)).status_code == 409
+    assert not paused.receipt.exists()
+
+
+@pytest.mark.parametrize('key,value', [('model_path', '/other/model'), ('model_id', 'different'), ('pack_id', 'other'),
+                                      ('submitted_by', 'another'), ('profiling', {'profile_tier': 'full'}),
+                                      ('bluezone_resident', True)])
+def test_complete_worker_request_is_checked_before_preview(paused, key, value):
+    recovery.atomic_json(paused.ledger, dict(paused.campaign, **{key: value}))
+    with pytest.raises(ValueError):
+        recovery.preview(paused.root, paused.cid)
+
+
+def test_later_native_pause_cannot_be_replayed_as_first_recovery(paused):
+    with Store(paused.home) as store:
+        run_pause.resume(store, TASK, 'Earlier release')
+        ctrl = Controller(store=store)
+        ctrl.pause(TASK, 'Another pause')
+        state = ctrl._load(TASK)
+        assert ctrl._paused(TASK, state)
+        ctrl._finish(TASK, state, 'paused')
+        marker = dict(recovery.pause_marker(paused.directory, 1, store, TASK),
+                      **recovery._identity(paused.campaign['factory_pause']))
+    for name in ('worker-result.json', 'wave-result.json'):
+        wave.write_json(paused.directory / name, marker)
+    paused.campaign.update(factory_pause=marker, pause_sha256=recovery.digest((paused.directory / 'wave-result.json').read_bytes()))
+    recovery.atomic_json(paused.ledger, paused.campaign)
+    with pytest.raises(ValueError):
+        recovery.preview(paused.root, paused.cid)
+
+
+def test_stop_after_round_leaves_a_settled_pause_unchanged(paused):
+    before = paused.ledger.read_bytes()
+    confirmation = recovery.preview(paused.root, paused.cid)
+    stopped = paused.controller.stop_after_current(paused.cid)
+    assert stopped['status'] == 'paused' and not stopped['stop_after_current']
+    assert paused.ledger.read_bytes() == before
+    assert recovery.preview(paused.root, paused.cid) == confirmation
+
+
+def test_cancel_queued_fresh_start_and_retry(paused, monkeypatch):
+    ctrl = paused.controller
+    monkeypatch.setattr(ctrl, 'max_concurrent_runs', lambda: 0)
+    payload = dict(REQUEST, prompt='Queued until cancelled')
+    first = ctrl.start_campaign(payload, fresh=True)
+    assert first['status'] == 'queued'
+    ctrl.stop_after_current(first['campaign_id'])
+    ledger, _, _ = recovery._paths(paused.root, first['campaign_id'])
+    assert recovery.read(ledger)['status'] == 'stopped_gracefully'
+    assert ctrl.start_campaign(payload, fresh=True)['status'] == 'queued'
+
+
+def _fail_start(*args, **kwargs):
+    raise OSError('injected worker startup failure')
+
+
+@pytest.mark.parametrize('fault', ['initial-save', 'thread'])
+def test_retry_after_failed_initial_launch(paused, monkeypatch, fault):
+    ctrl = paused.controller
+    payload = dict(REQUEST, prompt='Start with setup error')
+    with monkeypatch.context() as setup:
+        if fault == 'thread':
+            setup.setattr(threading.Thread, 'start', _fail_start)
+        else:
+            setup.setattr(recovery.CampaignHistory, 'save', _fail_start)
+        with pytest.raises((ValueError, OSError)):
+            ctrl.start_campaign(payload, fresh=True)
+    monkeypatch.setattr(ctrl, 'max_concurrent_runs', lambda: 0)
+    assert ctrl.start_campaign(payload, fresh=True)['status'] == 'queued'
+
+
+def check_start_failure(item, monkeypatch, failure, *, follow_up=False):
+    confirmation = recovery.preview(item.root, item.cid, follow_up=follow_up)
+    route = PREFIX + '/campaign-recovery'
+    payload = dict(action='resume_follow_up' if follow_up else 'resume', confirmation=confirmation)
+    client, ctrl = _client(item)
+    before = item.ledger.read_bytes()
+    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setattr(wave, 'BUILTIN_WORKER', (sys.executable, str(Path(__file__).resolve())))
+    with monkeypatch.context() as setup:
+        if failure == 'thread':
+            setup.setattr(ctrl, '_launch_campaign_thread_locked', _fail_start)
+        elif failure == 'spawn':
+            setup.setattr(wave.subprocess, 'Popen', _fail_start)
+        elif failure == 'history':
+            setup.setattr(recovery.CampaignHistory, 'save', _fail_start)
+        else:
+            setup.setattr(wave, 'BUILTIN_WORKER', (sys.executable, '-c', 'raise SystemExit(1)'))
+        assert client.post(route, json=payload).status_code == 409
+    assert not (item.second if follow_up else item.receipt).exists()
+    assert item.ledger.read_bytes() == before and not item.executor._processes
+    assert item.cid not in ctrl._active_ids and item.cid not in ctrl._threads
+    with Store.open_readonly(item.home) as store:
+        assert run_pause.current(store, TASK)['obs_id'] == confirmation['pause_id']
+    restarted, owner = _client(item)
+    assert restarted.post(route, json=payload).status_code == 200
+    assert owner.wait_for_campaign(item.cid, timeout=30)['status'] == 'paused'
+
+
+@pytest.mark.parametrize('failure', ['thread', 'spawn', 'exit', 'history'])
+def test_worker_start_failure_keeps_the_same_pause_retryable(paused, monkeypatch, failure):
+    check_start_failure(paused, monkeypatch, failure)
 
 
 def test_authenticated_same_origin_only(paused):

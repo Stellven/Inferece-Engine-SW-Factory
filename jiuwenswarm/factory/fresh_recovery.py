@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from socket import socket
 import stat
 import subprocess
 from typing import BinaryIO
@@ -12,7 +13,7 @@ from typing import BinaryIO
 from . import fresh_bluezone as fresh, fresh_bluezone_evidence as evidence, run_pause
 from .contract import atomic_json
 from .file_lock import exclusive_file_lock
-from .gui_wave_attempts import CampaignHistory
+from .gui_wave_attempts import CampaignHistory, wave_spec
 from .store import Store, encoded
 
 
@@ -53,7 +54,7 @@ def _start(campaign):
 def reserve_start(root, campaign):
     """Keep the original Start even if Cockpit restarts while the worker is paused."""
     path, start, _ = _paths(root, campaign['campaign_id'])
-    start.parent.mkdir(mode=0o700, exist_ok=True)
+    start.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = _start(campaign)
     with exclusive_file_lock(start.parent / 'fresh-start.lock'):
         require(not path.exists() and not start.exists() and not start.is_symlink())
@@ -64,7 +65,31 @@ def reserve_start(root, campaign):
                 if expected != prior or not ledger.exists() or read(ledger)['status'] not in (
                         'failed', 'completed', 'stopped_gracefully'):
                     raise ValueError('This Fresh Bluezone request has already started. Use the original campaign.')
-        atomic_json(start, record)
+        history = CampaignHistory(root, campaign['campaign_id'])
+        try:
+            atomic_json(start, record)
+            history.save(campaign)
+        except (OSError, ValueError):
+            # Neither a queue entry nor a worker exists while this lock is held.
+            start.unlink(missing_ok=True)
+            raise
+        return history
+
+
+def abandon_unlaunched(root, campaign, history):
+    """Release only our own failed reservation, never an existing attempt or a pause."""
+    from .gui_wave_executor import wave_id
+
+    cid = campaign['campaign_id']
+    path, start, _ = _paths(root, cid)
+    wave = root / wave_id(cid, 1)
+    with exclusive_file_lock(start.parent / 'fresh-start.lock'):
+        if wave.exists() or wave.is_symlink() or not start.exists() or history.last != history._version():
+            return
+        prior = read(path)
+        if (prior['campaign_id'] == cid and not prior.get('wave_attempts')
+                and read(start) == _start(campaign) == _start(prior)):
+            start.unlink()
 
 
 def _home(directory, index):
@@ -113,7 +138,7 @@ def _identity(request):
     return {key: request[key] for key in ('campaign_id', 'wave_id', 'iteration', 'attempt_id')}
 
 
-def verify_marker(directory, marker, request, store=None):
+def verify_marker(directory, marker, request, store=None, *, first_release=False):
     index, task_id = marker['batch_index'], marker['task_id']
     home = _home(directory, index)
     *_, batch = evidence.retained_batches(directory, request[fresh.MODE], paused_index=index)
@@ -121,6 +146,8 @@ def verify_marker(directory, marker, request, store=None):
     with Store.open_readonly(home) if store is None else nullcontext(store) as native:
         expected = dict(pause_marker(directory, index, native, task_id), **_identity(request))
         require(encoded(marker) == encoded(expected))
+        if first_release:
+            require(len(run_pause.records(native, task_id)) == 1)
 
 
 def _receipt_path(root, cid, follow_up):
@@ -166,12 +193,16 @@ def _inspect(root, cid, store=None, *, follow_up=False):
             and iteration['wave_id'] == directory.name and iteration['iteration'] == 1
             and _identity(request) == _identity(attempt) and campaign['factory_pause'] == marker
             and campaign['pause_sha256'] == digest((directory / 'wave-result.json').read_bytes()))
+    spec = wave_spec(campaign, 1, campaign['initial_parent_winner'], campaign['initial_parent_winner'])
+    expected = dict(spec, **_identity(attempt), parent=None)
+    expected[fresh.MODE] = campaign[fresh.MODE]
+    require(encoded(expected) == encoded(request))
     current_result = worker_result(directory, False) if follow_up else directory / 'worker-result.json'
     require(read(current_result) == marker)
     require(not any(p.exists() or p.is_symlink() for p in (
         directory / 'wave-handoff.json', directory / 'lab-report.json', directory / 'lab/inputs.json',
         _archive(directory, follow_up), worker_result(directory, follow_up))))
-    verify_marker(directory, marker, request, store)
+    verify_marker(directory, marker, request, store, first_release=not follow_up)
     preview = dict(_identity(request), task_id=marker['task_id'], pause_id=marker['pause_id'])
     pins = [digest(ledger), campaign['pause_sha256'], marker]
     if follow_up:
@@ -197,6 +228,14 @@ def check_lease(fd, path):
 
 
 @dataclass
+class WaitingWorker:
+    process: subprocess.Popen
+    log: BinaryIO
+    gate: socket
+    timeout: int
+
+
+@dataclass
 class Recovery:
     campaign: dict
     request: dict
@@ -206,10 +245,21 @@ class Recovery:
     request_lock: BinaryIO
     controller_lock: BinaryIO
     locks: ExitStack
+    worker: WaitingWorker
     follow_up: bool
 
 
-def claim(root, confirmation, *, follow_up=False):
+def recovery_inputs(directory, request):
+    """Repeat retained admission in the launching host and the waiting worker."""
+    require(request['wave_id'] == directory.name and request['iteration'] == 1
+            and not request.get('release_gate') and not request.get('parent'))
+    fresh.request({key: request[key] for key in fresh.PUBLIC_FIELDS if key in request}, retained=True)
+    configured = fresh.preflight(directory.parent)
+    require(configured.identity == request[fresh.MODE])
+    return configured
+
+
+def claim(root, confirmation, *, launch, follow_up=False):
     """Verify again under the wave, attempt, Controller, GPU and SQLite write leases."""
     from .gui_wave_executor import _gpu_ids, gpu_locks
 
@@ -228,10 +278,10 @@ def claim(root, confirmation, *, follow_up=False):
             stream = locks.enter_context(file(path).open('rb'))
             check_lease(stream.fileno(), path)
             streams.append(stream)
-        configured = fresh.preflight(root)
-        require(configured.identity == request[fresh.MODE])
+        configured = recovery_inputs(directory, request)
         gpus = _gpu_ids()
         profile = measured_profile(directory, configured, gpus)
+        worker = locks.enter_context(launch(directory, request, worker_result(directory, follow_up), streams))
         with gpu_locks(gpus), Store(home) as store, ExitStack() as rollback:
             with store._transaction():
                 require(_inspect(root, cid, store, follow_up=follow_up)[0] == checked)
@@ -257,11 +307,20 @@ def claim(root, confirmation, *, follow_up=False):
                 require(not receipt_path.exists() and not receipt_path.is_symlink())
                 rollback.callback(receipt_path.unlink, missing_ok=True)
                 atomic_json(receipt_path, receipt)
+                campaign['follow_up_receipt' if follow_up else 'recovery_receipt'] = receipt
+                campaign['status'] = 'running'
+                campaign.pop('factory_pause')
+                campaign.pop('pause_sha256')
+                campaign['iterations'][0].update(status='running', note='')
+                campaign['wave_attempts'][0]['status'] = 'running'
+                history.save(campaign)
+                rollback.callback(history.save, json.loads(ledger))
+                require(worker.process.poll() is None)
             rollback.pop_all()
             # The committed native observation is authoritative even if notice cleanup fails.
             with suppress(OSError, UnicodeError):
                 run_pause.clear_notice(store, task)
-        return Recovery(campaign, request, receipt, history, *streams, locks.pop_all(), follow_up)
+        return Recovery(campaign, request, receipt, history, *streams, locks.pop_all(), worker, follow_up)
 
 
 def measured_profile(directory, configured, gpus):

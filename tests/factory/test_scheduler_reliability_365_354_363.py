@@ -282,7 +282,7 @@ def test_source_review_preserves_actionable_findings_on_inconclusive(native_sour
             'findings': [
                 {
                     'severity': 'blocker',
-                    'what': 'Read lines 40-65 of src/model.cpp to verify attention mask ```cpp\nint secret = 1;\n```',
+                    'what': 'RAW_REVIEWER_FREE_TEXT_DO_NOT_LEAK',
                     'evidence': 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK',
                 }
             ],
@@ -294,25 +294,35 @@ def test_source_review_preserves_actionable_findings_on_inconclusive(native_sour
     assert res['reviewer_diagnostic'] == 'source_reviewer_inconclusive'
     audit_id = vals['source_checker_audit']['artifact_id']
 
-    # Actionable finding preserved with sanitized text and audit_id as evidence.
-    assert len(vals['findings']) == 1
-    f = vals['findings'][0]
-    assert f['severity'] == 'blocker'
-    assert 'Read lines 40-65 of src/model.cpp' in f['what']
-    assert 'int secret = 1' not in f['what']
-    assert '[code omitted]' in f['what']
-    assert f['evidence'] == audit_id
-
-    # Per-rule {rule, status} preserved; raw evidence omitted.
+    # Declared rule name + status preserved in agent_reply and structured findings; raw reviewer text NEVER leaked.
     rule0 = vals['agent_reply']['rules'][0]
     assert rule0['status'] == 'cant_tell'
-    assert 'rule' in rule0 and rule0['rule']
-    assert 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK' not in json.dumps(vals)
+    assert rule0['rule']
+
+    rule_findings = [f for f in vals['findings'] if f.get('rule') == rule0['rule']]
+    assert len(rule_findings) == 1
+    assert rule_findings[0] == {
+        'severity': 'warning',
+        'what': f"Source review rule cant_tell: {rule0['rule']}",
+        'rule': rule0['rule'],
+        'status': 'cant_tell',
+        'evidence': audit_id,
+    }
+    # Fallback blocker is still present since cant_tell emits a warning, not a blocker.
+    assert any(
+        f['severity'] == 'blocker'
+        and 'Supply additional source evidence' in f['what']
+        and f['evidence'] == audit_id
+        for f in vals['findings']
+    )
+    serialized = json.dumps(vals)
+    assert 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK' not in serialized
+    assert 'RAW_REVIEWER_FREE_TEXT_DO_NOT_LEAK' not in serialized
 
 
 def test_source_review_preserves_findings_on_fail_and_keeps_fallback_when_empty(native_source_review, store, monkeypatch):
-    # Case A: fail with explicit actionable blocker finding -> preserved without duplicate generic fallback.
-    res_with_finding, vals_with_finding = _run_source_review_case(
+    # Case A: fail on a declared rule -> emits structured blocker finding for that rule without leaking raw text.
+    res_rule_fail, vals_rule_fail = _run_source_review_case(
         native_source_review,
         store,
         monkeypatch,
@@ -320,41 +330,60 @@ def test_source_review_preserves_findings_on_fail_and_keeps_fallback_when_empty(
             'verdict': 'fail',
             'first_rule_override': {
                 'status': 'fail',
-                'evidence': 'RAW_FAIL_EVIDENCE',
+                'evidence': 'RAW_FAIL_EVIDENCE_DO_NOT_LEAK',
             },
             'findings': [
                 {
                     'severity': 'blocker',
-                    'what': 'Claimed line 12 in src/model.cpp is actually a comment',
-                    'evidence': 'RAW_FAIL_EVIDENCE',
+                    'what': 'RAW_FAIL_WHAT_DO_NOT_LEAK',
+                    'evidence': 'RAW_FAIL_EVIDENCE_DO_NOT_LEAK',
                 }
             ],
         },
-        label='Failed review with explicit finding',
+        label='Failed review on declared rule',
     )
-    assert res_with_finding['outcome'] == 'fail'
-    audit_id = vals_with_finding['source_checker_audit']['artifact_id']
-    assert len(vals_with_finding['findings']) == 1
-    assert 'Claimed line 12 in src/model.cpp' in vals_with_finding['findings'][0]['what']
-    assert vals_with_finding['findings'][0]['evidence'] == audit_id
-    assert 'RAW_FAIL_EVIDENCE' not in json.dumps(vals_with_finding)
+    assert res_rule_fail['outcome'] == 'fail'
+    audit_id = vals_rule_fail['source_checker_audit']['artifact_id']
+    rule0 = vals_rule_fail['agent_reply']['rules'][0]
+    assert rule0['status'] == 'fail' and rule0['rule']
+    assert vals_rule_fail['findings'] == [
+        {
+            'severity': 'blocker',
+            'what': f"Source review rule fail: {rule0['rule']}",
+            'rule': rule0['rule'],
+            'status': 'fail',
+            'evidence': audit_id,
+        }
+    ]
+    serialized = json.dumps(vals_rule_fail)
+    assert 'RAW_FAIL_EVIDENCE_DO_NOT_LEAK' not in serialized
+    assert 'RAW_FAIL_WHAT_DO_NOT_LEAK' not in serialized
 
-    # Case B: fail with no blocker findings -> fallback blocker finding is appended.
-    res_empty, vals_empty = _run_source_review_case(
+    # Case B: verdict='fail' with all rules passing and only raw reviewer findings ->
+    # fallback blocker finding is appended without leaking raw text.
+    res_fallback, vals_fallback = _run_source_review_case(
         native_source_review,
         store,
         monkeypatch,
         {
             'verdict': 'fail',
-            'first_rule_override': {'status': 'fail'},
-            'findings': [],
+            'findings': [
+                {
+                    'severity': 'blocker',
+                    'what': 'RAW_FALLBACK_WHAT_DO_NOT_LEAK',
+                    'evidence': 'RAW_FALLBACK_EVIDENCE_DO_NOT_LEAK',
+                }
+            ],
         },
-        label='Failed review without explicit finding',
+        label='Failed review without failed rule',
     )
-    assert res_empty['outcome'] == 'fail'
+    assert res_fallback['outcome'] == 'fail'
     assert any(
         f['severity'] == 'blocker'
         and 'Recheck the submitted source claims' in f['what']
-        and f['evidence'] == vals_empty['source_checker_audit']['artifact_id']
-        for f in vals_empty['findings']
+        and f['evidence'] == vals_fallback['source_checker_audit']['artifact_id']
+        for f in vals_fallback['findings']
     )
+    fallback_serialized = json.dumps(vals_fallback)
+    assert 'RAW_FALLBACK_WHAT_DO_NOT_LEAK' not in fallback_serialized
+    assert 'RAW_FALLBACK_EVIDENCE_DO_NOT_LEAK' not in fallback_serialized

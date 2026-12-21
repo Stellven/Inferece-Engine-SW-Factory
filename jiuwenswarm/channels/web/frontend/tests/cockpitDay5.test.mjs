@@ -751,6 +751,16 @@ test('issue #488 shows a GPU wait and reports incomplete delivery counts', () =>
   });
   assert.equal(failed.isRunning, false);
   assert.match(failed.detail, /8 of 16 candidates delivered.*Model endpoint unavailable/);
+  const queued = deriveSimpleProgressState({
+    ...campaign,
+    status: 'queued',
+    deliveries_per_run: 8,
+    wave_attempts: [],
+  });
+  assert.equal(queued.headline, 'Queued');
+  assert.equal(queued.isRunning, true);
+  assert.equal(queued.activeStepIndex, 0);
+  assert.match(queued.detail, /Waiting for an available run slot/);
 });
 
 test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, clarification, progress, and results', () => {

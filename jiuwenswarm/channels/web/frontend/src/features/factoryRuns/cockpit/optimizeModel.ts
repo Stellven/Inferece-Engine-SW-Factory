@@ -348,6 +348,19 @@ export function deriveSimpleProgressState(
     };
   }
 
+  if (status === 'queued') {
+    const budgetSuffix = campaign.deliveries_per_run ? ` · ${campaign.deliveries_per_run} trials/round` : '';
+    return {
+      stage: 'preparing',
+      activeStepIndex: 0,
+      headline: 'Queued',
+      detail: `Waiting for an available run slot (${campaign.iterations_k} round(s)${budgetSuffix}).`,
+      isRunning: true,
+      errorMessage: null,
+      remediationHint: null,
+    };
+  }
+
   // Active / running campaign
   if (lastStage === 'lab_queued') {
     return {

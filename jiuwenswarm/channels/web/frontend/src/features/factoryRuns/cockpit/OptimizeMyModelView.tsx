@@ -86,7 +86,6 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     }
   });
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
-  const [stopping, setStopping] = useState(false);
   const [stoppingCampaignIds, setStoppingCampaignIds] = useState<Record<string, boolean>>({});
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
@@ -150,10 +149,23 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     [allCampaigns],
   );
 
-  const queuedCampaigns = useMemo(
-    () => allCampaigns.filter((c) => c.status === 'queued'),
-    [allCampaigns],
+  const queuedOrderIds = useMemo(
+    () => snapshot?.continuous_runs?.queued_campaign_ids ?? [],
+    [snapshot?.continuous_runs?.queued_campaign_ids],
   );
+
+  const queuedCampaigns = useMemo(() => {
+    const queued = allCampaigns.filter((c) => c.status === 'queued');
+    if (queuedOrderIds.length === 0) return queued;
+    return [...queued].sort((a, b) => {
+      const ia = queuedOrderIds.indexOf(a.campaign_id);
+      const ib = queuedOrderIds.indexOf(b.campaign_id);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return 0;
+    });
+  }, [allCampaigns, queuedOrderIds]);
 
   const stripCampaigns = useMemo(() => {
     if (runningCampaigns.length > 0 || queuedCampaigns.length > 0) {
@@ -291,9 +303,6 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const handleStopCampaign = async (campaignId: string) => {
     setStoppingCampaignIds((prev) => ({ ...prev, [campaignId]: true }));
-    if (activeCampaign?.campaign_id === campaignId) {
-      setStopping(true);
-    }
     try {
       const res = await cockpitApi.stopContinuousRunAfterCurrent(campaignId);
       if (res.ok && res.campaign) {
@@ -302,18 +311,25 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         }
         showToast('Will stop after the current round finishes.');
         void refresh();
+        return;
       }
+      const errMsg = res.detail || `Could not stop run (HTTP ${res.status}).`;
+      setLaunchError(errMsg);
+      showToast(errMsg);
+    } catch {
+      const errMsg = 'Could not reach the Cockpit server to stop the optimization run.';
+      setLaunchError(errMsg);
+      showToast(errMsg);
     } finally {
       setStoppingCampaignIds((prev) => {
         const next = { ...prev };
         delete next[campaignId];
         return next;
       });
-      if (activeCampaign?.campaign_id === campaignId) {
-        setStopping(false);
-      }
     }
   };
+
+  const activeStopping = Boolean(activeCampaign && stoppingCampaignIds[activeCampaign.campaign_id]);
 
   const handleStopOptimization = async () => {
     if (!activeCampaign) return;
@@ -1009,12 +1025,12 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   <button
                     type="button"
                     className="ck-btn ck-btn-ghost"
-                    disabled={stopping}
+                    disabled={activeStopping}
                     onClick={() => void handleStopOptimization()}
                     data-testid="optimize-stop-btn"
                   >
                     <Square size={12} aria-hidden />
-                    <span>{stopping ? 'Stopping…' : 'Stop After Round'}</span>
+                    <span>{activeStopping ? 'Stopping…' : 'Stop After Round'}</span>
                   </button>
                 )}
                 <button
@@ -1171,8 +1187,9 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 {stripCampaigns.map((c) => {
                   const isFocused = activeCampaign?.campaign_id === c.campaign_id;
                   const shortId = c.campaign_id.length > 18 ? `${c.campaign_id.slice(0, 18)}…` : c.campaign_id;
+                  const fifoIdx = queuedOrderIds.indexOf(c.campaign_id);
                   const queueIdx = c.status === 'queued'
-                    ? queuedCampaigns.findIndex((q) => q.campaign_id === c.campaign_id)
+                    ? (fifoIdx >= 0 ? fifoIdx : queuedCampaigns.findIndex((q) => q.campaign_id === c.campaign_id))
                     : -1;
                   const statusLabel =
                     c.status === 'running'
@@ -1204,69 +1221,76 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     <div
                       key={c.campaign_id}
                       data-testid={`optimize-run-row-${c.campaign_id}`}
-                      onClick={() => setSelectedCampaignId(c.campaign_id)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedCampaignId(c.campaign_id);
-                        }
-                      }}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         flexWrap: 'wrap',
                         gap: 8,
-                        padding: '7px 10px',
+                        padding: '5px 8px',
                         borderRadius: 8,
                         border: `1px solid ${isFocused ? '#2563eb' : '#e2e8f0'}`,
                         background: isFocused ? '#eff6ff' : '#ffffff',
-                        cursor: 'pointer',
                         fontSize: 11.5,
                       }}
-                      title={`Focus progress tracker on ${c.campaign_id}`}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                        <code className="ck-mono" style={{ fontWeight: 700, color: '#0f172a', fontSize: 11.5 }} title={c.campaign_id}>
-                          {shortId}
-                        </code>
-                        {c.submitted_by && c.submitted_by.trim() && (
-                          <span
-                            className="ck-pill ck-pill-muted"
-                            style={{ fontSize: 10.5, fontWeight: 700, color: '#334155' }}
-                          >
-                            {c.submitted_by.trim()}
-                          </span>
-                        )}
-                        {c.target_profile && (
-                          <span style={{ fontSize: 11, color: '#64748b' }}>
-                            {c.target_profile}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCampaignId(c.campaign_id)}
+                        aria-pressed={isFocused}
+                        title={`Focus progress tracker on ${c.campaign_id}`}
+                        style={{
+                          flex: '1 1 auto',
+                          minWidth: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          padding: '2px 2px',
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          color: 'inherit',
+                          font: 'inherit',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                          <code className="ck-mono" style={{ fontWeight: 700, color: '#0f172a', fontSize: 11.5 }} title={c.campaign_id}>
+                            {shortId}
+                          </code>
+                          {c.submitted_by && c.submitted_by.trim() && (
+                            <span
+                              className="ck-pill ck-pill-muted"
+                              style={{ fontSize: 10.5, fontWeight: 700, color: '#334155' }}
+                            >
+                              {c.submitted_by.trim()}
+                            </span>
+                          )}
+                          {c.target_profile && (
+                            <span style={{ fontSize: 11, color: '#64748b' }}>
+                              {c.target_profile}
+                            </span>
+                          )}
+                        </span>
                         <span className={`ck-pill ${statusPillClass}`} style={{ fontSize: 10.5 }}>
                           {statusLabel}
                         </span>
-                        {canStop && (
-                          <button
-                            type="button"
-                            className="ck-btn ck-btn-ghost"
-                            disabled={isStoppingThis}
-                            data-testid={`optimize-run-stop-${c.campaign_id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleStopCampaign(c.campaign_id);
-                            }}
-                            style={{ padding: '3px 8px', fontSize: 11 }}
-                          >
-                            <Square size={10} aria-hidden />
-                            <span>{isStoppingThis ? 'Stopping…' : 'Stop'}</span>
-                          </button>
-                        )}
-                      </div>
+                      </button>
+                      {canStop && (
+                        <button
+                          type="button"
+                          className="ck-btn ck-btn-ghost"
+                          disabled={isStoppingThis}
+                          data-testid={`optimize-run-stop-${c.campaign_id}`}
+                          onClick={() => void handleStopCampaign(c.campaign_id)}
+                          style={{ padding: '3px 8px', fontSize: 11, flexShrink: 0 }}
+                        >
+                          <Square size={10} aria-hidden />
+                          <span>{isStoppingThis ? 'Stopping…' : 'Stop'}</span>
+                        </button>
+                      )}
                     </div>
                   );
                 })}

@@ -1961,6 +1961,13 @@ def test_continuous_runs_does_not_hijack_quant_or_kv_fields_into_fresh_bluezone(
     from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FRESH_BLUEZONE_ROUTE
 
     app = FastAPI()
+
+    @app.middleware('http')
+    async def _test_operator_auth(request, call_next):
+        if request.headers.get('X-Test-Operator') == '1':
+            request.state.cockpit_operator_authenticated = True
+        return await call_next(request)
+
     service = attach_cockpit_routes(
         app,
         lab_adapter=LabBridgeAdapter(manager_url='', token=''),
@@ -1986,12 +1993,12 @@ def test_continuous_runs_does_not_hijack_quant_or_kv_fields_into_fresh_bluezone(
     normal_start.assert_called_once_with(payload)
     fresh_start.assert_not_called()
 
-    # Fresh-Bluezone route still enforces _check_fresh_operator (non-loopback denied without operator auth)
-    denied = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers={'Origin': 'https://evil.example'})
+    # Fresh-Bluezone route still enforces _check_fresh_operator (denied without operator auth)
+    denied = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers=ok_origin)
     assert denied.status_code == 403
     fresh_start.assert_not_called()
 
-    allowed = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers=ok_origin)
+    allowed = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers={**ok_origin, 'X-Test-Operator': '1'})
     assert allowed.status_code == 200
     assert allowed.json() == {'ok': True, 'route': 'fresh_bluezone'}
     fresh_start.assert_called_once_with(payload)

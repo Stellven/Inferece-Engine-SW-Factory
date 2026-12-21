@@ -558,6 +558,7 @@ export interface ModelBridgeDiagnostic {
 export interface ContinuousRunCampaign {
   schema: string;
   campaign_id: string;
+  submitted_by?: string | null;
   prompt: string;
   target_profile: string;
   dimension_shape: string | { C: number; D: number; R: number };
@@ -571,7 +572,7 @@ export interface ContinuousRunCampaign {
   model_path?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
-  status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  status: 'queued' | 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
   phase?: string | null;
   observed?: boolean;
   current_iteration: number;
@@ -595,6 +596,9 @@ export interface ContinuousRunCampaign {
 
 export interface ContinuousRunsPayload {
   active_campaign_id: string | null;
+  active_campaign_ids?: string[];
+  queued_campaign_ids?: string[];
+  max_concurrent_runs?: number;
   blocker?: { code: string; message: string };
   campaigns: ContinuousRunCampaign[];
 }
@@ -1024,8 +1028,11 @@ const waveAttempt = fields({
 } satisfies FieldChecks<WaveAttempt>);
 const continuousRuns = fields({
   active_campaign_id: nullable(string),
+  active_campaign_ids: optional(list(string)),
+  queued_campaign_ids: optional(list(string)),
+  max_concurrent_runs: optional(number),
   campaigns: list(fields({
-    campaign_id: string, status: string, prompt: optional(string), target_profile: optional(string),
+    campaign_id: string, submitted_by: optionalText, status: string, prompt: optional(string), target_profile: optional(string),
     iterations_k: number, current_iteration: number, created_at: optional(number), updated_at: number,
     iterations: list(fields({ status: string, iteration: number, note: string, best_decode_tok_s: nullable(number) })),
     wave_attempts: optional(list(waveAttempt)),
@@ -1476,6 +1483,7 @@ export const cockpitApi = {
     model_id?: string;
     pack_id?: string;
     model_path?: string;
+    submitted_by?: string;
   }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {

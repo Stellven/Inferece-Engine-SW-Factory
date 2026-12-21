@@ -1,6 +1,8 @@
 """Use a bound Source Workbench to find edit anchors and compute exact patch digests."""
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 from functools import lru_cache, partial
 
@@ -8,6 +10,79 @@ from jiuwenswarm.ccv2.ccv2 import CCError
 from . import source_claim
 from .source_workbench import MAX_FILE_BYTES, Workbench, replacement_text
 from .store import Store
+
+DISCOVERY_LEDGER_ENV = 'FACTORY_DISCOVERY_LEDGER'
+DISCOVERY_HEAD_ENV = 'FACTORY_DISCOVERY_HEAD'
+MAX_DISCOVERY_ENTRIES = 40
+
+
+def record_discovery(ledger_path, *, head_commit, path, literal, lines, sha256):
+    """Append/dedup a compact source discovery entry in a ledger outside the git worktree."""
+    if not ledger_path or not head_commit or not path or not literal:
+        return None
+    norm_lines = sorted({int(ln) for ln in (lines or ()) if isinstance(ln, int) and ln > 0})[:12]
+    if not norm_lines:
+        return None
+    ledger = Path(ledger_path)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    data = {'head_commit': str(head_commit), 'entries': []}
+    if ledger.exists():
+        try:
+            loaded = json.loads(ledger.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict) and loaded.get('head_commit') == str(head_commit):
+                entries = loaded.get('entries')
+                if isinstance(entries, list):
+                    data['entries'] = [e for e in entries if isinstance(e, dict)]
+        except (OSError, ValueError, TypeError):
+            pass
+    entry = {
+        'path': str(path),
+        'literal': str(literal)[:160],
+        'lines': norm_lines,
+        'sha256': str(sha256 or '')[:64],
+    }
+    key = (entry['path'], entry['literal'])
+    existing = [e for e in data['entries'] if (e.get('path'), e.get('literal')) != key]
+    existing.append(entry)
+    data['entries'] = existing[-MAX_DISCOVERY_ENTRIES:]
+    tmp = ledger.with_suffix(ledger.suffix + f'.tmp.{os.getpid()}')
+    tmp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+    tmp.replace(ledger)
+    return entry
+
+
+def format_discovery_carryover(ledger_path, *, head_commit, max_chars=1500):
+    """Return a concise [PriorSourceDiscovery] carryover block for matching head_commit, else ''."""
+    if not ledger_path or not head_commit or max_chars <= 0:
+        return ''
+    ledger = Path(ledger_path)
+    if not ledger.exists():
+        return ''
+    try:
+        loaded = json.loads(ledger.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return ''
+    if not isinstance(loaded, dict) or loaded.get('head_commit') != str(head_commit):
+        return ''
+    entries = [e for e in loaded.get('entries', ()) if isinstance(e, dict) and e.get('path') and e.get('literal')]
+    if not entries:
+        return ''
+    header = f'[PriorSourceDiscovery head={str(head_commit)[:12]}]'
+    if len(header) > max_chars:
+        return ''
+    out_lines = [header]
+    used = len(header)
+    for e in entries:
+        lns = ','.join(str(x) for x in (e.get('lines') or ())[:8])
+        sha_short = str(e.get('sha256') or '')[:12]
+        line = f"- {e['path']} | {e['literal']} | lines={lns}" + (f" | sha={sha_short}" if sha_short else '')
+        if used + 1 + len(line) > max_chars:
+            break
+        out_lines.append(line)
+        used += 1 + len(line)
+    if len(out_lines) == 1:
+        return ''
+    return '\n'.join(out_lines)
 
 
 def _native_result(host, release, capability, inputs):
@@ -159,6 +234,35 @@ def register(server, catalog):
         result = dict(path=path, sha256=digest, **_matches(lines, literal, start_line, limit))
         if also_find:
             result['also_found'] = {term: _matches(lines, term, start_line, limit) for term in dict.fromkeys(also_find)}
+        ledger_path = os.environ.get(DISCOVERY_LEDGER_ENV)
+        if ledger_path:
+            try:
+                head_commit = os.environ.get(DISCOVERY_HEAD_ENV) or ''
+                if not head_commit and 'inspect' in caps:
+                    _, info = _native_result(catalog.host, release, 'inspect', {'limit': 1})
+                    head_commit = info.get('head') or ''
+                if head_commit:
+                    if result.get('matches'):
+                        record_discovery(
+                            ledger_path,
+                            head_commit=head_commit,
+                            path=path,
+                            literal=literal,
+                            lines=[m['line'] for m in result['matches']],
+                            sha256=digest,
+                        )
+                    for term, sub in (result.get('also_found') or {}).items():
+                        if sub.get('matches'):
+                            record_discovery(
+                                ledger_path,
+                                head_commit=head_commit,
+                                path=path,
+                                literal=term,
+                                lines=[m['line'] for m in sub['matches']],
+                                sha256=digest,
+                            )
+            except Exception:  # noqa: BLE001 - discovery ledger must never break cc_source_find
+                pass
         return result
 
     if 'edit' in caps:

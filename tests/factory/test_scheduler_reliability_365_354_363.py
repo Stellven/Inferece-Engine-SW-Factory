@@ -1,0 +1,360 @@
+"""V-Model L1/L2 tests for Track 2 Scheduler & Actor Reliability Fixes (#365, #363, #354)."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from jiuwenswarm.factory import actor_source_tools, node_check, run_pause
+from jiuwenswarm.factory.controller import Controller
+from test_node_kit_fixtures import source_rule_replies
+from test_source_checker_evidence import PATH as SOURCE_PATH, native_source_review  # noqa: F401 - pytest fixture
+
+
+# ---------------------------------------------------------------------------
+# #363 — Distinguish requested pause from settled checkpoint
+# ---------------------------------------------------------------------------
+
+
+def test_run_pause_requested_settled_resumed_lifecycle(store):
+    store.create_task(dict(task_id='p363', objective='test pause lifecycle', constraints={}))
+
+    assert run_pause.current(store, 'p363') is None
+    assert run_pause.status(store, 'p363') == {'state': 'none', 'pause': None, 'settled': None}
+
+    req = run_pause.pause(store, 'p363', 'operator inspecting checkpoint', by='operator')
+    assert req['action'] == 'pause'
+    assert req['state'] == 'requested'
+
+    st_req = run_pause.status(store, 'p363')
+    assert st_req['state'] == 'requested'
+    assert st_req['pause']['obs_id'] == req['obs_id']
+    assert st_req['pause']['settled'] is False
+    assert st_req['settled'] is None
+
+    cur_req = run_pause.current(store, 'p363')
+    assert cur_req is not None and cur_req['obs_id'] == req['obs_id'] and cur_req['settled'] is False
+
+    checkpoint = {'outcome': 'paused', 'turns': 3, 'pending_attempts': ['att-1']}
+    settled = run_pause.settle(store, 'p363', pause_id=req['obs_id'], checkpoint=checkpoint)
+    assert settled['action'] == 'pause_settled'
+    assert settled['state'] == 'settled'
+    assert settled['pause'] == req['obs_id']
+    assert settled['checkpoint'] == checkpoint
+
+    # Idempotent settle returns already=True without creating a duplicate observation.
+    settled_again = run_pause.settle(store, 'p363', pause_id=req['obs_id'], checkpoint=checkpoint)
+    assert settled_again['already'] is True
+    assert settled_again['obs_id'] == settled['obs_id']
+
+    # records() preserves backwards compatibility (excludes pause_settled unless include_settled=True).
+    assert len(run_pause.records(store, 'p363')) == 1
+    assert len(run_pause.records(store, 'p363', include_settled=True)) == 2
+
+    st_set = run_pause.status(store, 'p363')
+    assert st_set['state'] == 'settled'
+    assert st_set['pause']['obs_id'] == req['obs_id']
+    assert st_set['pause']['settled'] is True
+    assert st_set['pause']['checkpoint'] == checkpoint
+    assert st_set['settled']['obs_id'] == settled['obs_id']
+
+    cur_set = run_pause.current(store, 'p363')
+    assert cur_set is not None
+    assert cur_set['obs_id'] == req['obs_id']
+    assert cur_set['settled'] is True
+    assert cur_set['settled_at'] == settled['at']
+    assert cur_set['checkpoint'] == checkpoint
+
+    # current_in() on a store dump matches current().
+    snap = run_pause.current_in(store.dump('p363'))
+    assert snap is not None
+    assert snap['obs_id'] == req['obs_id']
+    assert snap['settled'] is True
+    assert snap['state'] == 'settled'
+    assert snap['checkpoint'] == checkpoint
+
+    # resume() clears the settled pause cleanly.
+    resumed = run_pause.resume(store, 'p363', 'ready to continue')
+    assert resumed['action'] == 'resume'
+    assert resumed['pause'] == req['obs_id']
+    assert run_pause.current(store, 'p363') is None
+    assert run_pause.current_in(store.dump('p363')) is None
+    assert run_pause.status(store, 'p363') == {'state': 'none', 'pause': None, 'settled': None}
+
+
+def test_controller_settles_pause_when_parking(tmp_path, store):
+    store.create_task(dict(task_id='ctrl363', objective='controller settles pause', constraints={}))
+    ctrl = Controller(store=store, facade=object())
+    paused = ctrl.pause('ctrl363', 'pause before actor turn')
+    assert run_pause.status(store, 'ctrl363')['state'] == 'requested'
+
+    result = asyncio.run(ctrl.run('ctrl363'))
+    assert result['outcome'] == 'paused'
+    assert result['paused']['obs_id'] == paused['obs_id']
+    assert result['paused']['settled'] is True
+    assert result['paused']['state'] == 'settled'
+    assert result['paused']['checkpoint']['outcome'] == 'paused'
+
+    st = run_pause.status(store, 'ctrl363')
+    assert st['state'] == 'settled'
+    assert st['settled']['pause'] == paused['obs_id']
+
+
+# ---------------------------------------------------------------------------
+# #354 — Carry scoped source discovery across bounded Actor turns
+# ---------------------------------------------------------------------------
+
+
+def test_discovery_ledger_persists_outside_git_and_respects_head_and_bounds(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init'], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=repo, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
+    (repo / 'engine.cpp').write_text('int kv_cache_init() { return 0; }\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'engine.cpp'], cwd=repo, check=True)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+
+    ledger = tmp_path / 'receipts' / 'source-discovery' / 'scope.json'
+    sha = hashlib.sha256(b'engine.cpp').hexdigest()
+
+    actor_source_tools.record_discovery(
+        ledger, head_commit=head, path='engine.cpp', literal='kv_cache_init', lines=[1], sha256=sha
+    )
+    # Deduplicates same (path, literal) with updated line list.
+    actor_source_tools.record_discovery(
+        ledger, head_commit=head, path='engine.cpp', literal='kv_cache_init', lines=[1, 14], sha256=sha
+    )
+
+    # Git working tree must remain completely clean.
+    git_status = subprocess.check_output(['git', 'status', '--porcelain'], cwd=repo, text=True)
+    assert git_status.strip() == ''
+
+    # Matching commit returns concise carryover.
+    carryover = actor_source_tools.format_discovery_carryover(ledger, head_commit=head, max_chars=1500)
+    assert carryover.startswith(f'[PriorSourceDiscovery head={head[:12]}]')
+    assert 'engine.cpp' in carryover
+    assert 'kv_cache_init' in carryover
+    assert 'lines=1,14' in carryover
+    assert len(carryover) <= 1500
+
+    # Stale commit returns empty string.
+    assert actor_source_tools.format_discovery_carryover(ledger, head_commit='0' * 40) == ''
+    # Missing ledger returns empty string.
+    assert actor_source_tools.format_discovery_carryover(tmp_path / 'missing.json', head_commit=head) == ''
+
+    # Bound entries to MAX_DISCOVERY_ENTRIES and enforce max_chars.
+    for i in range(60):
+        actor_source_tools.record_discovery(
+            ledger, head_commit=head, path=f'src/mod_{i}.cpp', literal=f'sym_{i}', lines=[i + 1], sha256=sha
+        )
+    stored = json.loads(ledger.read_text(encoding='utf-8'))
+    assert len(stored['entries']) == actor_source_tools.MAX_DISCOVERY_ENTRIES
+
+    tight = actor_source_tools.format_discovery_carryover(ledger, head_commit=head, max_chars=260)
+    assert tight.startswith(f'[PriorSourceDiscovery head={head[:12]}]')
+    assert len(tight) <= 260
+
+
+def test_cc_source_find_records_matches_to_discovery_ledger(tmp_path, monkeypatch):
+    src_text = 'line1\nvoid target_kernel() {}\nvoid helper_fn() {}\n'
+    src_sha = hashlib.sha256(src_text.encode('utf-8')).hexdigest()
+    head = 'a' * 40
+    ledger = tmp_path / 'tool-receipts' / 'source-discovery' / 'actor.json'
+
+    class FakeServer:
+        def __init__(self):
+            self.tools = {}
+
+        def tool(self):
+            def decorator(fn):
+                self.tools[fn.__name__] = fn
+                return fn
+            return decorator
+
+    class FakeHost:
+        def describe(self, release):
+            return {'capabilities': {'read': {}, 'inspect': {}}}
+
+        def call(self, release, capability, inputs):
+            if capability == 'read':
+                offset = inputs['offset']
+                limit = inputs['limit']
+                raw = src_text.encode('utf-8')
+                chunk = raw[offset:offset + limit]
+                nxt = offset + len(chunk) if offset + len(chunk) < len(raw) else None
+                return {
+                    'state': 'succeeded',
+                    'completeness': 'complete',
+                    'call': 'call-1',
+                    'outputs': {
+                        'result': {
+                            'path': inputs['path'],
+                            'sha256': src_sha,
+                            'bytes': len(raw),
+                            'text': chunk.decode('utf-8'),
+                            'next_offset': nxt,
+                        }
+                    },
+                }
+            if capability == 'inspect':
+                return {
+                    'state': 'succeeded',
+                    'completeness': 'complete',
+                    'call': 'call-inspect',
+                    'outputs': {'result': {'head': head, 'root': str(tmp_path), 'tree': 'b' * 40, 'status': []}},
+                }
+            raise AssertionError(f'unexpected capability {capability}')
+
+    class FakeCatalog:
+        dispatch_digest = 'd' * 64
+        host = FakeHost()
+
+        def release_for(self, cc):
+            if cc == 'factory.source_workbench':
+                return 'rel-sw'
+            raise actor_source_tools.CCError('NOT_FOUND', 'missing')
+
+    server = FakeServer()
+    actor_source_tools.register(server, FakeCatalog())
+    monkeypatch.setenv(actor_source_tools.DISCOVERY_LEDGER_ENV, str(ledger))
+    monkeypatch.setenv(actor_source_tools.DISCOVERY_HEAD_ENV, head)
+
+    res = server.tools['cc_source_find'](path='kernels/attn.cpp', literal='target_kernel', also_find=['helper_fn'])
+    assert res['matches'][0]['line'] == 2
+    assert res['also_found']['helper_fn']['matches'][0]['line'] == 3
+
+    carryover = actor_source_tools.format_discovery_carryover(ledger, head_commit=head)
+    assert 'kernels/attn.cpp' in carryover
+    assert 'target_kernel' in carryover
+    assert 'helper_fn' in carryover
+
+
+# ---------------------------------------------------------------------------
+# #365 — Preserve actionable Source Workbench findings on inconclusive/failed source_review
+# ---------------------------------------------------------------------------
+
+
+def _run_source_review_case(native_source_review, store, monkeypatch, reply_payload, *, label='Verify source claims'):
+    from jiuwenswarm.factory.api import dispatch
+
+    call, candidate, submit, _, _ = native_source_review
+
+    class CustomReviewer:
+        identity = 'fixture:source-365'
+        calls = 0
+
+        def __call__(self, prompt, *, role, workspace):
+            self.calls += 1
+            packet = json.loads(prompt.splitlines()[-1])
+            rows = source_rule_replies(packet)
+            if reply_payload.get('first_rule_override'):
+                rows[0].update(reply_payload['first_rule_override'])
+            return json.dumps({
+                'verdict': reply_payload['verdict'],
+                'rules': rows,
+                'findings': reply_payload.get('findings', []),
+            })
+
+    monkeypatch.setattr(node_check, 'default_reviewer', lambda: CustomReviewer())
+    ref, read = call('read', path=SOURCE_PATH)
+    res = submit(candidate(ref, read), label=label)
+    obs = dispatch(store.scoped('task'), 'task', 'evidence.read', {'inputs': {'id': res['obs_id']}})
+    return res, obs['values']
+
+
+def test_source_review_preserves_actionable_findings_on_inconclusive(native_source_review, store, monkeypatch):
+    res, vals = _run_source_review_case(
+        native_source_review,
+        store,
+        monkeypatch,
+        {
+            'verdict': 'cant_tell',
+            'first_rule_override': {
+                'status': 'cant_tell',
+                'evidence': 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK',
+            },
+            'findings': [
+                {
+                    'severity': 'blocker',
+                    'what': 'Read lines 40-65 of src/model.cpp to verify attention mask ```cpp\nint secret = 1;\n```',
+                    'evidence': 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK',
+                }
+            ],
+        },
+        label='Inconclusive review claim',
+    )
+    assert res['outcome'] == 'error'
+    assert res['error_kind'] == 'missing_input'
+    assert res['reviewer_diagnostic'] == 'source_reviewer_inconclusive'
+    audit_id = vals['source_checker_audit']['artifact_id']
+
+    # Actionable finding preserved with sanitized text and audit_id as evidence.
+    assert len(vals['findings']) == 1
+    f = vals['findings'][0]
+    assert f['severity'] == 'blocker'
+    assert 'Read lines 40-65 of src/model.cpp' in f['what']
+    assert 'int secret = 1' not in f['what']
+    assert '[code omitted]' in f['what']
+    assert f['evidence'] == audit_id
+
+    # Per-rule {rule, status} preserved; raw evidence omitted.
+    rule0 = vals['agent_reply']['rules'][0]
+    assert rule0['status'] == 'cant_tell'
+    assert 'rule' in rule0 and rule0['rule']
+    assert 'RAW_SECRET_EVIDENCE_DO_NOT_LEAK' not in json.dumps(vals)
+
+
+def test_source_review_preserves_findings_on_fail_and_keeps_fallback_when_empty(native_source_review, store, monkeypatch):
+    # Case A: fail with explicit actionable blocker finding -> preserved without duplicate generic fallback.
+    res_with_finding, vals_with_finding = _run_source_review_case(
+        native_source_review,
+        store,
+        monkeypatch,
+        {
+            'verdict': 'fail',
+            'first_rule_override': {
+                'status': 'fail',
+                'evidence': 'RAW_FAIL_EVIDENCE',
+            },
+            'findings': [
+                {
+                    'severity': 'blocker',
+                    'what': 'Claimed line 12 in src/model.cpp is actually a comment',
+                    'evidence': 'RAW_FAIL_EVIDENCE',
+                }
+            ],
+        },
+        label='Failed review with explicit finding',
+    )
+    assert res_with_finding['outcome'] == 'fail'
+    audit_id = vals_with_finding['source_checker_audit']['artifact_id']
+    assert len(vals_with_finding['findings']) == 1
+    assert 'Claimed line 12 in src/model.cpp' in vals_with_finding['findings'][0]['what']
+    assert vals_with_finding['findings'][0]['evidence'] == audit_id
+    assert 'RAW_FAIL_EVIDENCE' not in json.dumps(vals_with_finding)
+
+    # Case B: fail with no blocker findings -> fallback blocker finding is appended.
+    res_empty, vals_empty = _run_source_review_case(
+        native_source_review,
+        store,
+        monkeypatch,
+        {
+            'verdict': 'fail',
+            'first_rule_override': {'status': 'fail'},
+            'findings': [],
+        },
+        label='Failed review without explicit finding',
+    )
+    assert res_empty['outcome'] == 'fail'
+    assert any(
+        f['severity'] == 'blocker'
+        and 'Recheck the submitted source claims' in f['what']
+        and f['evidence'] == vals_empty['source_checker_audit']['artifact_id']
+        for f in vals_empty['findings']
+    )

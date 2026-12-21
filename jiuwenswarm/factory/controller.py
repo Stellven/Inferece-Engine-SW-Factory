@@ -645,6 +645,21 @@ class Controller:
         state['tick'] = None
         state['finished'] = self.clock()
         self._save(task_id, state)
+        if outcome == 'paused':
+            from . import run_pause
+            paused = run_pause.current(self.store, task_id)
+            if paused and not paused.get('settled'):
+                run_pause.settle(
+                    self.store,
+                    task_id,
+                    pause_id=paused['obs_id'],
+                    checkpoint=dict(
+                        outcome=outcome,
+                        turns=state.get('turns', 0),
+                        pending_attempts=list(state.get('pending_attempts', [])),
+                        stop_reason=state.get('stop_reason'),
+                    ),
+                )
         return self.status(task_id)
 
     def _custody_complete(self, task):
@@ -1447,7 +1462,8 @@ class Controller:
             held = {n['node_id']: n['hold'] for n in plan_get(self.store, task_id)['nodes'] if n.get('hold')}
         except Exception:  # noqa: BLE001 - a task without a plan holds nothing
             held = {}
-        pause_keys = ('reason', 'by', 'at', 'cancel_jobs', 'obs_id', 'failure_classification', 'scheduler_turn')
+        pause_keys = ('reason', 'by', 'at', 'cancel_jobs', 'obs_id', 'failure_classification', 'scheduler_turn',
+                      'state', 'settled', 'settled_at', 'checkpoint')
         return dict(paused=None if pause is None else {k: pause[k] for k in pause_keys if k in pause},
                     held_nodes=held, pause_records=len(records(self.store, task_id)),
                     pending_operator_notes=pending_summary(self.home, task_id, state))

@@ -2746,13 +2746,52 @@ class NodeChecks:
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
                     if source_review:
-                        values['agent_reply'] = dict(verdict=reply['verdict'],
-                            rules=[dict(status=row['status']) for row in reply['rules']])
-                        if not passed:
+                        audit_id = values['source_checker_audit']['artifact_id']
+                        sanitized_rules = []
+                        for row in reply.get('rules', ()):
+                            if not isinstance(row, dict):
+                                continue
+                            entry = {'status': row['status']}
+                            if row.get('rule'):
+                                rule_text = re.sub(r'```[\s\S]*?```', '[code omitted]', str(row['rule']))
+                                entry['rule'] = ' '.join(rule_text.split())[:200]
+                            raw_reason = row.get('reason')
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                reason_text = re.sub(r'```[\s\S]*?```', '[code omitted]', raw_reason)
+                                reason_text = ' '.join(reason_text.split())
+                                if len(reason_text) > 300:
+                                    reason_text = reason_text[:297].rstrip() + '...'
+                                if reason_text:
+                                    entry['reason'] = reason_text
+                            sanitized_rules.append(entry)
+                        values['agent_reply'] = dict(verdict=reply['verdict'], rules=sanitized_rules)
+                        for item in reply.get('findings', ()):
+                            if not isinstance(item, dict):
+                                continue
+                            raw_what = item.get('what')
+                            if not isinstance(raw_what, str) or not raw_what.strip():
+                                continue
+                            what_text = re.sub(r'```[\s\S]*?```', '[code omitted]', raw_what)
+                            what_text = ' '.join(what_text.split())
+                            if len(what_text) > 300:
+                                what_text = what_text[:297].rstrip() + '...'
+                            if not what_text:
+                                continue
+                            finding = dict(
+                                severity=item.get('severity') or 'blocker',
+                                what=what_text,
+                                evidence=audit_id,
+                            )
+                            if isinstance(item.get('likely_cause'), str) and item['likely_cause'].strip():
+                                finding['likely_cause'] = ' '.join(item['likely_cause'].split())[:80]
+                            if isinstance(item.get('output'), str) and item['output'].strip():
+                                finding['output'] = ' '.join(item['output'].split())[:120]
+                            values['findings'].append(finding)
+                        if not passed and not any(f.get('severity') == 'blocker' for f in values['findings']):
                             values['findings'].append(dict(severity='blocker',
                                 what=('Supply additional source evidence for the incomplete review.' if inconclusive
                                       else 'Recheck the submitted source claims against the authenticated receipts.'),
-                                evidence=values['source_checker_audit']['artifact_id']))
+                                evidence=audit_id))
                         reply = dict(findings=[], rules=[])
                     else:
                         values['agent_reply'] = reply

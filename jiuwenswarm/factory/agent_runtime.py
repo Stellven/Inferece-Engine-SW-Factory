@@ -321,6 +321,31 @@ def _handoff_allows(packet, arguments):
         name: {'checkout': packet['checkout']} for name in names}
 
 
+async def _git_head_commit(checkout):
+    """Return current git HEAD SHA for checkout, or '' if unavailable."""
+    if not checkout:
+        return ''
+    try:
+        process = await asyncio.create_subprocess_exec(
+            'git', '--no-optional-locks', 'rev-parse', 'HEAD',
+            cwd=checkout, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return ''
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 5)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return ''
+    return stdout.decode('utf-8', errors='replace').strip() if process.returncode == 0 else ''
+
+
 async def _has_working_diff(checkout):
     """Avoid spending a handoff on a pristine checkout, and do not refresh its index."""
     try:
@@ -468,6 +493,30 @@ async def _run(request, mcp_path, role, events, settings):
     env.update(server.get('env', {}))
     if role == 'actor' and 'factory_turn' in request.params:
         env['FACTORY_TURN'] = str(request.params['factory_turn'])
+    receipt_dir = (
+        env.get('FACTORY_RECEIPT_DIR')
+        or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
+        or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
+    )
+    if receipt_dir and env.get('FACTORY_TASK_ID'):
+        task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
+        receipt_dir = Path(receipt_dir) / task_scope
+    discovery_carryover = ''
+    if role == 'actor' and receipt_dir:
+        from .actor_source_tools import (
+            DISCOVERY_HEAD_ENV,
+            DISCOVERY_LEDGER_ENV,
+            format_discovery_carryover,
+        )
+        node_scope = hashlib.sha256(
+            f"{env.get('FACTORY_TASK_ID', '')}:{env.get('FACTORY_NODE_ID', '')}".encode()
+        ).hexdigest()[:24]
+        ledger_path = Path(receipt_dir) / 'source-discovery' / f'{node_scope}.json'
+        env[DISCOVERY_LEDGER_ENV] = str(ledger_path)
+        head_commit = await _git_head_commit(env.get('FACTORY_WORKSPACE'))
+        if head_commit:
+            env[DISCOVERY_HEAD_ENV] = head_commit
+            discovery_carryover = format_discovery_carryover(ledger_path, head_commit=head_commit)
     params = StdioServerParameters(command=server['command'], args=server['args'], env=env,
                                    cwd=env['FACTORY_WORKSPACE'])
     instructions = (f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
@@ -490,6 +539,8 @@ async def _run(request, mcp_path, role, events, settings):
                          'and publish it by path via factory.evidence.publish(type="artifact", '
                          'record={"path": "<relative_or_abs_path>", "media_type": "text/markdown"}), then cite '
                          'the returned artifact_id in observations or node_check refs.')
+        if discovery_carryover:
+            instructions += '\n\n' + discovery_carryover
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
@@ -521,14 +572,6 @@ async def _run(request, mcp_path, role, events, settings):
                 instructions += (' If a repair supplies a retained Source Workbench input, inspect its origin '
                                  'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
                                  'and path. On a stale preimage, inspect and reconcile the existing edits.')
-            receipt_dir = (
-                env.get('FACTORY_RECEIPT_DIR')
-                or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
-                or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
-            )
-            if receipt_dir and env.get('FACTORY_TASK_ID'):
-                task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
-                receipt_dir = Path(receipt_dir) / task_scope
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,

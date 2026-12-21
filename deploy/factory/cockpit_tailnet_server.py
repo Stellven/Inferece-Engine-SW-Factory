@@ -449,8 +449,6 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    import uvicorn
-
     args = _parse_args()
     if args.release_gate:
         from jiuwenswarm.factory.release_gate.contract import RELEASE_PORT
@@ -473,6 +471,8 @@ def main() -> None:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    import uvicorn
+
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)
 
 

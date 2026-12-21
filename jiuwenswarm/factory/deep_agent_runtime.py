@@ -358,6 +358,19 @@ def build_factory_deep_agent(
     compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
     rails: list[DeepAgentRail] = [compaction_rail, wrap_up_rail]
+    if role in ('scheduler', 'actor'):
+        from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
+        from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
+
+        # Bound accumulated reads, including parallel batches. Factory owns the
+        # receipts, so use in-memory previews without a second workspace or LLM.
+        window = ToolResultWindowProcessorConfig(
+            tool_names=['cc_call', 'cc_describe', 'cc_source_find', 'cc_source_recheck_ranges',
+                        'cc_read_receipt', 'cc_list'],
+            keep_last_k=6, min_offload_chars=DEFAULT_MAX_TOOL_OUTPUT_BYTES + 1,
+            small_result_trim_size=480,
+        )
+        rails.append(ContextProcessorRail(preset=False, processors=('ToolResultWindowProcessor', window)))
 
     card = AgentCard(id=agent_id or f'factory-{role}-{uuid.uuid4().hex[:12]}', name=role)
     planning_on = bool(enable_task_planning) if enable_task_planning is not None else False

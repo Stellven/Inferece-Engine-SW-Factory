@@ -23,7 +23,7 @@ import httpx
 import openai
 import pytest
 
-from jiuwenswarm.factory import deep_agent_runtime, node_check, scheduler, scheduler_direct, variant_matrix
+from jiuwenswarm.factory import node_check, scheduler, scheduler_direct, variant_matrix
 from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.node_check import CheckError, NodeChecks
 from jiuwenswarm.factory.node_finalize import draft_final
@@ -96,7 +96,7 @@ def _seed_preliminary_task(store, tmp_path, monkeypatch, *, task_id: str, object
     return integrate
 
 
-def _seed_inspect_task(store, tmp_path, monkeypatch, *, task_id: str, model_name: str, objective: str, review: bool = True):
+def _seed_inspect_task(store, tmp_path, monkeypatch, *, task_id: str, model_name: str, objective: str, review: bool = True, criterion=None):
     if not (tmp_path / 'contract-capsules').exists():
         install_contract_capsules(tmp_path, monkeypatch)
     nodes = tiny_nodes()
@@ -111,7 +111,7 @@ def _seed_inspect_task(store, tmp_path, monkeypatch, *, task_id: str, model_name
             name='engine_map',
             kind='evidence',
             required=True,
-            criteria=[f'Document the {model_name} hot-path files and tensor shapes.'],
+            criteria=[criterion or f'Document the {model_name} hot-path files and tensor shapes.'],
         )],
         work=dict(helpful_ccs=[CC], eligible_ccs=[CC]),
         ccs=[dict(cc=CC, outputs=['engine_map'], checker={'tools': []})],
@@ -366,6 +366,8 @@ async def test_chunk2_transport_retry_model_recovers_http_500_with_single_hint(m
         return {'content': 'published via path'}
 
     original_messages = [{'role': 'user', 'content': 'Map Nova-14B-MoE engine kernels and publish engine_map.md'}]
+    from jiuwenswarm.factory import deep_agent_runtime
+
     model = deep_agent_runtime._TransportRetryModel.__new__(deep_agent_runtime._TransportRetryModel)
 
     with patch.object(deep_agent_runtime.Model, 'invoke', fake_super_invoke):
@@ -807,3 +809,33 @@ def test_chunk4_combine_cdr_cxdr_with_quant_and_memory_options_for_nova_14b_moe(
     assert validate_combo_traits(exact_combo) == (True, [])
     assert effective_gate_policy(quant_combo) == 'quality_non_inferiority'
     assert effective_gate_policy(exact_combo) == 'bit_exact'
+
+
+def test_binding_only_granite_preserves_planner_text_in_preview_and_admission(store, tmp_path, monkeypatch):
+    tid = 'granite-replay'
+    criterion = ('[description_status] Engine ontology description is stale (stored description is at 9048bad8, '
+                 'pinned is cae06799); verify source file anchors, symbols, and call paths directly against '
+                 'pinned commit cae06799b.')
+    prelim = _seed_inspect_task(store, tmp_path, monkeypatch, task_id=tid, model_name='Granite',
+                                objective='decode', criterion=criterion)
+    monkeypatch.setenv('FACTORY_AGENT_ROLE', 'scheduler')
+    monkeypatch.setenv('FACTORY_SCHEDULER_PREVIEW', '1')
+
+    def propose(final):
+        return dispatch(store.scoped(tid), tid, 'scheduler.propose', {'inputs': {
+            'node_id': 'inspect_engine', 'final': final, 'rationale': 'Bind inspection to the catalog capsule.'
+        }})['result']
+
+    binding = {'ccs': prelim['ccs']}
+    assert propose(binding)['validated']
+    assert not scheduler.recorded_finals(store, tid)
+    assert not propose({'ccs': [{'cc': 'unknown.id', 'outputs': ['engine_map'], 'checker': {'tools': []}}]})['validated']
+    # The old model copied an eight-character prefix. Explicit contract edits still get checked.
+    full = draft_final(prelim)
+    full['outputs'][0]['criteria'] = [criterion.replace('cae06799b.', 'cae06799.')]
+    assert not propose(full)['validated']
+    monkeypatch.delenv('FACTORY_SCHEDULER_PREVIEW')
+    turn = scheduler.issue_turn(store, tid, 'inspect_engine', 1, deadline_s=60)
+    monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
+    assert propose(binding)['admitted']
+    assert scheduler.recorded_finals(store, tid)[0]['final'] == draft_final(prelim)

@@ -475,11 +475,23 @@ async def _run(request, mcp_path, role, events, settings):
         'compilation, image assembly and execution. For source custody, do not build or run inference in '
         'Factory. For an explicitly compiled handoff, use the admitted artifact and existing launch settings. '
         'Do not add hooks to a delivery. Hand off each verified candidate as soon as it is ready. '
-        'Use cc_call to invoke capabilities. A node brief already lists its bound actor_kits, including '
-        'capabilities and materials. Use cc_list for missing catalog information. On a repair, start '
-        'from the specific checker finding and cited source location in the retained checkout. Read '
-        'the kit material relevant to that finding. Use the source workbench to '
-        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.')
+        'Use cc_call to invoke capabilities. Keep artifacts, checks and decisions in the Factory store.')
+    if role == 'scheduler':
+        instructions += (
+            ' You decide bindings. The actor performs source inspection and edits. First call '
+            'factory.scheduler.brief with node_id. For an initial ccs slot, choose eligible capsules '
+            'using the brief. Call factory.scheduler.propose immediately once the choice is clear. '
+            'Send inputs.node_id, inputs.rationale and inputs.final containing ONLY the ccs key, '
+            'e.g. {"ccs":[{"cc":"<eligible id>","outputs":["<output name>"],"checker":{"tools":[]}}]}. '
+            'Keep required checker tools and pins. The host inherits the remaining draft fields. '
+            'Never copy the draft for a binding-only decision. Other edits require a full final. '
+            'Read only missing evidence using IDs from the brief. Do not repeat identical reads.')
+    else:
+        instructions += (
+            ' A node brief already lists its bound actor_kits, including capabilities and materials. '
+            'Use cc_list for missing catalog information. On a repair, start from the specific checker '
+            'finding and cited source location in the retained checkout. Read the kit material relevant '
+            'to that finding. Use the source workbench to inspect or edit source when it is authorized.')
     if role == 'actor':
         instructions += (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}. '
                          'Use the host-captured diff identity from node check receipts for checker claims. '
@@ -500,7 +512,7 @@ async def _run(request, mcp_path, role, events, settings):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
-            if role in {'actor', 'scheduler'}:
+            if role == 'actor':
                 instructions += (' Batch independent read-only tool calls (cc_source_find, cc_describe, '
                                  'source_workbench.read, scheduler.capsule, evidence.read) in parallel within a single turn. '
                                  'Stop exploratory searches as soon as the pinned profile and target edit sites are confirmed, '

@@ -9,6 +9,16 @@ source checks. Hand each verified candidate to Lab Manager for compilation, imag
 and target validation. When a contract asks for a precompiled handoff, use the accepted
 artifact and its existing launch settings. Do not add hooks during delivery.
 
+For initial finalization, read factory.scheduler.brief once. When only capsule
+bindings need a decision, call factory.scheduler.propose with node_id, rationale
+and just this final value (replace the example binding with the chosen one):
+`{"ccs":[{"cc":"<id>","outputs":["<output>"],"checker":{"tools":[]}}]}`.
+The host inherits all other fields from draft_final and checks the complete
+contract. Keep required tools and pins. If other changes are needed, submit
+the full final instead. Do not inspect source on behalf of the actor. Use real
+record IDs from the brief, avoid repeating identical reads, and propose as
+soon as the bindings are known so there is time to correct a refusal.
+
 Call the scheduler capsule's brief capability with the node ID. Read the task,
 the node's place in the graph, its preliminary contract and slots, and the accepted
 evidence needed to fill them. The draft final is a starting point. Keep every output,

@@ -410,7 +410,8 @@ def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False, 
         kept = _texts(after.get('criteria'))
         lost = [c for c in output.get('criteria', []) if canonical(c) not in kept]
         if lost:
-            found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
+            found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost)
+                         + '. For binding-only proposals send final with just the ccs key to inherit all criteria.')
 
     found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising, enforce_no_extra_review=enforce_no_extra_review))
 

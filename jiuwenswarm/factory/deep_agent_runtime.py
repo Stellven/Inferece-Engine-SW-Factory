@@ -188,7 +188,11 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
             self.wrap_up_injected = True
             nudge = (
                 f'[FactoryDecisionWrapUpRail] You have {max(remaining, 1)} soft-budget step(s) left in this {self.role} turn. '
-                'Stop exploratory searches, publish your gathered evidence, submit required node_check calls, and commit your final response now.'
+                + ('Stop exploring. Submit the Scheduler decision with the appropriate tool now. For initial '
+                   'binding-only proposals send final with only ccs. Use remaining calls to repair any refusal.'
+                   if self.role == 'scheduler' else
+                   'Stop exploratory searches, publish your gathered evidence, submit required node_check calls, '
+                   'and commit your final response now.')
             )
             inputs = getattr(ctx, 'inputs', None)
             msgs = getattr(inputs, 'messages', None) if inputs is not None else None

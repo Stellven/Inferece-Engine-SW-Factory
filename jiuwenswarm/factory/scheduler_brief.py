@@ -995,6 +995,7 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
             reading='factory.scheduler.capsule {"id", "path"?, "offset"?} reads any capsule file; '
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
             rule='The final contract may be more concrete or stricter than the preliminary one, never weaker. '
+                 'For initial binding-only decisions send final={"ccs":[...]} and inherit the rest from draft_final. '
                  'Fill every slot, keep every criterion word for word, keep limits at or under the ceiling, '
                  'bind capsules in ccs, and keep the single node verifier. For checker.tools, select an eligible row '
                  'from the capsule\'s checker_tools_by_output for the actual output. Each row has tool (fully qualified '

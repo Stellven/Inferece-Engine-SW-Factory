@@ -17,6 +17,7 @@ import {
   type HardwareProfileId,
 } from './cockpitModel';
 import { CopyableIdBadge } from './CopyableIdBadge';
+import { FreshRecoveryControl } from './FreshRecoveryControl';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
@@ -754,6 +755,17 @@ export function CdrWaveIntakeCard({
           </div>
         </div>
       )}
+
+      {freshBluezoneAvailable &&
+        continuousRuns?.campaigns.map((campaign) =>
+          campaign.status === 'paused' && campaign.factory_pause?.schema === 'factory.fresh-pause/1' ? (
+            <FreshRecoveryControl
+              key={`${campaign.campaign_id}-${campaign.factory_pause.pause_id}`}
+              campaign={campaign}
+              disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+            />
+          ) : null,
+        )}
 
       {activeCampaign && (
         <div

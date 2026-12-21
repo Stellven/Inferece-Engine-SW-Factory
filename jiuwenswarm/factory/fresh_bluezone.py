@@ -15,6 +15,7 @@ from .release_gate.deployment import verify_model
 from .variant_matrix import parse_dimension_shape
 
 MODE = 'fresh_bluezone_q4'
+RETAINED_SHAPE = parse_dimension_shape('8x1x8')
 SOURCE_REPOSITORY = 'https://github.com/ggml-org/llama.cpp.git'
 PUBLIC_FIELDS = {'prompt', 'requirement', 'target_profile', 'dimension_shape', 'iterations_k',
                  'deliveries_per_run', 'weight_quant', 'kv_cache', 'carry_over_best',
@@ -26,13 +27,13 @@ RUNTIME_SWITCHES = frozenset({
 })
 
 
-def request(payload):
+def request(payload, *, retained=False):
     prompt = payload.get('prompt') or payload.get('requirement')
     shape = payload.get('dimension_shape', SHAPE)
     if isinstance(shape, str):
         shape = shape.replace('×', 'x')
     shape = parse_dimension_shape(shape)
-    if shape not in (SHAPE, SMOKE_SHAPE):
+    if shape not in (SHAPE, SMOKE_SHAPE) and not (retained and shape == RETAINED_SHAPE):
         raise ValueError('Fresh Bluezone requires a 4x1x4 or 2x1x1 wave')
     count = len(cells_for(shape))
     if (payload.keys() - PUBLIC_FIELDS or not isinstance(prompt, str) or not prompt.strip()
@@ -330,11 +331,11 @@ def verify_lineage(contract, identity):
         raise ValueError('Compiled Intent changed the certified stock or seed lineage')
 
 
-def verify_matrix(handoff, board, expected_inputs):
+def verify_matrix(handoff, board, expected_inputs, *, retained=False):
     from collections import Counter
 
     shape = parse_dimension_shape(handoff['dimension_shape'])
-    if shape not in (SHAPE, SMOKE_SHAPE):
+    if shape not in (SHAPE, SMOKE_SHAPE) and not (retained and shape == RETAINED_SHAPE):
         raise ValueError('Unsupported retained Bluezone shape')
     matrix = Counter(cells_for(shape))
     count = len(matrix)

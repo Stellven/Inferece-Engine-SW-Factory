@@ -4447,12 +4447,13 @@ class ContinuousRunController:
         *,
         start: int = 1,
         latest_winner: str | None = None,
+        recovery=None,
     ) -> None:
         self._active_ids.add(campaign_id)
         self._active_id = campaign_id
         thread = threading.Thread(
             target=self._run_claimed_campaign,
-            args=(campaign_id, command, claim, start, latest_winner),
+            args=(campaign_id, command, claim, start, latest_winner, recovery),
             name=f'cockpit-{campaign_id}',
             daemon=True,
         )
@@ -4545,6 +4546,8 @@ class ContinuousRunController:
             if release_gate or self._wave_executor is None or self._iteration_runner is not None:
                 raise ValueError('The managed Fresh Bluezone executor is unavailable')
             payload = fresh_bluezone.request(payload)
+        if {'campaign_id', 'confirmation', 'pause_id', 'checkpoint'} & payload.keys():
+            raise ValueError('Start cannot recover or replay a campaign')
         if resume_id := payload.get('resume_campaign_id'):
             return self._resume_campaign(resume_id)
         prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
@@ -4690,7 +4693,9 @@ class ContinuousRunController:
         with self._lock:
             self._prune_active_locked()
             if fresh:
+                from . import fresh_recovery
                 campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
+                fresh_recovery.reserve_start(self._wave_executor.root, campaign)
             claim = self.release_campaigns.claim() if release_gate else None
             if claim is not None:
                 claim.__enter__()
@@ -4749,9 +4754,45 @@ class ContinuousRunController:
             self._launch_campaign_thread_locked(campaign_id, command, None, start=index, latest_winner=latest)
             return self._snapshot_campaign(campaign)
 
-    def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
+    def recover_fresh(self, payload):
+        from . import fresh_recovery
+        from .gui_wave_executor import BLUEZONE, BUILTIN_WORKER
+
+        with self._lock:
+            if self._wave_executor is None or self._iteration_runner is not None or self.release_campaigns:
+                raise ValueError('Fresh recovery requires a managed Cockpit')
+            root = self._wave_executor.root
+            if set(payload) == {'action', 'campaign_id'} and payload['action'] == 'preview':
+                return fresh_recovery.preview(root, payload['campaign_id'])
+            if set(payload) != {'action', 'confirmation'} or payload['action'] != 'resume':
+                raise ValueError('Invalid recovery request')
+            confirmation = payload['confirmation']
+            if not isinstance(confirmation, dict):
+                raise ValueError('Invalid recovery confirmation')
+            cid = confirmation['campaign_id']
+            self._prune_active_locked()
+            if (cid in self._active_ids or cid in self._queue or len(self._active_ids) >= self.max_concurrent_runs()
+                    or self._wave_executor.command_for(BLUEZONE) != list(BUILTIN_WORKER)):
+                raise ValueError('Fresh recovery is unavailable')
+            recovery = fresh_recovery.claim(root, confirmation)
+            try:
+                campaign = recovery.campaign
+                self._history[cid] = recovery.history
+                campaign.update(status='running', recovery_receipt=recovery.receipt)
+                campaign.pop('factory_pause')
+                campaign.pop('pause_sha256')
+                self._campaigns[cid] = campaign
+                if cid not in self._order:
+                    self._order.append(cid)
+                self._launch_campaign_thread_locked(cid, list(BUILTIN_WORKER), None, recovery=recovery)
+                return self._snapshot_campaign(recovery.receipt)
+            except BaseException:
+                recovery.locks.close()
+                raise
+
+    def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None, recovery=None):
         try:
-            self._execute_campaign(campaign_id, command, start, latest_winner)
+            self._execute_campaign(campaign_id, command, start, latest_winner, recovery=recovery)
         except Exception as exc:  # noqa: BLE001
             # Setup and receipt processing can fail outside the worker call.
             with self._lock:
@@ -4764,6 +4805,8 @@ class ContinuousRunController:
                 campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
                 self._save_campaign(campaign)
         finally:
+            if recovery is not None:
+                recovery.locks.close()
             if claim is not None:
                 try:
                     with self._lock:
@@ -4775,7 +4818,7 @@ class ContinuousRunController:
                 self._drain_queue_locked()
 
     def _execute_campaign(self, campaign_id: str, command: list[str] | None = None,
-                          start: int = 1, latest_winner: str | None = None) -> None:
+                          start: int = 1, latest_winner: str | None = None, *, recovery=None) -> None:
         runner = self._iteration_runner or self._default_run_iteration
         for idx in range(start, 21):
             with self._lock:
@@ -4794,7 +4837,7 @@ class ContinuousRunController:
                     return
 
                 it = camp['iterations'][idx - 1]
-                resuming = it['status'] == 'awaiting_lifecycle'
+                resuming = it['status'] == 'awaiting_lifecycle' or recovery is not None
                 parent_token = camp['initial_parent_winner'] if idx == 1 else ('latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 resolved_parent = camp['initial_parent_winner'] if idx == 1 else (latest_winner or 'latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 it['status'] = 'running'
@@ -4853,8 +4896,22 @@ class ContinuousRunController:
                 camp_copy = self._snapshot_campaign(camp)
 
             try:
-                outcome = (self._wave_executor.run(camp_copy, idx, spec, command)
+                options = {'recovery': recovery} if recovery else {}
+                outcome = (self._wave_executor.run(camp_copy, idx, spec, command, **options)
                            if command else runner(camp_copy, idx, spec)) or {}
+                if command and MODE in camp_copy and outcome.get('schema') == 'factory.fresh-pause/1':
+                    from . import fresh_recovery
+                    with self._lock:
+                        path = self._wave_executor.root / camp['wave_id'] / 'wave-result.json'
+                        fresh_recovery.require(fresh_recovery.read(path) == outcome and outcome['status'] == 'paused')
+                        now = time.time()
+                        camp.update(status='paused', factory_pause=outcome,
+                                    pause_sha256=fresh_recovery.digest(path.read_bytes()),
+                                    updated_at=now, updated_at_iso=iso_utc(now))
+                        it.update(status='paused', note='Factory paused. Confirm recovery to continue this task.')
+                        attempt.update(status='paused', stage='factory', terminal=False)
+                        self._save_campaign(camp)
+                    return
                 progress = attempts.delivery_progress(outcome, f'gui-wave-{campaign_id}-iter{idx}',
                                                       spec['deliveries_per_run'])
                 if (outcome.get('status') in ('partial', 'paused', 'unsettled')

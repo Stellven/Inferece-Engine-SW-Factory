@@ -239,6 +239,13 @@ class CampaignHistory:
         self.path = root / '.campaigns' / (campaign_id + '.json')
         self.last = None
 
+    def adopt(self, expected):
+        """Retain the same replacement guard when a paused campaign changes owners."""
+        version = self._version()
+        if self.path.is_symlink() or self.path.read_bytes() != expected or self._version() != version:
+            raise OSError('Campaign history changed externally')
+        self.last = version
+
     def save(self, campaign):
         if self.path.parent.is_symlink() or self.path.is_symlink():
             raise OSError('Invalid campaign history path')
@@ -275,7 +282,7 @@ def _recorded(campaign):
                 or row.get('wave_id') != f"gui-wave-{campaign['campaign_id']}-iter{number}"
                 or not isinstance(aid, str) or not re.fullmatch('attempt-[a-f0-9]{32}', aid) or aid in seen
                 or stage not in STAGES or not valid_time(row.get('started_at'))
-                or status not in ('running', 'awaiting_lifecycle', 'failed', 'completed', 'incomplete',
+                or status not in ('running', 'awaiting_lifecycle', 'paused', 'failed', 'completed', 'incomplete',
                                   'abandoned', 'superseded')
                 or row.get('terminal') is not (status in ('failed', 'completed'))):
             continue

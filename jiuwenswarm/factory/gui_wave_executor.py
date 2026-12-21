@@ -359,7 +359,7 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / '.gui-wave.lock').open('a') as lock, ExitStack() as stack:
+        with (self.root / f'.gui-wave-{wave}.lock').open('a') as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

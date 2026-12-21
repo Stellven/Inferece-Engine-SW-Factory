@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -402,3 +404,98 @@ def test_concurrent_tla_check_invocations_use_distinct_java_tmpdir(tmp_path: Pat
     # TemporaryDirectory cleans up after each run finishes
     assert not Path(captured_tmpdirs[0]).exists()
     assert not Path(captured_tmpdirs[1]).exists()
+
+
+# ---------------------------------------------------------------------------
+# L2: Per-wave lock allows 2 distinct waves concurrently while blocking duplicates
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(os.name == 'nt', reason='WaveExecutor.run requires POSIX fcntl')
+def test_per_wave_lock_allows_two_distinct_waves_in_parallel(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '15')
+    release = tmp_path / 'release'
+    worker_script = tmp_path / 'parallel_wave_worker.py'
+    worker_script.write_text(
+        """
+import json, sys, time
+from pathlib import Path
+
+release_path, request_path, output_path = sys.argv[1:]
+spec = json.loads(Path(request_path).read_text())
+wave = spec['wave_id']
+root = Path(output_path).parent
+(root / 'ready').touch()
+deadline = time.monotonic() + 10.0
+while not Path(release_path).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+winner = {'id': wave + '-1', 'decode_tok_s': 300}
+pair = [dict(gpu=g, parity=True, decode_tok_s=300) for g in ('a', 'b')]
+row = dict(winner, parity=True, stage1_ok=True, gpu_results={'tier1': pair, 'tier2': pair})
+(root / (wave + '-leaderboard.json')).write_text(json.dumps({'campaign_id': wave, 'results': [row]}))
+handoff = {
+    'schema': 'factory.wave-handoff/1',
+    'campaign_id': wave,
+    'target_profile': spec['target_profile'],
+    'deliveries': [{'combo_id': winner['id']}],
+}
+(root / 'wave-handoff.json').write_text(json.dumps(handoff))
+Path(output_path).write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'winner': winner}))
+""",
+        encoding='utf-8',
+    )
+
+    executor = gui_wave_executor.WaveExecutor(tmp_path)
+    command = [sys.executable, str(worker_script), str(release)]
+
+    def make_campaign(cid: str) -> dict[str, Any]:
+        return {
+            'campaign_id': cid,
+            'target_profile': 'bluezone-sm89',
+            'prompt': f'Parallel wave {cid}',
+            'iterations_k': 1,
+            'deliveries_per_run': 4,
+        }
+
+    def make_spec(cid: str) -> dict[str, Any]:
+        return {
+            'prompt': f'Parallel wave {cid}',
+            'target_profile': 'bluezone-sm89',
+            'deliveries_per_run': 4,
+            'parent_winner': None,
+        }
+
+    cid_a = 'crun-aaaaaaaaaaaa'
+    cid_b = 'crun-bbbbbbbbbbbb'
+    results: dict[str, dict[str, Any]] = {}
+    errors: dict[str, BaseException] = {}
+
+    def run_wave(cid: str):
+        try:
+            results[cid] = executor.run(make_campaign(cid), 1, make_spec(cid), command)
+        except BaseException as exc:  # noqa: BLE001
+            errors[cid] = exc
+
+    t1 = threading.Thread(target=run_wave, args=(cid_a,))
+    t2 = threading.Thread(target=run_wave, args=(cid_b,))
+    t1.start()
+    t2.start()
+
+    ready_a = tmp_path / gui_wave_executor.wave_id(cid_a, 1) / 'ready'
+    ready_b = tmp_path / gui_wave_executor.wave_id(cid_b, 1) / 'ready'
+    deadline = time.monotonic() + 8.0
+    while (not ready_a.exists() or not ready_b.exists()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    try:
+        assert ready_a.exists() and ready_b.exists(), f'Both distinct waves must enter concurrently; errors={errors}'
+        # Same wave must still be blocked by its per-wave lock
+        with pytest.raises(RuntimeError, match='Another Cockpit worker owns the wave lab'):
+            executor.run(make_campaign(cid_a), 1, make_spec(cid_a), command)
+    finally:
+        release.touch()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+    assert not errors, f'Unexpected errors in parallel distinct waves: {errors}'
+    assert results[cid_a]['status'] == 'completed'
+    assert results[cid_b]['status'] == 'completed'

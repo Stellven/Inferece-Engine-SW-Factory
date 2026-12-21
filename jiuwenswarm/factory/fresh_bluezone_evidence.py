@@ -94,7 +94,7 @@ def verify_planned_intent(graph, record, intent_id, digest):
 
 def retained_batches(directory, expected_inputs, *, paused_index=None):
     """Verify the same admission, partition and source evidence for recovery and certification."""
-    from . import run_record, scheduler_handoff
+    from . import contract, run_record, scheduler_handoff
     from .gui_wave_executor import _planner_batch_failure, read_object
 
     shape = read_object(directory / 'wave-request.json')['dimension_shape']
@@ -155,6 +155,16 @@ def retained_batches(directory, expected_inputs, *, paused_index=None):
                     or admission['run_id'] != scheduler_handoff.compute_run_id(home, task_id)
                     or task['source']['pre_integration_commit'] != expected_inputs['seed']['commit']):
                 raise ValueError('Bluezone batch lacks matching Scheduler admission')
+            if paused_index is not None:
+                handoff = contract.planner_handoff_directory(task, home)
+                if handoff is None:
+                    raise ValueError('Missing Scheduler contract reference')
+                original = _inside(home, handoff / 'contract.json')
+                if lab_build.sha256_file(original) != admission['contract_sha256']:
+                    raise ValueError('Scheduler handoff differs from its original contract receipt')
+                active = contract.load_for_task(dict(task, _base_dir=home), task['contract_id'])
+                if lab_build.sha256_file(_inside(handoff, active.path)) != task['constraints']['contract_sha256']:
+                    raise ValueError('Scheduler contract differs from the operative task pin')
             sources = custody_rows(store, batch, directory)
         if ([{key: row[key] for key in CUSTODY_KEYS} for row in sources] != batch.get('source_custody')
                 or [row['node_id'] for row in sources] != batch.get('admitted')

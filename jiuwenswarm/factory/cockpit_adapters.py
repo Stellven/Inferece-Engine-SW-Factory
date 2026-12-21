@@ -11,7 +11,7 @@ Adapters strictly preserve process isolation and security boundaries:
 from __future__ import annotations
 
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -4482,8 +4482,15 @@ class ContinuousRunController:
             next_camp['status'] = 'running'
             next_camp['updated_at'] = now
             next_camp['updated_at_iso'] = iso_utc(now)
-            self._save_campaign(next_camp)
-            self._launch_campaign_thread_locked(next_id, command, claim)
+            if self._save_campaign(next_camp):
+                try:
+                    self._launch_campaign_thread_locked(next_id, command, claim)
+                except (OSError, RuntimeError):
+                    self._failed_launch(next_camp)
+
+    def _failed_launch(self, campaign):
+        campaign.update(status='failed', error='Campaign worker could not start. Retry the launch.')
+        self._save_campaign(campaign)
 
     def _save_campaign(self, campaign, *, stopping=False):
         history = self._history.get(campaign['campaign_id'])
@@ -4498,6 +4505,10 @@ class ContinuousRunController:
             if stopping:
                 # The worker still owns the current attempt. Its final save will retry the write.
                 return False
+            from .fresh_bluezone import MODE
+            if MODE in campaign and not campaign.get('factory_pause'):
+                from .fresh_recovery import abandon_unlaunched
+                abandon_unlaunched(self._wave_executor.root, campaign, history)
             campaign.update(status='failed', error=failure['reason'])
             current = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
             if current['status'] == 'running':
@@ -4693,9 +4704,7 @@ class ContinuousRunController:
         with self._lock:
             self._prune_active_locked()
             if fresh:
-                from . import fresh_recovery
                 campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
-                fresh_recovery.reserve_start(self._wave_executor.root, campaign)
             claim = self.release_campaigns.claim() if release_gate else None
             if claim is not None:
                 claim.__enter__()
@@ -4714,6 +4723,11 @@ class ContinuousRunController:
                 except BaseException:
                     claim.__exit__(*sys.exc_info())
                     raise
+            elif fresh:
+                from . import fresh_recovery
+                if len(self._active_ids) >= self.max_concurrent_runs():
+                    campaign['status'] = 'queued'
+                self._history[campaign_id] = fresh_recovery.reserve_start(self._wave_executor.root, campaign)
             elif command:
                 self._history[campaign_id] = attempts.CampaignHistory(self._wave_executor.root, campaign_id)
             self._campaigns[campaign_id] = campaign
@@ -4731,9 +4745,14 @@ class ContinuousRunController:
                 campaign['status'] = 'queued'
                 self._queue.append(campaign_id)
                 self._queued_launches[campaign_id] = (command, claim)
-                self._save_campaign(campaign)
+                if not fresh:
+                    self._save_campaign(campaign)
                 return self._snapshot_campaign(campaign)
-            self._launch_campaign_thread_locked(campaign_id, command, claim)
+            try:
+                self._launch_campaign_thread_locked(campaign_id, command, claim)
+            except (OSError, RuntimeError):
+                self._failed_launch(campaign)
+                raise
             return self._snapshot_campaign(campaign)
 
     def _resume_campaign(self, campaign_id):
@@ -4774,23 +4793,29 @@ class ContinuousRunController:
             if (cid in self._active_ids or cid in self._queue or len(self._active_ids) >= self.max_concurrent_runs()
                     or self._wave_executor.command_for(BLUEZONE) != list(BUILTIN_WORKER)):
                 raise ValueError('Fresh recovery is unavailable')
-            recovery = fresh_recovery.claim(root, confirmation)
+            # Start the monitor first. It cannot execute or touch the campaign before commit.
+            ready = Future()
             try:
-                campaign = recovery.campaign
-                self._history[cid] = recovery.history
-                campaign.update(status='running', recovery_receipt=recovery.receipt)
-                campaign.pop('factory_pause')
-                campaign.pop('pause_sha256')
-                self._campaigns[cid] = campaign
-                if cid not in self._order:
-                    self._order.append(cid)
-                self._launch_campaign_thread_locked(cid, list(BUILTIN_WORKER), None, recovery=recovery)
-                return self._snapshot_campaign(recovery.receipt)
+                self._launch_campaign_thread_locked(cid, list(BUILTIN_WORKER), None, recovery=ready)
+                recovery = fresh_recovery.claim(root, confirmation, launch=self._wave_executor.prepare_recovery)
             except BaseException:
-                recovery.locks.close()
+                ready.set_result(None)
+                self._threads.pop(cid, None)
+                self._active_ids.discard(cid)
+                self._prune_active_locked()
                 raise
+            self._history[cid] = recovery.history
+            self._campaigns[cid] = recovery.campaign
+            if cid not in self._order:
+                self._order.append(cid)
+            ready.set_result(recovery)
+            return self._snapshot_campaign(recovery.receipt)
 
     def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None, recovery=None):
+        if recovery is not None:
+            recovery = recovery.result()
+            if recovery is None:
+                return
         try:
             self._execute_campaign(campaign_id, command, start, latest_winner, recovery=recovery)
         except Exception as exc:  # noqa: BLE001
@@ -4858,25 +4883,7 @@ class ContinuousRunController:
                     camp['wave_id'] = it['wave_id'] = wave_id(campaign_id, idx)
                 camp['updated_at'] = now
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
-                spec = {
-                    'iteration': idx,
-                    'iterations_k': camp['iterations_k'],
-                    'prompt': camp['prompt'],
-                    'target_profile': camp['target_profile'],
-                    'dimension_shape': camp['dimension_shape'],
-                    'deliveries_per_run': camp['deliveries_per_run'],
-                    **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
-                    **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
-                    **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
-                    **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
-                    **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
-                    **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
-                    **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
-                    **({'submitted_by': camp['submitted_by']} if camp.get('submitted_by') else {}),
-                    **({'model_snapshot': self._snapshot_campaign(camp['model_snapshot'])} if camp.get('model_snapshot') else {}),
-                    'parent_winner': parent_token,
-                    'resolved_parent_winner': resolved_parent,
-                }
+                spec = attempts.wave_spec(camp, idx, parent_token, resolved_parent)
                 if command:
                     if resuming:
                         # The retained plan pins the entire request, including the original attempt ID.
@@ -4885,7 +4892,7 @@ class ContinuousRunController:
                     else:
                         attempt = attempts.begin(camp, it)
                     spec['attempt_id'] = attempt['attempt_id']
-                    if not self._save_campaign(camp):
+                    if recovery is None and not self._save_campaign(camp):
                         return
                 if camp.get('release_gate'):
                     spec['release_gate'] = camp['release_gate']
@@ -4905,7 +4912,7 @@ class ContinuousRunController:
                         path = self._wave_executor.root / camp['wave_id'] / 'wave-result.json'
                         fresh_recovery.require(fresh_recovery.read(path) == outcome and outcome['status'] == 'paused')
                         now = time.time()
-                        camp.update(status='paused', factory_pause=outcome,
+                        camp.update(status='paused', factory_pause=outcome, stop_after_current=False,
                                     pause_sha256=fresh_recovery.digest(path.read_bytes()),
                                     updated_at=now, updated_at_iso=iso_utc(now))
                         it.update(status='paused', note='Factory paused. Confirm recovery to continue this task.')
@@ -5012,6 +5019,8 @@ class ContinuousRunController:
             camp = self._campaigns.get(campaign_id)
             if camp is None:
                 raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
+            if camp['status'] == 'paused':
+                return self._snapshot_campaign(camp)
             camp['stop_after_current'] = True
             if camp['status'] == 'queued':
                 try:
@@ -5032,8 +5041,8 @@ class ContinuousRunController:
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
             if camp.get('release_gate'):
                 self.release_campaigns.save(camp)
-            elif camp.get('wave_attempts'):
-                self._save_campaign(camp, stopping=True)
+            elif camp.get('wave_attempts') or campaign_id in self._history:
+                self._save_campaign(camp, stopping=camp['status'] != 'stopped_gracefully')
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:

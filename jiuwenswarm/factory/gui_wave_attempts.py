@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -230,6 +231,29 @@ def begin(campaign, iteration):
                source='recorded', status='running', stage='setup', terminal=False)
     attempts.append(row)
     return row
+
+
+def wave_spec(camp, idx, parent_token, resolved_parent):
+    """Build the same worker inputs for dispatch and for pre-release validation."""
+    return {
+        'iteration': idx,
+        'iterations_k': camp['iterations_k'],
+        'prompt': camp['prompt'],
+        'target_profile': camp['target_profile'],
+        'dimension_shape': camp['dimension_shape'],
+        'deliveries_per_run': camp['deliveries_per_run'],
+        **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
+        **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
+        **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
+        **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
+        **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
+        **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
+        **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
+        **({'submitted_by': camp['submitted_by']} if camp.get('submitted_by') else {}),
+        **({'model_snapshot': json.loads(json.dumps(camp['model_snapshot']))} if camp.get('model_snapshot') else {}),
+        'parent_winner': parent_token,
+        'resolved_parent_winner': resolved_parent,
+    }
 
 
 class CampaignHistory:

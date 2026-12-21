@@ -43,6 +43,18 @@ materials to make that choice. Match the required output to a declared actor ope
 an actor skill usable with the node's tools. A checker-only operation can judge the output.
 A capsule name, a planner suggestion, and a passing fixture each leave applicability
 questions open. Apply every compatible capsule that contributes a distinct required operation or check.
+
+For a source map, match each claim to an operation. A clean HEAD proves revision
+and cleanliness. File anchors, symbols and call paths also need source reads.
+Check checkout prerequisites on the task record and operation effects on the node.
+For example, factory.source_workbench 1.2.2 requires task constraints.local_commits
+and workspace.write to open the checkout. When those are present and the node
+allows process.exec and source inspection, its inspect and read operations can
+support a read-only map alongside factory.engine_inspector. Keep edits and commits
+out of the inspection. Before requesting a replacement capsule, identify the
+specific missing operation or denied effect. Reuse the cited inspection receipt
+and pass its commit as observed_commit to verify_source.
+
 Record an applied, skipped, or failed outcome and its evidence for each relevant capsule.
 Keep the optimization hypothesis independently measurable. Use each capsule's `declared_verification_scope` to locate
 the unit, claim boundaries and execution requirements. Those are package declarations.

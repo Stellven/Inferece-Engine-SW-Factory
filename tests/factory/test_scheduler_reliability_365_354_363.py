@@ -104,6 +104,43 @@ def test_controller_settles_pause_when_parking(tmp_path, store):
     assert st['settled']['pause'] == paused['obs_id']
 
 
+def test_run_record_and_readonly_status_valid_after_settled_pause(tmp_path, store, contract_capsules):
+    from jsonschema import Draft202012Validator
+    from jiuwenswarm.factory import cli
+    from jiuwenswarm.factory.contract_v2 import schema
+    from jiuwenswarm.factory.run_record import run_record
+    from jiuwenswarm.factory.taskgraph import seed_plan
+    from test_node_contracts import tiny_nodes, write_contract
+
+    contract_path = Path(write_contract(tmp_path, tiny_nodes()))
+    raw = contract_path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    task = store.create_task(dict(
+        task_id='rr363',
+        objective='validate run_record after settled pause',
+        contract_id=str(contract_path),
+        constraints={'contract_sha256': sha},
+    ))
+    seed_plan(store, task)
+    store.put_artifact('rr363', 'operator-contract', raw, 'application/json', None)
+
+    ctrl = Controller(store=store, facade=object())
+    ctrl.pause('rr363', 'operator pause before turn')
+    result = asyncio.run(ctrl.run('rr363'))
+    assert result['outcome'] == 'paused'
+    assert run_pause.status(store, 'rr363')['state'] == 'settled'
+
+    record = run_record(store, 'rr363')
+    Draft202012Validator(schema('run-record-2.schema.json')).validate(record)
+    assert len(record['pause_history']) == 1
+    assert record['pause_history'][0]['action'] == 'pause'
+
+    dump = store.dump('rr363')
+    dump['_meta'] = {'controller_state': ctrl._load('rr363')}
+    ro = cli.readonly_status(dump)
+    assert ro['pause_records'] == result['pause_records'] == 1
+
+
 # ---------------------------------------------------------------------------
 # #354 — Carry scoped source discovery across bounded Actor turns
 # ---------------------------------------------------------------------------
@@ -159,6 +196,33 @@ def test_discovery_ledger_persists_outside_git_and_respects_head_and_bounds(tmp_
     tight = actor_source_tools.format_discovery_carryover(ledger, head_commit=head, max_chars=260)
     assert tight.startswith(f'[PriorSourceDiscovery head={head[:12]}]')
     assert len(tight) <= 260
+
+
+def test_discovery_ledger_resets_on_head_change_and_handles_corrupt_json(tmp_path):
+    ledger = tmp_path / 'source-discovery' / 'scope.json'
+    head1 = '1' * 40
+    head2 = '2' * 40
+    sha = 'a' * 64
+
+    actor_source_tools.record_discovery(ledger, head_commit=head1, path='a.cpp', literal='old_sym', lines=[10], sha256=sha)
+    assert 'old_sym' in actor_source_tools.format_discovery_carryover(ledger, head_commit=head1)
+
+    # New head_commit resets stale entries.
+    actor_source_tools.record_discovery(ledger, head_commit=head2, path='b.cpp', literal='new_sym', lines=[20], sha256=sha)
+    assert actor_source_tools.format_discovery_carryover(ledger, head_commit=head1) == ''
+    carry2 = actor_source_tools.format_discovery_carryover(ledger, head_commit=head2)
+    assert 'new_sym' in carry2 and 'old_sym' not in carry2
+
+    # Corrupt JSON shapes never raise TypeError/ValueError.
+    for payload in (
+        json.dumps({'head_commit': head2, 'entries': None}),
+        json.dumps({'head_commit': head2, 'entries': 'not-a-list'}),
+        json.dumps({'head_commit': head2, 'entries': [{'path': 'b.cpp', 'literal': 'x', 'lines': 123}]}),
+        json.dumps({'head_commit': head2, 'entries': [{'path': 42, 'literal': 'x', 'lines': [1]}]}),
+        '{corrupt json',
+    ):
+        ledger.write_text(payload, encoding='utf-8')
+        assert actor_source_tools.format_discovery_carryover(ledger, head_commit=head2) == ''
 
 
 def test_cc_source_find_records_matches_to_discovery_ledger(tmp_path, monkeypatch):

@@ -1815,7 +1815,7 @@ def reconcile_turns(store, task_id, running=()):
         if values['outcome'] != 'host_error':
             continue
         prior = next((p for _, p, seq in reversed(pauses) if seq < rowid), None)
-        if prior and prior['action'] == 'pause':
+        if prior and prior.get('action') in ('pause', 'pause_settled'):
             continue
         reason = _host_error_reason(values)
         if not any(seq > rowid and p['action'] == 'pause' and reason in p['reason'] for _, p, seq in pauses):

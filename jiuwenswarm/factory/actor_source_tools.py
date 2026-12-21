@@ -64,7 +64,11 @@ def format_discovery_carryover(ledger_path, *, head_commit, max_chars=1500):
         return ''
     if not isinstance(loaded, dict) or loaded.get('head_commit') != str(head_commit):
         return ''
-    entries = [e for e in loaded.get('entries', ()) if isinstance(e, dict) and e.get('path') and e.get('literal')]
+    raw_entries = loaded.get('entries')
+    if not isinstance(raw_entries, list):
+        return ''
+    entries = [e for e in raw_entries if isinstance(e, dict) and isinstance(e.get('path'), str) and e['path']
+               and isinstance(e.get('literal'), str) and e['literal']]
     if not entries:
         return ''
     header = f'[PriorSourceDiscovery head={str(head_commit)[:12]}]'
@@ -73,7 +77,12 @@ def format_discovery_carryover(ledger_path, *, head_commit, max_chars=1500):
     out_lines = [header]
     used = len(header)
     for e in entries:
-        lns = ','.join(str(x) for x in (e.get('lines') or ())[:8])
+        raw_lines = e.get('lines')
+        if not isinstance(raw_lines, list):
+            continue
+        lns = ','.join(str(x) for x in raw_lines[:8] if isinstance(x, int) and not isinstance(x, bool) and x > 0)
+        if not lns:
+            continue
         sha_short = str(e.get('sha256') or '')[:12]
         line = f"- {e['path']} | {e['literal']} | lines={lns}" + (f" | sha={sha_short}" if sha_short else '')
         if used + 1 + len(line) > max_chars:

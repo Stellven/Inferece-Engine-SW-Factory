@@ -3,6 +3,8 @@ import asyncio
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import sys
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -150,6 +152,22 @@ def test_fresh_worker_rechecks_key_after_admission(routes, monkeypatch, tmp_path
     routes.unlink()
     with pytest.raises(ValueError, match=ACTOR_KEY):
         fresh_bluezone.preflight(tmp_path)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='The managed executor requires POSIX leases')
+@pytest.mark.parametrize('custom', [False, True])
+def test_queued_launch_rechecks_private_key_before_spawning(routes, monkeypatch, tmp_path, custom):
+    executor = gui_wave_executor.WaveExecutor(tmp_path / 'waves')
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', sys.executable if custom else 'builtin')
+    monkeypatch.setattr(gui_wave_executor.tla_check, 'preflight', lambda env: None)
+    monkeypatch.setattr(gui_wave_executor.reviewer_preflight, 'preflight', lambda: None)
+    command = executor.command_for(gui_wave_executor.BLUEZONE)
+    routes.unlink()
+    monkeypatch.setattr(gui_wave_executor.subprocess, 'Popen', lambda *a, **kw: pytest.fail('worker spawned'))
+    with pytest.raises(ValueError, match=ACTOR_KEY):
+        executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'iteration': 1}, command)
+    assert not executor._processes
 
 
 @pytest.mark.parametrize('fresh', [False, True])

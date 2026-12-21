@@ -85,14 +85,15 @@ def read_api_key(name, *, environ=None, file_only=False):
     return env.get(name) or 'not-required'
 
 
-def private_actor_route():
+def private_actor_route(*, environ=None):
     """Return the operator's Actor-only (key, URL) pair, or None if entirely unset."""
-    if not any(name in os.environ for name in (ACTOR_BASE_URL, ACTOR_KEY_FILE, 'FACTORY_ACTOR_API_KEY')):
+    env = os.environ if environ is None else environ
+    if not any(name in env for name in (ACTOR_BASE_URL, ACTOR_KEY_FILE, 'FACTORY_ACTOR_API_KEY')):
         return None
-    endpoint = os.environ.get(ACTOR_BASE_URL, '').strip()
+    endpoint = env.get(ACTOR_BASE_URL, '').strip()
     if not valid_model_endpoint(endpoint):
         raise ValueError(f'{ACTOR_BASE_URL} must name an HTTPS model API or an HTTP loopback endpoint')
-    key = read_api_key('FACTORY_ACTOR_API_KEY', file_only=True)
+    key = read_api_key('FACTORY_ACTOR_API_KEY', environ=env, file_only=True)
     if not key.isascii() or not key.isprintable() or key == 'not-required':
         raise ValueError(f'{ACTOR_KEY_FILE} must contain one API credential')
     return key, endpoint

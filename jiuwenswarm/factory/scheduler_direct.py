@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 
 def plan_matrix_batch(slots, **exploration):
@@ -373,25 +374,31 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
 
 
-def _extract_sealed_patch(checkout: Path, base_commit: str) -> tuple[bytes, str, tuple[str, ...]]:
-    """Extract a sealed git format-patch and exact touched repo-relative paths from a lane worktree."""
+def _extract_sealed_patch(checkout: Path, base_commit: str, head_tree: str | None = None) -> tuple[bytes, str, tuple[str, ...]]:
+    """Seal the checked tree as a mail patch without changing the checkout."""
     import hashlib
-    import subprocess
+    from .variant_matrix import _git, _rev
 
-    changed_raw = subprocess.check_output(
-        ['git', 'diff', '--name-only', f'{base_commit}..HEAD'],
-        cwd=checkout, text=True,
-    )
-    paths = tuple(sorted(p.strip() for p in changed_raw.splitlines() if p.strip()))
+    head = _rev(checkout, f'{head_tree or "HEAD"}^{{tree}}')
+    changed_raw = _git(checkout, 'diff', '--name-only', '--no-renames', '-z', base_commit, head).stdout
+    paths = tuple(sorted(p.decode(errors='surrogateescape') for p in changed_raw.split(b'\0') if p))
     if not paths:
         return b'', '', ()
-    with tempfile.TemporaryDirectory(prefix='cdr-patch-') as td:
-        subprocess.run(
-            ['git', 'format-patch', '--stdout', f'{base_commit}..HEAD'],
-            cwd=checkout, check=True, stdout=open(Path(td) / 'lane.patch', 'wb'),
-        )
-        raw = (Path(td) / 'lane.patch').read_bytes()
+    diff = _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff',
+                base_commit, head).stdout
+    # Use stable mail metadata so the verified tree yields the same patch identity on replay.
+    raw = (f'From {base_commit} Mon Sep 17 00:00:00 2001\n'
+           'From: Factory Matrix <factory-matrix@localhost>\n'
+           'Date: Mon, 17 Sep 2001 00:00:00 +0000\n'
+           'Subject: [PATCH] Apply checked CDR lane\n\n---\n').encode('ascii') + diff
     return raw, hashlib.sha256(raw).hexdigest(), paths
+
+
+def _cdr_artifact_id(node):
+    name = f'cdr-combine:{node["node_id"]}'
+    if node.get('final_contract'):
+        return f'{name}:{node["final_contract"][:16]}:{node.get("checks_after") or 0}'
+    return name
 
 
 def try_direct_combine_cdr(
@@ -426,13 +433,29 @@ def try_direct_combine_cdr(
     from . import cdr_pipeline, variant_matrix
     from .ccs.cdr_wave_selector import run as selector_cc
     from .rsi_predictor_bridge import DefaultRooflinePredictor
+    from .redact import sanitize
+    from .store import NotFound
     from .variant_matrix import SlotOption, SlotSpec
 
+    artifact_id = _cdr_artifact_id(node)
+    if hasattr(host, 'artifact_bytes') and node.get('final_contract'):
+        try:
+            return json.loads(host.artifact_bytes(task_id, artifact_id))
+        except NotFound:
+            pass
     task = host.get_task(task_id) if host is not None else {}
     out_dir = Path(wave_dir) if wave_dir is not None else (Path(host.home) / 'cdr-waves' / task_id)
+    wave_id = (selection_options or {}).get('wave_id') or out_dir.name
+    if wave_dir is None and node.get('final_contract'):
+        out_dir /= Path(node['node_id']) / f'{node["final_contract"][:16]}-{node.get("checks_after") or 0}'
     out_dir.mkdir(parents=True, exist_ok=True)
     target = str(target_profile or (task.get('target') if isinstance(task, dict) else None) or 'bluezone-sm89')
-    budget = int(deliveries_budget or ((task.get('constraints') or {}).get('deliveries_per_run') if isinstance(task, dict) else None) or 16)
+    constraints = {**(task.get('constraints') or {}), **(task.get('execution_constraints') or {})}
+    budget = deliveries_budget
+    if budget is None:
+        budget = constraints.get('deliveries_budget', constraints.get('deliveries_per_run'))
+    if budget is None:
+        budget = (constraints.get('delivery') or {}).get('max_deliveries', 16)
 
     # 1. Fault-isolated patch collection across upstream integrate_* lanes
     deps = list(node.get('depends_on') or ())
@@ -441,6 +464,17 @@ def try_direct_combine_cdr(
     seen_owned: set[str] = set()
     resolved_repo: Path | None = Path(base_repo) if base_repo else None
     resolved_base: str | None = base_ref
+    source = task.get('source') or {}
+    task_source = host is not None and source.get('subpath') and source.get('pre_integration_commit')
+    if task_source:
+        owned = host.home / 'agent-workspace' / source['subpath']
+        pinned_base = variant_matrix._rev(owned, f'{source["pre_integration_commit"]}^{{commit}}')
+        if ((resolved_repo is not None and resolved_repo.resolve() != owned.resolve())
+                or (resolved_base is not None and variant_matrix._rev(owned, f'{resolved_base}^{{commit}}') != pinned_base)):
+            raise ValueError('CDR matrix must use the task-owned source and pinned base commit')
+        resolved_repo, resolved_base = owned, pinned_base
+    elif resolved_repo is not None and resolved_base is not None:
+        resolved_base = variant_matrix._rev(resolved_repo, f'{resolved_base}^{{commit}}')
 
     for dep_id in deps:
         receipt = _upstream_diff_receipt(host, task_id, {'node_id': dep_id, 'depends_on': [dep_id]})
@@ -453,9 +487,12 @@ def try_direct_combine_cdr(
             skipped_lanes.append({'node_id': dep_id, 'reason': 'checkout_missing'})
             continue
         try:
-            raw_patch, sha, touched = _extract_sealed_patch(checkout, base)
+            if resolved_base and variant_matrix._rev(checkout, f'{base}^{{commit}}') != resolved_base:
+                skipped_lanes.append({'node_id': dep_id, 'reason': 'different_pinned_base'})
+                continue
+            raw_patch, sha, touched = _extract_sealed_patch(checkout, base, receipt.get('head_tree'))
         except Exception as exc:
-            skipped_lanes.append({'node_id': dep_id, 'reason': f'patch_extract_failed: {exc}'})
+            skipped_lanes.append({'node_id': dep_id, 'reason': f'patch_extract_failed: {sanitize(str(exc))[:400]}'})
             continue
         if not raw_patch or not touched:
             skipped_lanes.append({'node_id': dep_id, 'reason': 'empty_patch'})
@@ -513,20 +550,53 @@ def try_direct_combine_cdr(
 
     from .scheduler import matrix_wave_options
 
-    constraints = task.get('execution_constraints', task.get('constraints', {}))
     selection_options = selection_options or {}
     # 2. Actor + Checker via cdr_pipeline + official scheduler.select_cdr_wave.verify
-    wave_id = selection_options.get('wave_id') or out_dir.name
     if predictor is None:
         roofline = DefaultRooflinePredictor()
         predictor = lambda c: roofline.score(c, target_profile=target).predicted_tok_s
+    wave_options = matrix_wave_options(constraints, deliveries=budget)
+    # A lane is a binary choice, not an axis width. Bound the scoring pool
+    # before ranking when the campaign specifies a smaller Cartesian product.
+    if isinstance(wave_options.get('dimension_shape'), dict) and matrix_prediction is None:
+        from math import prod
+        wave_options['cartesian_cap'] = min(4096, prod(wave_options['dimension_shape'].values()))
+    if constraints.get('dimension_shape') == 'auto' and not constraints.get('fixed_axes'):
+        wave_options['dimension_shape'] = 'auto'
+
+    composed = {}
+    rejected = {}
+    if task_source:
+        from .parallel import _register, worktree_root
+        composition_root = worktree_root(host.home) / task_id
+    else:
+        composition_root = out_dir / 'composed-worktrees'
+    composition_prefix = f'src-{uuid4().hex[:16]}'
+
+    def compose_candidate(combo):
+        key = cdr_pipeline.source_signature_digest(combo)
+        try:
+            variant_matrix._merge_fields(combo.selections, 'env_flags')
+            variant_matrix._merge_fields(combo.selections, 'launch_flags')
+        except ValueError as exc:
+            rejected[tuple(sorted(combo.choices.items()))] = dict(stage='flags', reason=sanitize(str(exc))[:400])
+            return False
+        new_source = key not in composed
+        cdr_pipeline.compose_unique_sources(resolved_repo, resolved_base, [combo], composition_root,
+                                            composed=composed, prefix=composition_prefix)
+        result = composed[key]
+        if result.ok and new_source and task_source:
+            _register(host.home, result.worktree_dir, task_id, node['node_id'])
+        if not result.ok:
+            rejected[tuple(sorted(combo.choices.items()))] = result.conflict_receipt
+        return result.ok
 
     selected, report, heatmap = cdr_pipeline.run_cdr_selection(
         all_slots,
         wave_id=wave_id,
         target_profile=target,
         deliveries_budget=budget,
-        **matrix_wave_options(constraints),
+        **wave_options,
         base_commit=resolved_base,
         matrix_prediction=matrix_prediction,
         tactics_ledger=tactics_ledger,
@@ -534,6 +604,8 @@ def try_direct_combine_cdr(
         kernel_profile=selection_options.get('kernel_profile'),
         model_fully_resident=selection_options.get('model_fully_resident'),
         predictor=predictor,
+        accept_combo=compose_candidate if resolved_repo is not None and resolved_base is not None
+        and matrix_prediction is None else None,
     )
     verify_res = selector_cc.verify({
         'selected': [{'choices': dict(c.choices)} for c in selected],
@@ -557,12 +629,19 @@ def try_direct_combine_cdr(
                                    for row in report['matrix']
                                ]}
     if resolved_repo is not None and resolved_base is not None:
-        comp = cdr_pipeline.compose_unique_sources(resolved_repo, resolved_base, selected, out_dir / 'composed-worktrees')
-        composed_manifest['unique_count'] = comp['unique_count']
-        for skey, res in comp['unique_sources'].items():
+        for row, combo in zip(composed_manifest['deliveries'], selected, strict=True):
+            if not compose_candidate(combo):
+                row['composition_error'] = rejected[tuple(sorted(combo.choices.items()))]
+                continue
+            row['env_flags'] = variant_matrix._merge_fields(combo.selections, 'env_flags')
+            row['launch_flags'] = variant_matrix._merge_fields(combo.selections, 'launch_flags')
+        selected_keys = {row['source_key'] for row in composed_manifest['deliveries'] if 'composition_error' not in row}
+        composed_manifest['unique_count'] = len(selected_keys)
+        for skey, res in composed.items():
             composed_manifest['sources'][skey] = {
                 'ok': res.ok,
                 'worktree_dir': str(res.worktree_dir),
+                'base_commit': res.base_commit,
                 'tree': res.tree,
                 'commit': res.commit,
                 'variant_id': res.variant_id,
@@ -570,6 +649,8 @@ def try_direct_combine_cdr(
             }
 
     report['skipped_lanes'] = skipped_lanes
+    report['composition_rejections'] = [dict(choices=dict(choices), conflict=conflict)
+                                        for choices, conflict in rejected.items()]
     report_path, heatmap_path = cdr_pipeline.write_cdr_artifacts(out_dir, report, heatmap)
     manifest_path = out_dir / 'cdr-composed-manifest.json'
     manifest_path.write_text(json.dumps(composed_manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
@@ -579,7 +660,8 @@ def try_direct_combine_cdr(
         'node_id': node.get('node_id', 'combine_cdr'),
         'wave_id': wave_id,
         'selected_count': len(selected),
-        'unique_builds': composed_manifest['unique_count'] or report['funnel']['unique_source_builds'],
+        'unique_builds': (composed_manifest['unique_count'] if resolved_repo is not None and resolved_base is not None
+                          else report['funnel']['unique_source_builds']),
         'patch_count': sum(1 for s in all_slots for o in s.options if o.patch),
         'raw_total': report['funnel']['raw_total'],
         'skipped_lanes': skipped_lanes,
@@ -590,15 +672,15 @@ def try_direct_combine_cdr(
         **({'prediction_digest': report['prediction']['decision_digest']} if 'prediction' in report else {}),
     }
     if host is not None and hasattr(host, 'put_artifact'):
-        if matrix_prediction is not None or sealed_slots:
+        if matrix_prediction is not None or sealed_slots or task_source:
             artifacts = {}
             for kind, path in [('report', report_path), ('heatmap', heatmap_path), ('manifest', manifest_path)]:
-                artifact_id = f"cdr-combine:{result['node_id']}:{kind}"
-                stored = host.put_artifact(task_id, artifact_id, path, 'application/json', None)
-                artifacts[kind] = {'id': artifact_id, 'sha256': stored['sha256']}
+                detail_id = f'{artifact_id}:{kind}'
+                stored = host.put_artifact(task_id, detail_id, path, 'application/json', None)
+                artifacts[kind] = {'id': detail_id, 'sha256': stored['sha256']}
             result['artifacts'] = artifacts
         host.put_artifact(
-            task_id, f"cdr-combine:{result['node_id']}",
+            task_id, artifact_id,
             json.dumps(result, sort_keys=True).encode('utf-8'),
             'application/json', None,
         )
@@ -606,7 +688,11 @@ def try_direct_combine_cdr(
 
 
 def bind_direct_matrix_prediction(host, task_id, node_id, *, context, slots=(), selection=None):
-    """Pin an admitted matrix selection boundary and its D/R options on a trusted host node."""
+    """Pin matrix inputs and optional ``builds`` by admitted downstream Builder node.
+
+    Each build binding supplies the exact selected ``combo_id`` and the normal
+    Builder ``request``. The binding itself grants no build or Lab authority.
+    """
     from .scheduler import _host_records, host_record
 
     from contextlib import nullcontext
@@ -644,19 +730,75 @@ def _direct_matrix_options(host, task_id, node):
             'base_ref': options.get('base_commit'), 'tactics_ledger': options.get('tactics_rules')}
 
 
-def execute_direct_node(host, task_id, node, *, manager=None):
-    """Run any eligible non-agent node deterministically in host Python (0 LLM turns)."""
-    if node.get('kind') == 'inspect':
-        return try_direct_reuse_inspect(host, task_id, node)
-    if (
+def _try_direct_matrix_build(host, task_id, node):
+    """Hand a host-pinned matrix row to an already admitted Builder node."""
+    import json
+    from .scheduler import _host_records
+    from .store import NotFound
+    from .taskgraph import plan_get
+    from .variant_matrix import CompositionResult
+
+    if not node.get('final_contract'):
+        return None
+    parents = set(node.get('depends_on') or ())
+    matches = [(record['node_id'], spec) for _, record, _ in _host_records(host, task_id, 'direct_matrix_prediction')
+               if record['node_id'] in parents
+               if (spec := record['selection'].get('builds', {}).get(node['node_id'])) is not None]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError('Matrix build requires one host-pinned selection')
+    parent_id, spec = matches[0]
+    parent = next(row for row in plan_get(host, task_id)['nodes'] if row['node_id'] == parent_id)
+    if parent['state'] != 'done':
+        return None
+    try:
+        manifest = json.loads(host.artifact_bytes(task_id, f'{_cdr_artifact_id(parent)}:manifest'))
+    except NotFound:
+        return None
+    row = next((row for row in manifest['deliveries'] if row['combo_id'] == spec['combo_id']), None)
+    if row is None or 'composition_error' in row:
+        return None
+    source = manifest['sources'][row['source_key']]
+    if not source['ok']:
+        return None
+    result = CompositionResult(source['variant_id'], Path(source['worktree_dir']), source['base_commit'],
+                               row['env_flags'], row['launch_flags'], row['choices'], source['commit'], source['tree'])
+    attempt = enqueue_matrix_build(host, task_id, node['node_id'], spec['request'], result, idem_key=result.variant_id)
+    return dict(mode='direct_matrix_build', node_id=node['node_id'], attempt_id=attempt['attempt_id'],
+                combo_id=row['combo_id'], source_key=row['source_key'])
+
+
+def is_direct_cdr_node(node):
+    return (
         node.get('kind') == 'merge' and (
             node.get('node_id') == 'combine_cdr'
             or 'scheduler.select_cdr_wave' in (node.get('capsules') or ())
         )
-        or node.get('kind') == 'integrate' and node.get('node_id') == 'combine_cdr'
+        or node.get('kind') == 'integrate'
         and node.get('capability') == 'scheduler.select_cdr_wave.select_wave'
-    ):
+    )
+
+
+def execute_direct_node(host, task_id, node, *, manager=None):
+    """Run any eligible non-agent node deterministically in host Python (0 LLM turns)."""
+    if node.get('kind') == 'inspect':
+        return try_direct_reuse_inspect(host, task_id, node)
+    if is_direct_cdr_node(node):
         return try_direct_combine_cdr(host, task_id, node, **_direct_matrix_options(host, task_id, node))
+    if node.get('kind') == 'build':
+        from .store import FactoryError
+        try:
+            return _try_direct_matrix_build(host, task_id, node)
+        except (FactoryError, OSError, ValueError) as exc:
+            from .redact import sanitize
+            from .scheduler import host_record
+
+            host_record(host, task_id, 'direct_matrix_build_failure',
+                        dict(node_id=node['node_id'], final_contract=node.get('final_contract'),
+                             reason=sanitize(str(exc))[:400]), by='controller', module=__name__,
+                        limitations='The native Builder refused the bound matrix source; the actor may recover.')
+            return None
     if node.get('kind') == 'deliver':
         from .lab_compiled_delivery import predecessor_attempts
         from .lab_manager import custody_delivery, custody_receipt
@@ -745,6 +887,16 @@ def build_agent_context(host, task, node, final=None):
         branch_objective=node.get('objective') or node.get('title'),
         deterministic_verify=bool(final and not node_review(final)),
     )
+
+    if is_direct_cdr_node(node):
+        from .store import NotFound
+        artifact_id = _cdr_artifact_id(node)
+        try:
+            host.read_artifact(cur_tid, artifact_id)
+        except NotFound:
+            pass
+        else:
+            context['cdr_selection_artifact'] = artifact_id
 
     if node.get('kind') == 'deliver' and task.get('task_id'):
         from .scheduler import _host_records

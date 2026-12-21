@@ -2474,6 +2474,8 @@ class NodeChecks:
             for container in (inputs, inputs.get('refs')):
                 if isinstance(container, dict) and {'source_claims', 'workbench'} & container.keys():
                     raise CheckError(source_check_evidence.CLAIM_LOCATION)
+            if node.get('kind') == 'inspect' and node.get('node_contract'):
+                subject['inputs'] = self._inspection_inputs(task, node, binding['digest'], inputs)
         snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes
@@ -2592,9 +2594,15 @@ class NodeChecks:
         """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
         task_id = task['task_id']
         values.update(session_id=uuid.uuid4().hex, decided_by='host', deterministic=True)
+        # A native diff check already captures and pins the patch in _start_diff.
+        # Do not run a second, verifier-free copy of that same measurement.
+        cdr_patch = 'cdr_patch_input=true' in (context['final'].get('briefing') or {}).get('facts', ())
+        verified_diffs = {row['name'] for row in tool_entries(context['check']) if row['kind'] == 'diff'} if cdr_patch else set()
         for out in context['check']['outputs']:
             name = out['name']
             if name not in subjects:
+                continue
+            if out['kind'] == 'diff' and name in verified_diffs and req['output'] == 'node':
                 continue
             inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
             measure = self._measure(task, node, context, out, **inputs)
@@ -2698,7 +2706,10 @@ class NodeChecks:
                     os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() in ('1', 'true', 'yes')
                     or os.getenv('FACTORY_FAST_VERIFICATION', '').strip().lower() in ('1', 'true', 'yes')
                 )
-                if packet is not None and fast_verification:
+                # Routine matrix patches use the host path above. If a patch still
+                # asks for review, a global speed setting cannot supply that verdict.
+                cdr_patch = 'cdr_patch_input=true' in (context['final'].get('briefing') or {}).get('facts', ())
+                if packet is not None and fast_verification and not cdr_patch:
                     values['session_id'] = uuid.uuid4().hex
                     values['packet_sha256'] = _sha(packet)
                     values['deterministic'] = True
@@ -4350,6 +4361,37 @@ class NodeChecks:
             raise CheckError('refs.evidence_ids must list the records this output consists of')
         self.store.validate_evidence(task['task_id'], ids)
         return dict(evidence_ids=ids)
+
+    def _inspection_inputs(self, task, node, binding, inputs):
+        """Resolve receipt aliases before hashing. Never change a signed candidate.
+
+        Actors should spend turns on source work. A redundant receipt is bookkeeping,
+        and a missing link needs a corrected submission, not another inspection.
+        """
+        refs = inputs.get('refs')
+        ids = refs.get('evidence_ids') if isinstance(refs, dict) else None
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            return inputs
+        host = getattr(self.store, '_store', self.store)
+        task_id = task['task_id']
+        parents = self._evidence_parents(host, task_id, node['node_id'], binding,
+                                         set(ids), _later(host, task_id, node))
+        if not parents:
+            return inputs
+        # Preserve the order of existing roots so a duplicate child anywhere
+        # in the list gives the same digest as the parent-only submission.
+        roots = list(dict.fromkeys(parents.get(i, i) for i in ids if parents.get(i) not in ids))
+        normalized = dict(refs, evidence_ids=roots)
+        try:
+            self._linked_evidence(task, node, normalized, binding=binding)
+        except EvidenceLinkError as exc:
+            if exc.details['stale_ids'] or not set(parents.values()).intersection(ids):
+                return inputs
+            valid = [i for i in roots if i not in exc.details['unlinked_ids']]
+            raise CheckError(f'{exc}. Resubmit this check with refs.evidence_ids={json.dumps(valid)} '
+                             'if these records support the claim. Link any required file to its observation. '
+                             'Reuse the inspection.') from exc
+        return dict(inputs, refs=normalized)
 
     def _linked_evidence(self, task, node, refs, *, binding=None):
         """A host-judged evidence output: the records exist and, for a contracted node, each belongs to this node

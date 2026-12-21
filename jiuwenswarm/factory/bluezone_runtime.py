@@ -136,3 +136,95 @@ def loaded_libraries(pid, binary, cuda, expected, *, digests=None):
     if EXECUTABLE not in loaded:
         raise ValueError('Bluezone runtime mapping did not contain the measured executable')
     return loaded
+
+
+def package_managed_build(build, binary, directory):
+    """Seal a local Bluezone build with its recorded source and toolchain provenance."""
+    import json
+    import tarfile
+    import tempfile
+
+    binary = Path(binary)
+    if build.get('status') != 'succeeded' or build.get('image_built') is not False:
+        raise ValueError('Only a successful native build can be packaged')
+    source = {name: build[name] for name in ('base_commit', 'head_tree')}
+    if any(not re.fullmatch(r'[0-9a-f]{40}', value) for value in source.values()):
+        raise ValueError('Invalid local build source identity')
+    verify_libraries(binary, build['runtime_libraries'])
+    if sha256_file(binary) != build['executable_sha256']:
+        raise ValueError('Bluezone executable differs from its build receipt')
+    files = {binary.name: build['executable_sha256'], **build['runtime_libraries']}
+    manifest = dict(schema='factory.bluezone-local-engine/1', source=source,
+                    executable=binary.name, files={'bin/' + k: v for k, v in sorted(files.items())},
+                    recipe=build['recipe'], flags=build['flags'], toolchain=build['toolchain'])
+    identity = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = directory / (identity + '.tar')
+    # Write a fresh archive atomically; identical builds produce identical bytes.
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        with tarfile.open(staged, 'w', dereference=True) as tar:
+            for name, digest in manifest['files'].items():
+                path = binary.parent / Path(name).name
+                if not path.resolve(strict=True).is_relative_to(binary.parent.resolve()):
+                    raise ValueError('Runtime file escapes its staged application')
+                with path.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                        raise ValueError('Runtime file changed during packaging')
+                    stream.seek(0)
+                    info = tar.gettarinfo(str(path), arcname=name)
+                    info.uid = info.gid = info.mtime = 0
+                    info.uname = info.gname = ''
+                    tar.addfile(info, stream)
+            import io
+            data = (json.dumps(manifest, sort_keys=True) + '\n').encode()
+            info = tarfile.TarInfo('manifest.json')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        if archive.exists():
+            if sha256_file(archive) != sha256_file(staged):
+                raise ValueError('Existing local engine archive differs from this build')
+        else:
+            os.replace(staged, archive)
+        return dict(path=str(archive), sha256=sha256_file(archive), size=archive.stat().st_size)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def unpack_managed_build(archive, destination):
+    """Verify a locally sealed archive and stage its executable for measurement."""
+    import json
+    import shutil
+    import tarfile
+
+    descriptor = archive
+    archive = Path(descriptor['path'])
+    if archive.stat().st_size != descriptor['size'] or sha256_file(archive) != descriptor['sha256']:
+        raise ValueError('Local engine archive differs from its receipt')
+    destination = Path(destination)
+    with tarfile.open(archive, 'r:') as tar:
+        members = tar.getmembers()
+        names = [item.name for item in members]
+        if len(names) != len(set(names)) or any(not item.isfile() for item in members):
+            raise ValueError('Invalid local engine archive members')
+        manifest_member = tar.getmember('manifest.json')
+        if manifest_member.size > 1024 * 1024:
+            raise ValueError('Local engine manifest too large')
+        manifest = json.load(tar.extractfile(manifest_member))
+        files = manifest.get('files')
+        if (manifest.get('schema') != 'factory.bluezone-local-engine/1' or not isinstance(files, dict)
+                or set(names) != {'manifest.json', *files}
+                or any(not name.startswith('bin/') or Path(name).name != name[4:] for name in files)
+                or 'bin/' + manifest.get('executable', '') not in files):
+            raise ValueError('Invalid local engine archive manifest')
+        destination.mkdir(parents=True, exist_ok=False)
+        for name, digest in files.items():
+            target = destination / Path(name).name
+            with tar.extractfile(name) as source, target.open('wb') as output:
+                shutil.copyfileobj(source, output)
+            if sha256_file(target) != digest:
+                raise ValueError('Local engine archive file differs from its manifest')
+            target.chmod(tar.getmember(name).mode & 0o777)
+    return destination / manifest['executable']

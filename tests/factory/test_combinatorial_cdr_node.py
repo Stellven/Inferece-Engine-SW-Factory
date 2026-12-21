@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import json
 import subprocess
+from types import SimpleNamespace
 
 from jiuwenswarm.factory import cdr_fast_build, cdr_pipeline, scheduler_direct, variant_matrix
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec
@@ -83,6 +86,123 @@ def test_direct_combine_cdr_fault_isolates_failed_lane_and_dedups_builds(tmp_pat
     assert Path(res['report_path']).is_file()
     assert Path(res['heatmap_path']).is_file()
     assert Path(res['manifest_path']).is_file()
+
+
+def test_campaign_shape_bounds_scoring_before_the_delivery_budget(tmp_path, monkeypatch):
+    repo, base = _make_git_lane(tmp_path, 'base', '', '')
+    receipts = {}
+    for i in range(4):
+        lane, _ = _make_git_lane(tmp_path, str(i), f'{i}.cu', f'int kernel{i}();\n', repo)
+        receipts[str(i)] = dict(checkout=str(lane), head_tree=variant_matrix._rev(lane, 'HEAD^{tree}'),
+                                base_commit=base)
+    monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda h, t, n: receipts[n['node_id']])
+    data = SlotSpec('D_data', (), dimension='D', options=(
+        SlotOption(name='stock'), SlotOption(name='other', launch_flags={'-b': '512'})))
+    for shape, budget, lanes, width in [('2x1x2', 4, 1, 4), ('4x2x4', 8, 4, 32), ('4x2x4', 16, 4, 32)]:
+        task = dict(constraints=dict(dimension_shape=shape, deliveries_budget=budget))
+        result = scheduler_direct.try_direct_combine_cdr(
+            SimpleNamespace(get_task=lambda tid: task), 't',
+            dict(node_id='combine_cdr', depends_on=list(receipts)[:lanes]),
+            wave_dir=tmp_path / str(budget), base_repo=repo, base_ref=base, data_slot=data)
+        report = json.loads(Path(result['report_path']).read_text())
+        assert report['funnel']['evaluated_count'] == width
+        assert result['patch_count'] == lanes
+        assert result['selected_count'] == budget
+        assert result['unique_builds'] <= int(shape[0])
+
+
+def test_direct_combine_backfills_failed_source_with_ranked_runtime_sibling(tmp_path: Path) -> None:
+    repo, base = _make_git_lane(tmp_path, 'base', '', '')
+    invalid_patch = b'malformed mail patch'
+    compute = SlotSpec('C_test', ('mmvq.cu',), dimension='C', options=(
+        SlotOption(name='stock'),
+        SlotOption(name='invalid', patch=invalid_patch, patch_sha256=hashlib.sha256(invalid_patch).hexdigest()),
+    ))
+    runtime = SlotSpec('R_test', (), dimension='R', options=(
+        SlotOption(name='stock'),
+        SlotOption(name='fast', launch_flags={'-fa': 'on'}),
+    ))
+    result = scheduler_direct.try_direct_combine_cdr(
+        None, 'matrix', {'node_id': 'combine_cdr'}, wave_dir=tmp_path / 'wave', base_repo=repo, base_ref=base,
+        sealed_slots=(compute, runtime), deliveries_budget=2,
+        predictor=lambda combo: 10 if combo.choices.get('C_test') == 'invalid' else 0,
+    )
+    manifest = json.loads(Path(result['manifest_path']).read_text())
+    report = json.loads(Path(result['report_path']).read_text())
+    assert result['selected_count'] == 2
+    assert result['unique_builds'] == 1
+    assert {row['choices']['C_test'] for row in manifest['deliveries']} == {'stock'}
+    assert any(row['launch_flags'] == {'-fa': 'on'} for row in manifest['deliveries'])
+    assert any(row['choices']['C_test'] == 'invalid' for row in report['composition_rejections'])
+
+
+def test_direct_combine_uses_verified_tree_and_task_owned_worktree(tmp_path: Path, monkeypatch) -> None:
+    from jiuwenswarm.factory.parallel import worktree_root
+
+    source_root = tmp_path / 'agent-workspace'
+    source_root.mkdir()
+    repo, base = _make_git_lane(source_root, 'base', '', '')
+    lane, _ = _make_git_lane(tmp_path, 'checked', 'mmvq.cu', 'int mmvq() { return 8; }\n', repo)
+    checked_tree = variant_matrix._rev(lane, 'HEAD^{tree}')
+    (lane / 'mmvq.cu').write_text('int mmvq() { return 99; }\n')
+    subprocess.run(['git', 'commit', '-qam', 'Unverified follow-up'], cwd=lane, check=True)
+    monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: {
+        'checkout': str(lane), 'base_commit': base, 'head_tree': checked_tree,
+    })
+    host = SimpleNamespace(home=tmp_path, get_task=lambda _: {
+        'source': {'subpath': 'base', 'pre_integration_commit': base},
+        'execution_constraints': {'dimension_shape': '2x1x1', 'deliveries_per_run': 2},
+    })
+    result = scheduler_direct.try_direct_combine_cdr(
+        host, 'matrix', {'node_id': 'combine_cdr', 'depends_on': ['checked']},
+    )
+    manifest = json.loads(Path(result['manifest_path']).read_text())
+    assert result['selected_count'] == 2
+    assert {row['tree'] for row in manifest['sources'].values()} == {checked_tree, variant_matrix._rev(repo, 'HEAD^{tree}')}
+    assert all(Path(row['worktree_dir']).parent == worktree_root(tmp_path) / 'matrix'
+               for row in manifest['sources'].values())
+    assert variant_matrix._rev(lane, 'HEAD^{tree}') != checked_tree
+
+
+def test_direct_build_hands_the_bound_matrix_row_to_native_builder(tmp_path: Path, monkeypatch) -> None:
+    from jiuwenswarm.factory import scheduler, taskgraph
+
+    parent = {'node_id': 'combine_cdr', 'state': 'done', 'final_contract': 'a' * 64, 'checks_after': 2}
+    build = {'node_id': 'compile', 'kind': 'build', 'final_contract': 'b' * 64, 'depends_on': ['combine_cdr']}
+    request = {'target': 'spark-gb10', 'build_target': 'llama-server', 'delivery': 'compiled'}
+    source_dir = tmp_path / 'selected'
+    manifest = json.dumps({'sources': {'source-key': {
+        'ok': True, 'variant_id': 'matrix-variant', 'worktree_dir': str(source_dir),
+        'base_commit': 'base', 'tree': 'selected-tree', 'commit': 'selected-commit',
+    }}, 'deliveries': [{
+        'combo_id': 'wave-2', 'source_key': 'source-key', 'env_flags': {},
+        'launch_flags': {'-fa': 'on'}, 'choices': {'R_test': 'fast'},
+    }]}).encode()
+    reads = []
+
+    def read(_task_id, artifact_id):
+        reads.append(artifact_id)
+        return manifest
+
+    host = SimpleNamespace(artifact_bytes=read)
+    monkeypatch.setattr(taskgraph, 'plan_get', lambda *_: {'nodes': [parent, build]})
+    monkeypatch.setattr(scheduler, '_host_records', lambda *args: [('', {
+        'node_id': 'combine_cdr', 'selection': {'builds': {'compile': {'combo_id': 'wave-2', 'request': request}}},
+    }, '')])
+
+    def submit(_host, task_id, node_id, recipe, composition, *, idem_key):
+        assert (task_id, node_id, recipe) == ('matrix', 'compile', request)
+        assert (composition.tree, composition.commit, composition.worktree_dir) == (
+            'selected-tree', 'selected-commit', source_dir,
+        )
+        assert composition.launch_flags == {'-fa': 'on'}
+        assert idem_key == 'matrix-variant'
+        return {'attempt_id': 'build-receipt'}
+
+    monkeypatch.setattr(scheduler_direct, 'enqueue_matrix_build', submit)
+    result = scheduler_direct.execute_direct_node(host, 'matrix', build)
+    assert result['attempt_id'] == 'build-receipt'
+    assert reads == [f'cdr-combine:combine_cdr:{"a" * 16}:2:manifest']
 
 
 def test_tree_sha_binary_cache_and_dual_gpu_screened_sweep(tmp_path: Path) -> None:

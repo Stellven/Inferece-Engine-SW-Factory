@@ -48,6 +48,9 @@ jobs:
             tests/factory/test_post_cartesian_predictor.py \
             tests/factory/test_scheduler_ccs_and_ir_recorder.py \
             tests/factory/test_combinatorial_cdr_node.py \
+            tests/factory/test_cdr_patch_checks.py \
+            tests/factory/test_cdr_build_streaming.py \
+            tests/factory/test_inspector_evidence_scope.py \
             tests/factory/test_cdr_matrix_pipeline.py \
             tests/factory/test_cockpit_launch_unblock.py \
             tests/factory/test_cockpit_issue_448.py \

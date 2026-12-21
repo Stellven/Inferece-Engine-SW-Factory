@@ -872,7 +872,10 @@ class Controller:
                     _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
                     if (_first_node and not any(work['runnable'][0].get('capsule_repairs', {}).get(kind)
                                         for kind in ('scheduler_exhaustion', 'host_preflight'))
-                            and execute_direct_node(self.store, task_id, _first_node)):
+                            and (direct := execute_direct_node(self.store, task_id, _first_node))
+                            # A cached matrix manifest is input to the node turn.
+                            # Treating it as completion would spin on the same artifact.
+                            and direct.get('mode') not in {'direct_combine_cdr', 'direct_matrix_build'}):
                         state['idle_turns'] = 0
                         self._save(task_id, state)
                         continue

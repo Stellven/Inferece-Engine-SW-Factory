@@ -157,6 +157,7 @@ def run_cdr_selection(
     model_fully_resident: bool | None = None,
     base_commit: str | None = None,
     matrix_prediction=None,
+    accept_combo: Callable[[variant_matrix.VariantCombo], bool] | None = None,
 ) -> tuple[list[variant_matrix.VariantCombo], dict[str, Any], dict[str, Any]]:
     """Run disjointness check + 3-stage pre-compile filter over arbitrary raw C x D x R pools.
 
@@ -180,6 +181,7 @@ def run_cdr_selection(
         base_commit=base_commit,
         telemetry_out=telemetry,
         matrix_prediction=matrix_prediction,
+        accept_combo=accept_combo,
     )
 
     score_lookup: dict[tuple[tuple[str, str], ...], float | None] = {}
@@ -228,7 +230,8 @@ def run_cdr_selection(
     trait_rej = int(telemetry.get('trait_pruned_count', 0))
     ledger_rej = int(telemetry.get('ledger_rule_pruned_count', 0)) + int(telemetry.get('history_pruned_count', 0))
     mem_rej = int(telemetry.get('memory_pruned_count', 0))
-    after_traits = max(0, raw_total - trait_rej)
+    evaluated = telemetry.get('evaluated_count', raw_total)
+    after_traits = max(0, evaluated - trait_rej)
     after_ledger = max(0, after_traits - ledger_rej - mem_rej)
     selected_count = len(selected)
     scorer_pruned = max(0, after_ledger - selected_count)
@@ -268,6 +271,7 @@ def run_cdr_selection(
         'funnel': {
             'patch_count': patch_count,
             'raw_total': raw_total,
+            'evaluated_count': evaluated,
             'rejected_traits': trait_rej,
             'after_traits': after_traits,
             'rejected_ledger': ledger_rej,
@@ -316,6 +320,9 @@ def compose_unique_sources(
     base_ref: str,
     combos: Sequence[variant_matrix.VariantCombo],
     worktrees_root: str | Path,
+    *,
+    composed: dict[str, variant_matrix.CompositionResult] | None = None,
+    prefix: str = 'src',
 ) -> dict[str, Any]:
     """Compose each unique source-patch combination once into a detached worktree.
 
@@ -324,13 +331,14 @@ def compose_unique_sources(
     """
     root = Path(worktrees_root)
     root.mkdir(parents=True, exist_ok=True)
-    composed: dict[str, variant_matrix.CompositionResult] = {}
+    if composed is None:
+        composed = {}
     combo_to_key: dict[int, str] = {}
     for idx, combo in enumerate(combos):
         key = source_signature_digest(combo)
         combo_to_key[idx] = key
         if key not in composed:
-            wt_dir = root / f'src-{key}'
+            wt_dir = root / f'{prefix}-{key}'
             composed[key] = variant_matrix.compose_variant_tree(base_repo, base_ref, combo, wt_dir)
     return {
         'unique_sources': composed,

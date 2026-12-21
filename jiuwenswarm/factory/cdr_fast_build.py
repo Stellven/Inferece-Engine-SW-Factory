@@ -133,6 +133,7 @@ def build_unique_sources_parallel(
     max_workers: int = 2,
     jobs_per_build: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
+    on_result: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Compile unique trees in parallel, using the binary cache or a caller's packaged builder."""
     t0 = time.monotonic()
@@ -167,6 +168,8 @@ def build_unique_sources_parallel(
             results[skey] = info
             if info.get('cache_hit'):
                 cache_hits += 1
+            if on_result is not None:
+                on_result(skey, info)
 
     return {
         'builds': results,

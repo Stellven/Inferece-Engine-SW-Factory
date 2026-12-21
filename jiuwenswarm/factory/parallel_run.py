@@ -425,7 +425,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                         state['idle_turns'] = 0
                         _event(c, task_id, event='node.direct', node=node_id, mode=result.get('mode'))
                         c._save(task_id, state)
-                    else:
+                    if not result or result.get('mode') in {'direct_combine_cdr', 'direct_matrix_build'}:
                         direct_fallbacks[node_id] = dispatch
 
     managed = set()
@@ -595,11 +595,17 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     held.update({r: key for r in hold(graph_nodes[key])})
                     busy.add(key)
                     dispatch = (item['final_contract'], item.get('generation'))
-                    if (graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch
+                    from .scheduler_direct import is_direct_cdr_node
+                    dispatch_node = graph_nodes[key]
+                    matrix_build = dispatch_node['kind'] == 'build' and any(
+                        is_direct_cdr_node(graph_nodes[dep]) for dep in dispatch_node['depends_on']
+                    )
+                    if ((dispatch_node['kind'] in {'inspect', 'deliver'} or matrix_build
+                         or is_direct_cdr_node(dispatch_node)) and direct_fallbacks.get(key) != dispatch
                             and not any(item.get('capsule_repairs', {}).get(kind)
                                         for kind in ('scheduler_exhaustion', 'host_preflight'))):
                         direct_dispatches[key] = dispatch
-                        inflight['direct', key] = asyncio.create_task(asyncio.to_thread(run_direct, graph_nodes[key]))
+                        inflight['direct', key] = asyncio.create_task(asyncio.to_thread(run_direct, dispatch_node))
                         continue
                     direct_fallbacks.pop(key, None)
                     remaining['turns'] -= 1

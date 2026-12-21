@@ -1,4 +1,4 @@
-"""One operator-confirmed continuation of a settled Fresh Bluezone Factory pause."""
+"""Operator-confirmed continuation of a settled Fresh Bluezone Factory pause."""
 from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
@@ -123,11 +123,26 @@ def verify_marker(directory, marker, request, store=None):
         require(encoded(marker) == encoded(expected))
 
 
-def _inspect(root, cid, store=None):
+def _receipt_path(root, cid, follow_up):
+    first = _paths(root, cid)[2]
+    return first.with_suffix('.follow-up.json') if follow_up else first
+
+
+def _archive(directory, follow_up):
+    return directory / ('wave-result.follow-up.paused.json' if follow_up else 'wave-result.paused.json')
+
+
+def worker_result(directory, follow_up):
+    return directory / ('follow-up-worker-result.json' if follow_up else 'recovery-worker-result.json')
+
+
+def _inspect(root, cid, store=None, *, follow_up=False):
     from .gui_wave_executor import wave_id
 
-    path, start, receipt = _paths(root, cid)
-    require(not receipt.exists() and not receipt.is_symlink())
+    path, start, first = _paths(root, cid)
+    second = _receipt_path(root, cid, True)
+    require(not second.exists() and not second.is_symlink())
+    require(follow_up or (not first.exists() and not first.is_symlink()))
     ledger = file(path).read_bytes()
     campaign = json.loads(ledger)
     directory = root / wave_id(cid, 1)
@@ -136,7 +151,8 @@ def _inspect(root, cid, store=None):
     require(isinstance(campaign, dict) and campaign['schema'] == 'factory.continuous-run/1'
             and campaign['campaign_id'] == cid
             and campaign['status'] == 'paused' and campaign['current_iteration'] == 1
-            and not campaign.get('recovery_receipt') and not campaign.get('stop_after_current')
+            and ('recovery_receipt' in campaign) == follow_up and 'follow_up_receipt' not in campaign
+            and not campaign.get('stop_after_current')
             and campaign['completed_iterations'] == 0 and campaign['iterations_k'] == 1
             and campaign['wave_id'] == directory.name and not campaign.get('release_gate')
             and not request.get('release_gate') and not request.get('parent')
@@ -150,18 +166,27 @@ def _inspect(root, cid, store=None):
             and iteration['wave_id'] == directory.name and iteration['iteration'] == 1
             and _identity(request) == _identity(attempt) and campaign['factory_pause'] == marker
             and campaign['pause_sha256'] == digest((directory / 'wave-result.json').read_bytes()))
-    require(read(directory / 'worker-result.json') == marker)
-    require(not any((directory / name).exists() or (directory / name).is_symlink() for name in (
-        'wave-handoff.json', 'lab-report.json', 'wave-result.paused.json', 'lab/inputs.json',
-        'recovery-worker-result.json')))
+    current_result = worker_result(directory, False) if follow_up else directory / 'worker-result.json'
+    require(read(current_result) == marker)
+    require(not any(p.exists() or p.is_symlink() for p in (
+        directory / 'wave-handoff.json', directory / 'lab-report.json', directory / 'lab/inputs.json',
+        _archive(directory, follow_up), worker_result(directory, follow_up))))
     verify_marker(directory, marker, request, store)
-    checkpoint = digest([digest(ledger), campaign['pause_sha256'], marker])
-    preview = dict(_identity(request), task_id=marker['task_id'], pause_id=marker['pause_id'], checkpoint=checkpoint)
+    preview = dict(_identity(request), task_id=marker['task_id'], pause_id=marker['pause_id'])
+    pins = [digest(ledger), campaign['pause_sha256'], marker]
+    if follow_up:
+        from .fresh_followup import follow_up_proof
+        home = _home(directory, marker['batch_index'])
+        with Store.open_readonly(home) if store is None else nullcontext(store) as native:
+            proof = follow_up_proof(directory, request, marker, native, campaign['recovery_receipt'])
+        preview.update(proof)
+        pins.append(proof)
+    preview['checkpoint'] = digest(pins)
     return preview, campaign, request, directory, ledger
 
 
-def preview(root, cid):
-    return _inspect(root, cid)[0]
+def preview(root, cid, *, follow_up=False):
+    return _inspect(root, cid, follow_up=follow_up)[0]
 
 
 def check_lease(fd, path):
@@ -181,20 +206,21 @@ class Recovery:
     request_lock: BinaryIO
     controller_lock: BinaryIO
     locks: ExitStack
+    follow_up: bool
 
 
-def claim(root, confirmation):
+def claim(root, confirmation, *, follow_up=False):
     """Verify again under the wave, attempt, Controller, GPU and SQLite write leases."""
     from .gui_wave_executor import _gpu_ids, gpu_locks
 
     cid = confirmation['campaign_id']
-    checked, campaign, request, directory, ledger = _inspect(root, cid)
+    checked, campaign, request, directory, ledger = _inspect(root, cid, follow_up=follow_up)
     require(encoded(checked) == encoded(confirmation))
     history = CampaignHistory(root, cid)
     index = campaign['factory_pause']['batch_index']
     home = _home(directory, index)
     task = checked['task_id']
-    _, _, receipt_path = _paths(root, cid)
+    receipt_path = _receipt_path(root, cid, follow_up)
     with ExitStack() as locks:
         paths = [root / '.gui-wave.lock', directory / 'wave-request.json', home / 'controller.lock']
         streams = []
@@ -208,8 +234,8 @@ def claim(root, confirmation):
         profile = measured_profile(directory, configured, gpus)
         with gpu_locks(gpus), Store(home) as store, ExitStack() as rollback:
             with store._transaction():
-                require(_inspect(root, cid, store)[0] == checked)
-                archive = directory / 'wave-result.paused.json'
+                require(_inspect(root, cid, store, follow_up=follow_up)[0] == checked)
+                archive = _archive(directory, follow_up)
                 raw = file(directory / 'wave-result.json').read_bytes()
                 require(digest(raw) == campaign['pause_sha256'])
                 with archive.open('xb') as backup:
@@ -235,7 +261,7 @@ def claim(root, confirmation):
             # The committed native observation is authoritative even if notice cleanup fails.
             with suppress(OSError, UnicodeError):
                 run_pause.clear_notice(store, task)
-        return Recovery(campaign, request, receipt, history, *streams, locks.pop_all())
+        return Recovery(campaign, request, receipt, history, *streams, locks.pop_all(), follow_up)
 
 
 def measured_profile(directory, configured, gpus):
@@ -265,10 +291,12 @@ def measured_profile(directory, configured, gpus):
 def released(directory, request, receipt_sha, controller_fd):
     """Bind the isolated worker to the exact release. No new admission is allowed."""
     cid = request['campaign_id']
-    _, _, receipt_path = _paths(directory.parent, cid)
+    second = _receipt_path(directory.parent, cid, True)
+    follow_up = second.exists() or second.is_symlink()
+    receipt_path = _receipt_path(directory.parent, cid, follow_up)
     receipt = read(receipt_path)
     require(digest(receipt) == receipt_sha and _identity(receipt) == _identity(request))
-    original = file(directory / 'wave-result.paused.json').read_bytes()
+    original = file(_archive(directory, follow_up)).read_bytes()
     require(digest(original) == receipt['pause_sha256'] and file(directory / 'wave-result.json').read_bytes() == original)
     archive = json.loads(original)
     index = receipt['batch_index']
@@ -281,4 +309,10 @@ def released(directory, request, receipt_sha, controller_fd):
         release = run_pause.records(store, task)[-1]
         require(release['action'] == 'resume' and release['obs_id'] == receipt['release_id']
                 and release['pause'] == receipt['pause_id'] and _native(store, task) == receipt['native_sha256'])
+        if follow_up:
+            from .fresh_followup import follow_up_proof
+            ledger = read(_paths(directory.parent, cid)[0])
+            require(ledger['follow_up_receipt'] == receipt and ledger['status'] == 'running')
+            proof = follow_up_proof(directory, request, archive, store, ledger['recovery_receipt'], released=receipt)
+            require(all(receipt[key] == value for key, value in proof.items()))
     return receipt

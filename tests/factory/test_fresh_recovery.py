@@ -34,7 +34,7 @@ def _configuration(root):
                            files={'model': root / 'model.gguf'})
 
 
-def _park(root, campaign, iteration, spec):
+def _park(root, campaign, iteration, spec, admit=None):
     cid = campaign['campaign_id']
     directory = root / wave.wave_id(cid, iteration)
     directory.mkdir()
@@ -59,7 +59,7 @@ def _park(root, campaign, iteration, spec):
     contract = recovery.digest(b'approved')
     origin = dict(intent_run_id=intent, contract_digest=contract)
     cells = fresh.batches(spec['dimension_shape'])[0]
-    nodes = [dict(node_id=f'deliver-{i}', kind='deliver') for i in range(len(cells))]
+    nodes = [dict(node_id=f'deliver_{i}' if i else 'deliver', kind='deliver') for i in range(len(cells))]
     route = dict(delivery_mode='source_only', pack_id=ontology.PACK, pack_manifest_sha256=ontology._digest(ontology.MANIFEST))
     graph = dict(origin, nodes=nodes, delivery_routes=[dict(route, deliver_node_id=n['node_id']) for n in nodes])
     record = dict(origin, format='factory.plan-record/1', outcome='accepted')
@@ -78,8 +78,11 @@ def _park(root, campaign, iteration, spec):
                  admitted=[], source_custody=[], scheduler_outcome='paused')
     wave.write_json(directory / 'batch-1.json', batch)
     with Store(home) as store:
-        store.create_task(dict(task_id=TASK, objective='Do not redispatch',
-                               source={'pre_integration_commit': PINS['seed']['commit']}))
+        task = dict(task_id=TASK, objective='Do not redispatch', source={'pre_integration_commit': PINS['seed']['commit']})
+        if admit:
+            admit(store, task, batch)
+        else:
+            store.create_task(task)
         scheduler.host_record(store, TASK, run_record.CONTRACT_KIND,
                               dict(sha256=contract, planner_handoff=admission),
                               by='scheduler_handoff', module=run_record.__name__, limitations='test')
@@ -98,6 +101,10 @@ def _park(root, campaign, iteration, spec):
 
 @pytest.fixture
 def paused(tmp_path, monkeypatch, request):
+    return start_paused(tmp_path, monkeypatch, getattr(request, 'param', REQUEST['dimension_shape']))
+
+
+def start_paused(tmp_path, monkeypatch, shape, admit=None):
     executor = wave.WaveExecutor(tmp_path)
     monkeypatch.setattr(executor, 'command_for', lambda target: list(wave.BUILTIN_WORKER))
     monkeypatch.setattr(fresh, 'preflight', _configuration)
@@ -105,14 +112,24 @@ def paused(tmp_path, monkeypatch, request):
     monkeypatch.setattr(wave, '_gpu_ids', lambda: GPU)
     monkeypatch.setattr(wave, 'gpu_locks', lambda gpus: nullcontext())
     ctrl = ContinuousRunController(wave_executor=executor)
+    failures = []
+
+    def park(campaign, iteration, spec, command):
+        try:
+            return _park(tmp_path, campaign, iteration, spec, admit)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
     with monkeypatch.context() as setup:
-        setup.setattr(executor, 'run', lambda c, i, s, cmd: _park(tmp_path, c, i, s))
-        shape = getattr(request, 'param', REQUEST['dimension_shape'])
+        setup.setattr(executor, 'run', park)
         if shape == '8x1x8':
             # Simulate a previously admitted 64-cell wave. Never expand the public Start API.
             setup.setattr(fresh, 'SHAPE', fresh.RETAINED_SHAPE)
         cid = ctrl.start_campaign(dict(REQUEST, dimension_shape=shape), fresh=True)['campaign_id']
         campaign = ctrl.wait_for_campaign(cid, timeout=12)
+    if failures:
+        raise failures[0]
     assert campaign['status'] == 'paused', campaign
     assert campaign['completed_iterations'] == 0
     directory = tmp_path / wave.wave_id(cid, 1)
@@ -277,8 +294,13 @@ def test_authenticated_same_origin_only(paused):
 
 @pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires the built Cockpit and Chromium')
 def test_browser_reviews_then_resumes_without_start(paused, monkeypatch):
+    browser_resume(paused, monkeypatch)
+
+
+def browser_resume(paused, monkeypatch, *, follow_up=False):
     from playwright.sync_api import expect, sync_playwright
 
+    receipt = paused.second if follow_up else paused.receipt
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'deploy/factory'))
     from cockpit_tailnet_server import create_cockpit_app
@@ -312,13 +334,16 @@ def test_browser_reviews_then_resumes_without_start(paused, monkeypatch):
         page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
         page.get_by_test_id('factory-runs-recovery-preview').click()
         expect(page.get_by_test_id('factory-runs-recovery-checkpoint')).to_contain_text(TASK)
-        assert not paused.receipt.exists()
+        assert not receipt.exists()
+        if follow_up:
+            expect(page.get_by_test_id('factory-runs-recovery-checkpoint')).to_contain_text(paused.binding['digest'])
         endpoint = origin + PREFIX + '/campaign-recovery'
         with page.expect_response(endpoint) as result:
             page.get_by_test_id('factory-runs-recovery-confirm').click()
         assert result.value.status == 200
-        assert json.loads(paused.receipt.read_bytes())['release_id'] == result.value.json()['release_id']
-        expect(page.get_by_test_id('factory-runs-recovery')).to_contain_text('paused again', timeout=25000)
+        assert json.loads(receipt.read_bytes())['release_id'] == result.value.json()['release_id']
+        message = 'already used' if follow_up else 'paused again'
+        expect(page.get_by_test_id('factory-runs-recovery')).to_contain_text(message, timeout=25000)
         assert posts == [endpoint, endpoint]
         browser.close()
 
@@ -351,7 +376,9 @@ def _test_worker():
         mock.setattr(fresh, '_build_pin', lambda *args: PINS['seed'])
         mock.setattr(fresh, 'qualify', no_restart)
         mock.setattr(scheduler_handoff, 'ingest_graph_for_scheduler', no_restart)
-        mock.setattr(taskgraph, 'plan_get', lambda *a, **kw: {'nodes': nodes})
+        with Store.open_readonly(directory / 'factory-1') as store:
+            if not taskgraph.plan_get(store, TASK)['nodes']:
+                mock.setattr(taskgraph, 'plan_get', lambda *a, **kw: {'nodes': nodes})
         mock.setattr(Controller, '_reconcile', reconcile)
         return wave.main()
 

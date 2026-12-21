@@ -4762,9 +4762,10 @@ class ContinuousRunController:
             if self._wave_executor is None or self._iteration_runner is not None or self.release_campaigns:
                 raise ValueError('Fresh recovery requires a managed Cockpit')
             root = self._wave_executor.root
-            if set(payload) == {'action', 'campaign_id'} and payload['action'] == 'preview':
-                return fresh_recovery.preview(root, payload['campaign_id'])
-            if set(payload) != {'action', 'confirmation'} or payload['action'] != 'resume':
+            action = payload.get('action')
+            if set(payload) == {'action', 'campaign_id'} and action in ('preview', 'preview_follow_up'):
+                return fresh_recovery.preview(root, payload['campaign_id'], follow_up=action == 'preview_follow_up')
+            if set(payload) != {'action', 'confirmation'} or action not in ('resume', 'resume_follow_up'):
                 raise ValueError('Invalid recovery request')
             confirmation = payload['confirmation']
             if not isinstance(confirmation, dict):
@@ -4774,11 +4775,12 @@ class ContinuousRunController:
             if (cid in self._active_ids or cid in self._queue or len(self._active_ids) >= self.max_concurrent_runs()
                     or self._wave_executor.command_for(BLUEZONE) != list(BUILTIN_WORKER)):
                 raise ValueError('Fresh recovery is unavailable')
-            recovery = fresh_recovery.claim(root, confirmation)
+            recovery = fresh_recovery.claim(root, confirmation, follow_up=action == 'resume_follow_up')
             try:
                 campaign = recovery.campaign
                 self._history[cid] = recovery.history
-                campaign.update(status='running', recovery_receipt=recovery.receipt)
+                campaign['follow_up_receipt' if recovery.follow_up else 'recovery_receipt'] = recovery.receipt
+                campaign['status'] = 'running'
                 campaign.pop('factory_pause')
                 campaign.pop('pause_sha256')
                 self._campaigns[cid] = campaign

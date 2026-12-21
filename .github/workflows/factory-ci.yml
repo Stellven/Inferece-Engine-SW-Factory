@@ -82,8 +82,10 @@ jobs:
         run: |
           python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml loguru fastapi==0.141.1 starlette==0.52.1 requests pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0 mcp==1.30.0 uvicorn==0.55.0 playwright==1.65.3
           python -m playwright install --with-deps chromium
-      - name: Resume a paused Fresh Bluezone fixture in Chromium
-        run: COCKPIT_TEST_BUILT_SPA=1 pytest -o addopts="" -q tests/factory/test_fresh_recovery.py
+      - name: Verify first and protected Fresh Bluezone recovery in Chromium
+        run: |
+          COCKPIT_TEST_BUILT_SPA=1 pytest -o addopts="" -q \
+            tests/factory/test_fresh_recovery.py tests/factory/test_fresh_followup.py
       - name: Replay Factory agents and check the live gate stays opt-in
         run: |
           timeout 90s pytest -o addopts="" -q --durations=5 \

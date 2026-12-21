@@ -556,6 +556,12 @@ export interface ModelBridgeDiagnostic {
 }
 
 export interface FreshPausePreview {
+  previous_receipt_id?: string;
+  previous_release_id?: string;
+  node_id?: string;
+  dispatch_digest?: string;
+  correction_sha256?: string;
+  prepared_sha256?: string;
   campaign_id: string;
   wave_id: string;
   iteration: number;
@@ -567,7 +573,8 @@ export interface FreshPausePreview {
 
 export interface ContinuousRunCampaign {
   factory_pause?: { schema: string; task_id: string; pause_id: string };
-  recovery_receipt?: { release_id: string };
+  recovery_receipt?: { receipt_id: string; release_id: string };
+  follow_up_receipt?: { release_id: string };
   schema: string;
   campaign_id: string;
   submitted_by?: string | null;
@@ -1406,19 +1413,19 @@ export interface RegisterModelPayload {
 }
 
 export const cockpitApi = {
-  previewFreshPause(campaignId: string) {
+  previewFreshPause(campaignId: string, followUp = false) {
     return fetchJson<FreshPausePreview>('/api/factory/cockpit/campaign-recovery', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'preview', campaign_id: campaignId }),
+      body: JSON.stringify({ action: followUp ? 'preview_follow_up' : 'preview', campaign_id: campaignId }),
     });
   },
 
-  resumeFreshPause(confirmation: FreshPausePreview) {
+  resumeFreshPause(confirmation: FreshPausePreview, followUp = false) {
     return fetchJson<{ release_id: string }>('/api/factory/cockpit/campaign-recovery', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'resume', confirmation }),
+      body: JSON.stringify({ action: followUp ? 'resume_follow_up' : 'resume', confirmation }),
     });
   },
 

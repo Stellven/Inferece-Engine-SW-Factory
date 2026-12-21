@@ -376,7 +376,7 @@ class WaveExecutor:
             if recovery:
                 from . import fresh_recovery
                 fresh_recovery.require(fresh and tuple(command) == BUILTIN_WORKER and packet == recovery.request)
-                outcome = directory / 'recovery-worker-result.json'
+                outcome = fresh_recovery.worker_result(directory, recovery.follow_up)
                 fresh_recovery.require(not outcome.exists() and not outcome.is_symlink())
             elif directory.exists():
                 if any(path.is_symlink() for path in (directory, request, outcome)):

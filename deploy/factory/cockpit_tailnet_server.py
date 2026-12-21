@@ -294,7 +294,7 @@ def create_cockpit_app(
     proxy_methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] if thin_remote_proxy else ['GET']
 
     @app.api_route('/api/factory/{subpath:path}', methods=proxy_methods)
-    async def proxy_factory_read(subpath: str, request: Request) -> Response:
+    async def proxy_factory_read(request: Request) -> Response:
         path = request.scope.get('raw_path') or request.url.path.encode()
         if _UNSAFE_STUDIO_PATH.search(path):
             raise HTTPException(400, 'Invalid Studio request path')
@@ -305,7 +305,8 @@ def create_cockpit_app(
         normalized = posixpath.normpath(decoded_path)
         if path.endswith(b'/') and normalized != '/':
             normalized += '/'
-        if not normalized.startswith('/api/factory/'):
+        lab_discovery = thin_remote_proxy and request.method == 'GET' and normalized == '/api/lab/targets'
+        if not normalized.startswith('/api/factory/') and not lab_discovery:
             raise HTTPException(400, 'Invalid Studio request path')
         if studio:
             raw_path = studio_prefix + normalized
@@ -353,6 +354,10 @@ def create_cockpit_app(
         for key, value in resp_headers:
             response.headers.append(key, value)
         return response
+
+    if thin_remote_proxy:
+        # Only the Linux Factory has the mailbox credentials for target discovery.
+        app.get('/api/lab/targets')(proxy_factory_read)
 
     @app.get('/{full_path:path}')
     async def serve_spa(full_path: str) -> Response:

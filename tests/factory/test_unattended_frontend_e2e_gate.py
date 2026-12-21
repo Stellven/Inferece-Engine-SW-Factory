@@ -129,7 +129,9 @@ def test_unattended_frontend_bluezone_gate():
     choice = 'x'.join(str(shape[axis]) for axis in 'CDR')
     root = Path(os.getenv('BLUEZONE_E2E_RUN_ROOT', str(DEFAULT_ROOT))).expanduser().resolve(strict=True)
     assert root.is_dir() and os.access(root, os.R_OK | os.X_OK), 'The live wave directory must be mounted here'
-    check_dispatcher()  # Check queue access before starting a paid campaign.
+    # A remote Factory needs the queue ledger. Only the Lab Agent holds GPU locks.
+    expected_agent = os.getenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', '').strip()
+    check_dispatcher(require_gpu_locks=not expected_agent)
     token = os.getenv('COCKPIT_OPERATOR_TOKEN')
     if not token and (token_file := os.getenv('COCKPIT_OPERATOR_TOKEN_FILE')):
         token = Path(token_file).read_text().strip()
@@ -164,6 +166,9 @@ def test_unattended_frontend_bluezone_gate():
         report_path = _native_receipts(directory, campaign_id, shape)
         verified = check_wave(directory)
         assert verified['campaign_id'] == campaign_id
+        if expected_agent:
+            assert verified['receipt']['lab']['name'] == expected_agent
+            assert verified['receipt']['lab']['kind'] == 'command'
         print('Verified Bluezone dispatch', json.dumps(verified, sort_keys=True))
         report = context.request.get(f'{ORIGIN}/api/factory/cockpit/waves/{wave}/artifact/lab-report.json')
         assert report.ok and report.body() == report_path.read_bytes()

@@ -23,10 +23,10 @@ from jiuwenswarm.factory.release import digest_of
 from jiuwenswarm.factory.store import Store
 
 
-_EXTERNAL_SETTINGS = ('FACTORY_BLUEZONE_LAB_', 'FACTORY_LAB_DISCORD_')
+_EXTERNAL_SETTINGS = ('FACTORY_BLUEZONE_LAB_', 'FACTORY_BLUEZONE_EXTERNAL_', 'FACTORY_LAB_DISCORD_')
 
 
-def check_dispatcher():
+def check_dispatcher(*, require_gpu_locks=True):
     # default_dispatcher initializes SQLite on open. Never initialize the Manager's
     # device queue or a placeholder file and mistake it for the shared dispatcher.
     path = Path(os.environ.get('FACTORY_LAB_DISPATCH_DB', ''))
@@ -45,7 +45,7 @@ def check_dispatcher():
     except sqlite3.Error as exc:
         raise ValueError(error) from exc
     locks = Path(os.environ.get('FACTORY_GPU_LOCK_DIR', ''))
-    if not locks.is_absolute() or not locks.is_dir():
+    if require_gpu_locks and (not locks.is_absolute() or not locks.is_dir()):
         raise ValueError('Set FACTORY_GPU_LOCK_DIR to the provisioned GPU lock directory')
     return path.resolve(strict=True)
 
@@ -95,7 +95,8 @@ def _verified_job(root, handoff, board):
     """Reconcile the immutable Manager receipt with the shared ledger without opening a runner."""
     task = bluezone_wave_dispatch.wave_task_id(root, handoff.get('attempt_id'))
     job_id = lab_dispatcher._job_id(task)
-    with closing(sqlite3.connect(check_dispatcher().as_uri() + '?mode=ro', uri=True)) as db:
+    ledger = check_dispatcher(require_gpu_locks=False)
+    with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         job = lab_dispatcher.HeterogeneousLabDispatcher._get(db, job_id)
         held = db.execute('SELECT 1 FROM gpu_leases WHERE job_id=?', (job_id,)).fetchone()
@@ -123,6 +124,11 @@ def _verified_job(root, handoff, board):
             or attached['name'] != 'lab-report.json' or native['sha256'] != receipt['report_sha256']
             or message['files'][0]['sha256'] != receipt['report_sha256']):
         raise ValueError('Manager report differs from the dispatch receipt')
+    if 'external_agent' in job.payload:
+        reporter = observed['report']['lab']
+        if (receipt.get('lab') != reporter or reporter.get('name') != job.payload['external_agent']
+                or reporter.get('kind') != 'command'):
+            raise ValueError('Manager report differs from the expected external Agent')
     bluezone_wave_dispatch.verify_wave_report(root, handoff, board, job.campaign_id, receipt['report_sha256'],
                                              package=package)
     return job
@@ -138,10 +144,12 @@ def check_wave(directory):
     if (result['status'] != 'completed' or result['wave_id'] != job.wave_id or result.get('lab_dispatch') != job.receipt
             or result['report_sha256'] != job.receipt['report_sha256']):
         raise ValueError('Cockpit wave result differs from the verified queue receipt')
+    receipt = {key: job.receipt[key] for key in (
+        'job_id', 'task_id', 'package_id', 'request_id', 'evidence_id', 'outcome',
+        'manager_report_sha256', 'report_sha256', 'lab',
+    ) if key in job.receipt}
     return dict(wave_id=job.wave_id, campaign_id=job.campaign_id, queued_at=job.created_at, started_at=job.started_at,
-                finished_at=job.finished_at, receipt={k: job.receipt[k] for k in (
-                    'job_id', 'task_id', 'package_id', 'request_id', 'evidence_id', 'outcome',
-                    'manager_report_sha256', 'report_sha256')})
+                finished_at=job.finished_at, receipt=receipt)
 
 
 def _summary(directory, attempt, profile):

@@ -3,6 +3,7 @@ import { Copy, Play, Repeat, Square } from 'lucide-react';
 import {
   cockpitApi,
   type CdrWavesPayload,
+  type CockpitLabTargetsPayload,
   type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
   type ContinuousRunsPayload,
@@ -30,6 +31,8 @@ interface CdrWaveIntakeCardProps {
 const PRESET_SHAPES = ['4x2x2', '8x2x4', '1x2x8'] as const;
 const BLUEZONE_SHAPES = ['4x1x2', ...PRESET_SHAPES] as const;
 const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
+const LAB_STATUS_LABELS = { ready: 'Ready', busy: 'Busy', offline: 'Offline' } as const;
+const LAB_TARGET_REFRESH_MS = 30_000;
 const FRESH_BLUEZONE_PROMPT =
   'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
 
@@ -81,6 +84,7 @@ export function CdrWaveIntakeCard({
   const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
   const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
   const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [labTargets, setLabTargets] = useState<CockpitLabTargetsPayload | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [selectedPackId, setSelectedPackId] = useState<string>('');
   const [showRegisterModel, setShowRegisterModel] = useState<boolean>(false);
@@ -139,22 +143,52 @@ export function CdrWaveIntakeCard({
     return () => ctrl.abort();
   }, []);
 
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      try {
+        const data = await cockpitApi.getLabTargets(ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        setLabTargets(Array.isArray(data?.targets) ? data : { status: 'offline', targets: [] });
+      } catch {
+        if (ctrl.signal.aborted) return;
+        setLabTargets({ status: 'offline', targets: [] });
+      }
+      refreshTimer = setTimeout(refresh, LAB_TARGET_REFRESH_MS);
+    };
+    void refresh();
+    return () => {
+      ctrl.abort();
+      clearTimeout(refreshTimer);
+    };
+  }, []);
+
   const catalogTargets = useMemo(() => {
     const builtIn = [
       { target_profile: 'bluezone-sm89', label: 'bluezone-sm89 (2× RTX 4080 SUPER · 16 GiB/card)' },
       { target_profile: 'spark-gb10', label: 'spark-gb10 (DGX Spark GB10 · 108 GiB unified)' },
     ];
-    if (!modelCatalog?.targets?.length) return builtIn;
     const seen = new Set(builtIn.map((t) => t.target_profile));
     const merged = [...builtIn];
-    for (const t of modelCatalog.targets) {
+    for (const t of modelCatalog?.targets ?? []) {
       if (!seen.has(t.target_profile)) {
         seen.add(t.target_profile);
         merged.push({ target_profile: t.target_profile, label: `${t.target_profile} (${t.label})` });
       }
     }
+    for (const t of labTargets?.targets ?? []) {
+      if (!seen.has(t.target_profile) && t.launch_supported === true) {
+        seen.add(t.target_profile);
+        merged.push({ target_profile: t.target_profile, label: t.hardware ?? t.label });
+      }
+    }
     return merged;
-  }, [modelCatalog]);
+  }, [labTargets, modelCatalog]);
+  const selectedLabTargets = labTargets?.targets.filter((target) => target.target_profile === targetProfile) ?? [];
+
+  const launchUnavailable =
+    selectedLabTargets.length > 0 && selectedLabTargets.every((target) => target.launch_supported === false);
 
   const compatibleModels = useMemo(() => {
     const all = modelCatalog?.models ?? [];
@@ -983,14 +1017,45 @@ export function CdrWaveIntakeCard({
                   border: '1px solid #cbd5e1',
                   fontSize: 11,
                 }}
+                aria-label="Target Profile"
                 data-testid="wave-intake-profile"
               >
-                {catalogTargets.map((t) => (
-                  <option key={t.target_profile} value={t.target_profile}>
-                    {t.label}
-                  </option>
-                ))}
+                {catalogTargets.map((t) => {
+                  const labs = labTargets?.targets.filter((lab) => lab.target_profile === t.target_profile) ?? [];
+                  const state = labs.find((lab) => lab.state === 'ready')?.state
+                    ?? labs.find((lab) => lab.state === 'busy')?.state
+                    ?? labs[0]?.state;
+                  const label = labs[0]?.hardware ?? t.label;
+                  return (
+                    <option key={t.target_profile} value={t.target_profile}>
+                      {state ? `${label} · ${LAB_STATUS_LABELS[state]}` : label}
+                    </option>
+                  );
+                })}
               </select>
+              {selectedLabTargets.length > 0 && (
+                <span role="list" data-testid="factory-runs-lab-targets" aria-label="Live Lab targets">
+                  {selectedLabTargets.map((lab) => (
+                    <span
+                      role="listitem"
+                      key={lab.target_id}
+                      data-testid="factory-runs-lab-target"
+                      data-variant={lab.target_id}
+                      style={{ display: 'block', fontWeight: 400 }}
+                    >
+                      {lab.target_id} · {LAB_STATUS_LABELS[lab.state]} ·{' '}
+                      {lab.queue_depth === null ? 'Queue depth unknown' : `${lab.queue_depth} queued`}
+                      {lab.launch_supported === false && ' · Launch unavailable in this Cockpit'}
+                    </span>
+                  ))}
+                </span>
+              )}
+              {labTargets?.status === 'offline' && (
+                <span data-testid="factory-runs-lab-status-offline">Live Lab status is unavailable.</span>
+              )}
+              {labTargets?.status === 'auth_required' && (
+                <span data-testid="factory-runs-lab-status-auth">Live Lab status requires Factory authentication.</span>
+              )}
             </label>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1544,7 +1609,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                disabled={launchUnavailable || isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
                 title={continuousRuns?.blocker?.message}
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
@@ -1557,7 +1622,10 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={(isTailnetCockpit() && (isRunningCampaign || submitting)) || Boolean(continuousRuns?.blocker)}
+                disabled={
+                  (isTailnetCockpit() && (launchUnavailable || isRunningCampaign || submitting)) ||
+                  Boolean(continuousRuns?.blocker)
+                }
                 title={continuousRuns?.blocker?.message}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
@@ -1580,7 +1648,7 @@ export function CdrWaveIntakeCard({
                 <button
                   type="button"
                   className="ck-btn ck-btn-l1"
-                  disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                  disabled={launchUnavailable || isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
                   title={continuousRuns?.blocker?.message}
                   onClick={() => void startCockpitRun(1, freshMatrix.C * freshMatrix.R, false, true)}
                   data-testid="factory-runs-fresh-bluezone-submit"

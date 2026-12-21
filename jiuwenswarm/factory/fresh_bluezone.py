@@ -208,7 +208,7 @@ def _writable_directory(path):
     return nearest is not None and nearest.is_dir() and os.access(nearest, os.W_OK | os.X_OK)
 
 
-def preflight(root):
+def preflight(root, *, external=False):
     """Validate local worker inputs and configuration before allocating a campaign."""
     from .agent_runtime import read_api_key, runtime_problems
     from .gui_wave_isolation import check_isolation
@@ -233,9 +233,14 @@ def preflight(root):
             archive.getinfo('tlc2/TLC.class')
     except (BadZipFile, KeyError, OSError):
         raise ValueError('FACTORY_TLA2TOOLS must contain a TLC executable archive') from None
-    if not shutil.which('bwrap') or not shutil.which('nvidia-smi'):
-        raise ValueError('Bluezone requires bubblewrap and NVIDIA management tooling')
-    _path('FACTORY_GPU_LOCK_DIR', directory=True)
+    if external:
+        from .bluezone_wave_dispatch import external_preflight
+
+        external_preflight(root, probe=True)
+    else:
+        if not shutil.which('bwrap') or not shutil.which('nvidia-smi'):
+            raise ValueError('Bluezone requires bubblewrap and NVIDIA management tooling')
+        _path('FACTORY_GPU_LOCK_DIR', directory=True)
     configured = Path(os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT', '')).expanduser()
     if not configured.is_absolute() or configured.resolve() != root or not _writable_directory(root):
         raise ValueError('FACTORY_CONTINUOUS_RUN_ROOT must name the configured writable wave directory')
@@ -255,10 +260,11 @@ def preflight(root):
         raise ValueError('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S must be positive')
     batches()
     staged = inputs()
-    try:
-        check_isolation()
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        raise ValueError('Bluezone could not start its required isolation sandbox') from None
+    if not external:
+        try:
+            check_isolation()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            raise ValueError('Bluezone could not start its required isolation sandbox') from None
     return staged
 
 

@@ -8,6 +8,11 @@ import sys
 
 import pytest
 
+from test_bluezone_external_worker import external  # noqa: F401
+from test_bluezone_wave_dispatch import mismatch_tier, wave  # noqa: F401
+from test_lab_dispatcher import lock_dir  # noqa: F401
+from test_lab_http import FACTORY, server  # noqa: F401
+
 from deploy.lab_agent import spark_command_adapter as adapter
 from jiuwenswarm.factory import contract_v2, lab_packaging, release
 from jiuwenswarm.factory.lab_mailbox import canonical
@@ -573,3 +578,91 @@ def test_performance_packages_seal_valid_stage_contracts_without_mutating_source
         assert receipt['extensions'][WAVE_COMPARISON_EXTENSION]['screening_stage'] == stage
         assert receipt['tests'][0]['benchmark']['sha256'] == 'f' * 64
         assert len(performance_panel(document, receipt['tests'], stage)) == 3
+
+
+@pytest.mark.parametrize('drop_reply', [None, 'before-package', 'after-request'])
+def test_dispatch_collects_from_the_independent_http_worker(external, wave, lock_dir, tmp_path, monkeypatch, drop_reply):
+    """A GPU-free Factory receives one verified Lab report even if HTTP acknowledgements are lost."""
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+    import time
+    from types import SimpleNamespace
+
+    from deploy.lab_agent.verify_bluezone_wave import check_wave
+    from jiuwenswarm.factory import bluezone_external_worker as worker, bluezone_wave_dispatch as dispatch
+    from jiuwenswarm.factory import gui_wave_executor, gui_wave_lab, lab_dispatcher
+    from jiuwenswarm.factory.lab_build import sha256_file
+    from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+    from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox
+
+    _, agent, directory, factory, calls = external
+    args, _ = wave
+    running_agent = agent()
+    # The loopback worker and Factory share a process. Bind the physical lock path
+    # to the worker and its benchmark only, then remove both Agent settings.
+    monkeypatch.setattr(worker, 'share_gpu_locks', partial(worker.share_gpu_locks, lock_dir=lock_dir))
+    monkeypatch.setattr(gui_wave_lab, 'gpu_locks', partial(gui_wave_lab.gpu_locks, lock_dir=lock_dir))
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR')
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_AGENT_TOKEN')
+    deadline = time.monotonic() + 10
+    interrupted = False
+    lose_thread_read = False
+    send = RemoteMailbox._call
+
+    def flaky_transport(mailbox, method, path, *args, **kwargs):
+        nonlocal interrupted, lose_thread_read
+        if mailbox.token == FACTORY:
+            if drop_reply == 'before-package' and method == 'PUT' and path.endswith('/package') and not interrupted:
+                interrupted = True
+                raise RemoteError('Fixture dropped package PUT', status=503)
+            if drop_reply == 'after-request' and method == 'POST' and path.endswith('/messages') and not interrupted:
+                send(mailbox, method, path, *args, **kwargs)
+                interrupted, lose_thread_read = True, True
+                raise RemoteError('Fixture dropped committed request reply', status=503)
+            if lose_thread_read and method == 'GET' and path.endswith('/messages'):
+                lose_thread_read = False
+                raise RemoteError('Fixture dropped recovery read', status=503)
+        return send(mailbox, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(RemoteMailbox, '_call', flaky_transport)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Factory must leave physical GPU locks to the Agent')
+
+    monkeypatch.setattr(lab_dispatcher, 'share_gpu_locks', forbidden)
+
+    def run_lab():
+        while time.monotonic() < deadline:
+            for request_id in running_agent.mailbox.requests():
+                if worker.run_request(running_agent, tmp_path, request_id):
+                    return request_id
+            time.sleep(0.01)
+        raise AssertionError('External worker did not finish a sealed request')
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        served = pool.submit(run_lab)
+
+        def poll(_):
+            if served.done():
+                served.result()
+            assert time.monotonic() < deadline, 'Factory did not collect the external report'
+            time.sleep(0.01)
+
+        monkeypatch.setattr(dispatch, 'time', SimpleNamespace(sleep=poll))
+        result = dispatch.dispatch_wave(*deepcopy(args))
+        receipt = result[-1]
+        assert receipt['request_id'] == served.result(timeout=2)
+
+    assert receipt['lab'] == running_agent.identity
+    assert receipt['report_sha256'] == sha256_file(directory / dispatch.REPORT)
+    thread = factory.thread(receipt['request_id'])
+    assert thread['state'] == 'reported'
+    assert sum(message['type'] == 'request' for message in thread['messages']) == 1
+    assert interrupted == (drop_reply is not None)
+    assert dispatch.dispatch_wave(*deepcopy(args)) == result
+    assert calls.count('build') == 1 and len(calls) == 9
+    assert default_dispatcher().status()['active_leases'] == {}
+    gui_wave_executor.write_json(directory / 'wave-result.json', dict(
+        status='completed', wave_id=directory.name, report_sha256=receipt['report_sha256'], lab_dispatch=receipt,
+    ))
+    assert check_wave(directory)['receipt']['lab'] == running_agent.identity

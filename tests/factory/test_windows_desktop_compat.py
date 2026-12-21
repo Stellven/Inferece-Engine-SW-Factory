@@ -59,12 +59,16 @@ async def check():
         assert health['dist_available'] is True
         await client.get('/', params={'launch_token': app.state.desktop_launch_token})
         assert (await client.get('/api/factory/runs')).status_code == 404
+        targets = await client.get('/api/lab/targets')
+        assert targets.status_code == 200, targets.text
+        assert targets.json() == {'status': 'auth_required', 'targets': []}
 
 asyncio.run(check())
 """
     subprocess.run(
         [sys.executable, '-c', script, str(tmp_path)], check=True, timeout=30,
-        env={**os.environ, 'JIUWENSWARM_HOME': str(tmp_path / 'home')},
+        env={**os.environ, 'JIUWENSWARM_HOME': str(tmp_path / 'home'), 'FACTORY_LAB_TOKEN': '',
+             'FACTORY_LAB_TOKEN_FILE': '', 'FACTORY_BLUEZONE_EXTERNAL_AGENT': '', 'FACTORY_BLUEZONE_EXTERNAL_ROOT': ''},
     )
 
 
@@ -283,7 +287,13 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
         ) as client:
             health = (await client.get('/healthz')).json()
             assert health['remote_cockpit_proxy'] is True
+            assert (await client.get('/api/lab/targets')).status_code == 401
             assert (await client.get('/', params={'launch_token': token})).status_code == 200
+            targets = await client.get('/api/lab/targets')
+            assert targets.status_code == 200
+            assert targets.json() == {'ok': True, 'source': 'remote-linux'}
+            assert (await client.get('/api/lab/queue')).status_code == 404
+            assert (await client.post('/api/lab/targets')).status_code == 405
             r_get = await client.get('/api/factory/cockpit/overview')
             assert r_get.status_code == 200
             assert r_get.json() == {'ok': True, 'source': 'remote-linux'}
@@ -297,6 +307,7 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
 
     asyncio.run(check())
     assert seen == [
+        ('GET', '/api/lab/targets', None),
         ('GET', '/api/factory/cockpit/overview', None),
         ('POST', '/api/factory/cockpit/waves/launch', b'{"model_id":"lfm2.5-24b-a2b"}'),
     ]

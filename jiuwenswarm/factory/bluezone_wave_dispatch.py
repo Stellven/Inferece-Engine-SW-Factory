@@ -7,21 +7,27 @@ from copy import deepcopy
 import json
 import math
 import os
+from pathlib import Path
+import re
+import shutil
 from statistics import mean
 import sys
+import tempfile
 import time
 
 from . import bluezone_resident, bluezone_screen, bluezone_wave_worker, contract_v2, gui_kernel_profile, gui_wave_lab
 from .contract import atomic_json
-from .gui_wave_executor import BLUEZONE, _ranked, _speed, campaign_report, read_object, write_json
-from .gui_wave_isolation import GpuLeaseBusy
+from .gui_wave_executor import (
+    BLUEZONE, WAVE_ID, _ranked, _speed, campaign_report, external_enabled, read_object, write_json,
+)
+from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy
 from .lab_agent import LabAgent
 from .lab_build import sha256_file
 from .lab_discord import DiscordReportNotifier, DiscordWebhookConfig
 from .lab_discord_outbox import DiscordNotificationOutbox
-from .lab_dispatcher import LabResult, default_dispatcher
+from .lab_dispatcher import BluezoneRemoteLabBackend, LabResult, default_dispatcher
 from .lab_http import RemoteError, RemoteMailbox, read_token
-from .lab_mailbox import SHA256, Mailbox, MailboxError, request_id_for
+from .lab_mailbox import SHA256, TERMINAL, Mailbox, MailboxError, request_id_for
 from .lab_manager import LabManager, delivery_report_message, package_run_id
 from .lab_report_custody import read_received_report
 from .redact import sanitize
@@ -60,6 +66,112 @@ def _mailboxes(home):
     return RemoteMailbox(url, factory, cache=home / 'cache'), RemoteMailbox(url, agent, cache=home / 'agent-cache')
 
 
+class ExternalLabError(RuntimeError):
+    """A stable public diagnostic from the external wave path."""
+
+
+def external_gpus():
+    devices = [gpu.strip() for gpu in os.environ.get('FACTORY_BLUEZONE_GPU_IDS', '').split(',')]
+    if len(devices) != 2 or len(set(devices)) != 2 or not all(GPU_UUID.fullmatch(gpu) for gpu in devices):
+        raise ExternalLabError('remote_lab_config')
+    return devices
+
+
+def _external_agent():
+    name = os.environ.get('FACTORY_BLUEZONE_EXTERNAL_AGENT', '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', name):
+        raise ExternalLabError('remote_lab_config')
+    return name
+
+
+def external_factory_mailbox(home):
+    url = os.environ.get('FACTORY_BLUEZONE_LAB_MAILBOX_URL', '').strip()
+    if not url:
+        raise ExternalLabError('remote_lab_config')
+    try:
+        token = read_token(env='FACTORY_BLUEZONE_LAB_FACTORY_TOKEN')
+    except (OSError, ValueError) as exc:
+        raise ExternalLabError('remote_lab_auth') from exc
+    if not token:
+        raise ExternalLabError('remote_lab_auth')
+    try:
+        return RemoteMailbox(url, token, cache=home / 'cache', timeout_s=5, retries=1)
+    except ValueError as exc:
+        raise ExternalLabError('remote_lab_config') from exc
+
+
+def external_preflight(root, *, probe=False):
+    _external_agent()
+    external_gpus()
+    configured = Path(os.environ.get('FACTORY_BLUEZONE_EXTERNAL_ROOT', '')).expanduser()
+    if (not configured.is_absolute() or not configured.is_dir() or configured.resolve() != root
+            or os.environ.get('FACTORY_LAB_ROUTE', 'auto') not in {'auto', 'mailbox'}):
+        raise ExternalLabError('remote_lab_config')
+    mailbox = external_factory_mailbox(root)
+    if probe:
+        try:
+            health = mailbox.health()
+        except RemoteError as exc:
+            raise ExternalLabError(_remote_error(exc)) from exc
+        except ValueError as exc:
+            raise ExternalLabError('remote_lab_config') from exc
+        if not isinstance(health, dict):
+            raise ExternalLabError('remote_lab_config')
+        if health.get('role') != 'factory':
+            raise ExternalLabError('remote_lab_auth')
+
+
+def _remote_error(exc):
+    remote = exc if isinstance(exc, RemoteError) else exc.__cause__
+    if isinstance(remote, RemoteError):
+        if remote.status in (401, 403):
+            return 'remote_lab_auth'
+        if remote.status in (408, 504) or isinstance(remote.__cause__, TimeoutError):
+            return 'remote_lab_timeout'
+        return 'remote_lab_offline'
+    if isinstance(exc, ExternalLabError):
+        return str(exc)
+    return 'remote_lab_report_invalid'
+
+
+def reconcile_external_retirements(dispatcher, root):
+    """Fence or cancel original requests while preserving unconfirmed reservations."""
+    for job in dispatcher.external_retirements():
+        if job.payload['external_agent'] != _external_agent():
+            continue
+        wave_id = job.campaign_id if job.wave_id == 'qualification' else job.wave_id
+        if not WAVE_ID.fullmatch(wave_id):
+            continue
+        wave = root / wave_id
+        directory = wave / 'qualification' if job.wave_id == 'qualification' else wave
+        home = directory / 'wave-lab'
+        if not home.is_dir() or home.resolve(strict=True) != home:
+            continue
+        try:
+            factory = external_factory_mailbox(home)
+            if job.payload.get('external_mailbox_sha256') != digest_of(factory.url):
+                continue
+            task, package_id = (job.payload[key] for key in ('bluezone_wave_task', 'package_id'))
+            with Store(home) as store:
+                package = json.loads(store.artifact_bytes(task, 'lab-package:' + package_id))
+            rid = request_id_for(task, package_id, job.job_id, run_id=package_run_id(package))
+            if job.receipt.get('request_id', rid) != rid:
+                continue
+            if factory.close_if_unclaimed(rid):
+                dispatcher.confirm_external_retirement(job, rid)
+                continue
+            if factory.package(rid) != package:
+                continue
+            thread = factory.thread(rid)
+            if thread['state'] in TERMINAL:
+                dispatcher.confirm_external_retirement(job, rid)
+            elif thread['state'] != 'cancel_requested':
+                factory.post(rid, 'factory', 'cancel', {'reason': 'Factory wave was cancelled'})
+        except (RemoteError, ExternalLabError, NotFound, OSError, ValueError):
+            # A failed read or cancellation cannot prove the Agent released its reservation.
+            continue
+
+
 def _dispatcher(gpus, runner=None):
     dispatcher = default_dispatcher(bluezone_runner=runner)
     if set(dispatcher.status()['targets'][BLUEZONE]['gpu_ids']) != set(gpus):
@@ -73,11 +185,59 @@ def preflight(directory, gpus):
     _mailboxes(directory / 'wave-lab')
 
 
-def _compose(manager, task, inputs, deliveries, handoff, seed):
+def _stage_external_inputs(directory, inputs, deliveries, handoff):
+    wave = directory.parent if directory.name == 'qualification' else directory
+    external_preflight(wave.parent)
+    if not WAVE_ID.fullmatch(wave.name) or directory.resolve(strict=True) != directory:
+        raise ExternalLabError('remote_lab_config')
+    workspace = directory / 'wave-lab'
+    source_root = workspace / 'source-bundles'
+    source_root.mkdir(parents=True, exist_ok=True)
+    if source_root.resolve(strict=True) != source_root:
+        raise ExternalLabError('remote_lab_config')
+
+    staged = []
+    for row in deliveries:
+        digest = row['bundle_sha256']
+        if not re.fullmatch(r'[a-f0-9]{64}', digest) or sha256_file(row['bundle']) != digest:
+            raise ExternalLabError('remote_lab_inputs_invalid')
+        bundle = source_root / digest
+        if not bundle.exists():
+            with tempfile.TemporaryDirectory(dir=source_root) as scratch:
+                copy = Path(scratch) / 'bundle'
+                shutil.copyfile(row['bundle'], copy)
+                if sha256_file(copy) != digest:
+                    raise ExternalLabError('remote_lab_inputs_invalid')
+                os.replace(copy, bundle)
+        if bundle.is_symlink() or sha256_file(bundle) != digest:
+            raise ExternalLabError('remote_lab_inputs_invalid')
+        staged.append(sanitize(dict(row, bundle=str(bundle.relative_to(directory)))))
+
+    model = inputs['model']
+    plan = dict(handoff=handoff, deliveries=staged, gpu_ids=handoff['gpu_ids'],
+                vram_limit_mib=handoff['vram_limit_mib'],
+                inputs=dict(model=dict(name=model.name, size=model.stat().st_size, sha256=sha256_file(model)),
+                            stock_sha256=sha256_file(inputs['stock']),
+                            profile_sha256=sha256_file(inputs['profile']) if 'profile' in inputs else None))
+    meta = inputs.get('model_meta')
+    if isinstance(meta, dict) and meta.get('source') != 'env_default':
+        # The Agent resolves catalog IDs against its local registry. No request path is executed or opened.
+        plan['model_selection'] = {key: meta[key] for key in ('model_id', 'pack_id') if meta.get(key)}
+    path = workspace / 'external-inputs.json'
+    if path.is_symlink() or (path.exists() and read_object(path) != plan):
+        raise ExternalLabError('remote_lab_inputs_invalid')
+    if not path.exists():
+        atomic_json(path, plan)
+    return dict(agent=_external_agent(), manifest_sha256=digest_of(plan))
+
+
+def _compose(manager, task, inputs, deliveries, handoff, seed, *, external=None):
     """Pin a new comparison without resending the Scheduler's custody requests."""
     model = inputs['model']
     pins = dict(campaign_id=handoff['continuous_campaign_id'], wave_id=handoff['campaign_id'],
                 handoff_sha256=digest_of(handoff), gpu_ids=handoff['gpu_ids'], vram_limit_mib=handoff['vram_limit_mib'])
+    if external:
+        pins['external'] = external
     if handoff.get('attempt_id'):
         pins['attempt_id'] = handoff['attempt_id']
     if handoff.get('fast_screen'):
@@ -436,19 +596,50 @@ class BluezoneWaveAgent(LabAgent):
             raise
 
 
+def check_handoff(expected_handoff, handoff):
+    """A native build can add its receipts and defaults, never change the requested arm."""
+    admitted = deepcopy(handoff)
+    for expected, delivery in zip(expected_handoff['deliveries'], admitted['deliveries'], strict=True):
+        if delivery['executable_sha256'] is None:
+            continue
+        delivery['executable_sha256'] = None
+        if expected_handoff.get('resident'):
+            delivery.pop('resident')
+        if bluezone_wave_worker.is_managed(expected_handoff):
+            effective = delivery['runtime']
+            if digest_of(bluezone_screen.merged_runtime(effective, expected['runtime'])) != digest_of(effective):
+                raise ValueError('Bluezone build overrode an admitted arm setting')
+            delivery['runtime'] = expected['runtime']
+    if digest_of(admitted) != digest_of(expected_handoff):
+        raise ValueError('Bluezone worker changed the admitted wave handoff')
+
+
+def verified_results(directory, expected_handoff, package, report_sha256):
+    handoff = read_object(directory / 'wave-handoff.json')
+    board = read_object(directory / f'{directory.name}-leaderboard.json')
+    check_handoff(expected_handoff, handoff)
+    if board['campaign_id'] != directory.name or board['target'] != BLUEZONE:
+        raise ValueError('Lab results do not identify the current wave and device pair')
+    verify_wave_report(directory, handoff, board, expected_handoff['continuous_campaign_id'], report_sha256,
+                       package=package)
+    return handoff, board
+
+
 class _WaveRunner:
     """Serve only this owner's pinned request while the dispatcher holds both UUID locks."""
 
     gate_error = None
 
-    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed, wait):
+    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed, wait=None, *,
+                 external=None):
         self.wait = wait
         self.manager, self.agent = manager, agent
         self.directory, self.inputs, self.gpus = directory, inputs, gpus
         self.deliveries, self.handoff = deliveries, handoff
         self.release, self.fresh, self.seed = release, fresh, seed
         self.wave_task_id = wave_task_id(directory, handoff.get('attempt_id'))
-        self.package_id = _compose(manager, self.wave_task_id, inputs, deliveries, handoff, seed)
+        self.external_agent = external['agent'] if external else None
+        self.package_id = _compose(manager, self.wave_task_id, inputs, deliveries, handoff, seed, external=external)
         home = manager.store.home
         notifier = DiscordReportNotifier(DiscordWebhookConfig.optional(),
                                          state_file=home / 'discord-notifications.json')
@@ -507,7 +698,7 @@ class _WaveRunner:
                     self.agent.fail(rid, 'Bluezone report publication did not complete')
                     raise ValueError('Expected the original published Bluezone report')
                 try:
-                    self._verified_results(sealed, published['report_sha256'])
+                    verified_results(self.directory, self.handoff, sealed, published['report_sha256'])
                 except (OSError, ValueError, KeyError, TypeError):
                     self.agent.fail(rid, 'Staged Bluezone report failed evidence verification')
                     raise
@@ -519,26 +710,12 @@ class _WaveRunner:
         return self._collect(job, rid, sealed)
 
     def check_handoff(self, handoff):
-        """A native build can add its receipts and defaults, never change the requested arm."""
-        admitted = deepcopy(handoff)
-        for expected, delivery in zip(self.handoff['deliveries'], admitted['deliveries'], strict=True):
-            if delivery['executable_sha256'] is None:
-                continue
-            delivery['executable_sha256'] = None
-            if self.handoff.get('resident'):
-                delivery.pop('resident')
-            if bluezone_wave_worker.is_managed(self.handoff):
-                effective = delivery['runtime']
-                if digest_of(bluezone_screen.merged_runtime(effective, expected['runtime'])) != digest_of(effective):
-                    raise ValueError('Bluezone build overrode an admitted arm setting')
-                delivery['runtime'] = expected['runtime']
-        if digest_of(admitted) != digest_of(self.handoff):
-            raise ValueError('Bluezone worker changed the admitted wave handoff')
+        check_handoff(self.handoff, handoff)
 
     def _collect(self, job, rid, package):
         observed = self.manager.report(self.wave_task_id, rid)
         handoff, board, receipt = self._reconcile(job, rid, package, observed)
-        if any(receipt[key] != value for key, value in self.agent.publication.items()):
+        if self.agent and any(receipt[key] != value for key, value in self.agent.publication.items()):
             raise ValueError('Bluezone report differs from the original Agent publication')
         # Only a Manager report reconciled against the native evidence can authorize
         # an intent. Registration persists the destination policy without network I/O.
@@ -554,24 +731,14 @@ class _WaveRunner:
                     self.directory, self.inputs, self.gpus, contenders, ranked, options)
         return receipt
 
-    def _verified_results(self, package, report_sha256):
-        handoff = read_object(self.directory / 'wave-handoff.json')
-        board = read_object(self.directory / f'{self.directory.name}-leaderboard.json')
-        self.check_handoff(handoff)
-        if board['campaign_id'] != self.directory.name or board['target'] != BLUEZONE:
-            raise ValueError('Lab results do not identify the current wave and device pair')
-        verify_wave_report(self.directory, handoff, board, self.handoff['continuous_campaign_id'], report_sha256,
-                           package=package)
-        return handoff, board
-
     def _reconcile(self, job, rid, package, observed):
         if not observed.get('valid'):
             raise ValueError(f"Lab Manager rejected Bluezone report: {observed.get('problems')}")
         report = observed['report']
         attached, = report['files']
-        handoff, board = self._verified_results(package, attached['sha256'])
+        handoff, board = verified_results(self.directory, self.handoff, package, attached['sha256'])
         artifact = self.manager.store.read_artifact(self.wave_task_id, attached['artifact_id'])
-        if (attached['name'] != REPORT or report['lab'] != self.agent.identity
+        if (attached['name'] != REPORT or not self.matches_agent(report['lab'])
                 or report['package_id'] != self.package_id or report['request_id'] != rid
                 or artifact['sha256'] != attached['sha256']
                 or any(report[key] != value for key, value in _fields(package, board).items())):
@@ -579,7 +746,15 @@ class _WaveRunner:
         receipt = dict(job_id=job.job_id, task_id=self.wave_task_id, package_id=self.package_id, request_id=rid,
                        evidence_id=observed['evidence_id'], manager_report_sha256=observed['report_sha256'],
                        report_sha256=attached['sha256'], outcome=report['outcome'])
+        if self.external_agent:
+            receipt['lab'] = report['lab']
         return handoff, board, receipt
+
+    def matches_agent(self, identity):
+        if self.agent is not None:
+            return identity == self.agent.identity
+        return (isinstance(identity, dict) and identity.get('name') == self.external_agent
+                and identity.get('kind') == 'command')
 
     def _register_notification(self, rid):
         try:
@@ -624,6 +799,74 @@ class _WaveRunner:
         return handoff, board
 
 
+class _RemoteWaveRunner(_WaveRunner):
+    """Submit with Factory credentials and collect the independently owned wave."""
+
+    @staticmethod
+    def _transport_failure(job, exc):
+        # A lost reply may follow a committed request. Stop retrying after three
+        # consecutive failed mailbox operations, retaining the reservation until
+        # the original request is fenced or the Agent confirms termination.
+        receipt = dict(job.receipt or {'state': 'submission_unconfirmed'})
+        receipt['transport_failures'] = receipt.get('transport_failures', 0) + 1
+        if receipt['transport_failures'] >= 3 or not exc.retryable:
+            receipt['external_cancel_pending'] = True
+        return LabResult('running', receipt, _remote_error(exc))
+
+    def submit(self, job):
+        if (job.payload.get('external_agent') != self.external_agent
+                or job.payload.get('external_mailbox_sha256') != digest_of(self.manager.mailbox.url)
+                or job.payload.get('package_id') != self.package_id
+                or set(job.assigned_gpus) != set(self.gpus)
+                or job.wave_id != self.directory.name
+                or job.campaign_id != self.handoff['continuous_campaign_id']
+                or job.model_id != self.handoff['model']):
+            return LabResult('failed', error='remote_lab_inputs_invalid')
+        try:
+            status = self.manager.send(self.wave_task_id, self.package_id, job.job_id)
+        except MailboxError as exc:
+            remote = exc if isinstance(exc, RemoteError) else exc.__cause__
+            if isinstance(remote, RemoteError):
+                return self._transport_failure(job, remote)
+            return LabResult('failed', error=_remote_error(exc))
+        return LabResult('running', {'request_id': status['request_id'], 'state': status['state']})
+
+    def poll(self, job):
+        if job.receipt.get('external_cancel_pending') is True:
+            return None
+        if job.payload.get('external_mailbox_sha256') != digest_of(self.manager.mailbox.url):
+            return LabResult('failed', job.receipt, 'remote_lab_config')
+        if job.receipt['state'] in ('submission_unconfirmed', 'staged'):
+            return self.submit(job)
+        rid = job.receipt['request_id']
+        try:
+            self._check_request(job, rid)
+            status = self.manager.status(self.wave_task_id, rid)
+            if status['state'] == 'cancelled':
+                return LabResult('cancelled', job.receipt, 'remote_lab_cancelled')
+            if status['state'] in ('failed', 'rejected'):
+                return LabResult('failed', job.receipt, 'remote_lab_execution_failed')
+            if status.get('lab') is not None and not self.matches_agent(status['lab']):
+                return LabResult('failed', job.receipt, 'remote_lab_agent_mismatch')
+            if status['state'] != 'reported':
+                if job.receipt['state'] != status['state'] or 'transport_failures' in job.receipt:
+                    return LabResult('running', {'request_id': rid, 'state': status['state']})
+                return None
+            if not self.matches_agent(status['lab']):
+                return LabResult('failed', job.receipt, 'remote_lab_agent_mismatch')
+            package = json.loads(self.manager.store.artifact_bytes(self.wave_task_id, 'lab-package:' + self.package_id))
+            result = self._collect(job, rid, package)
+            receipt = result.receipt if isinstance(result, LabResult) else result
+            if receipt['lab'] != status['lab']:
+                return LabResult('failed', job.receipt, 'remote_lab_agent_mismatch')
+            return result if isinstance(result, LabResult) else LabResult('completed', result)
+        except (MailboxError, ValueError, OSError, NotFound) as exc:
+            remote = exc if isinstance(exc, RemoteError) else exc.__cause__
+            if isinstance(remote, RemoteError):
+                return self._transport_failure(job, remote)
+            return LabResult('failed', job.receipt, _remote_error(exc))
+
+
 def dispatch_seed(directory, fresh, gpus, vram_limit, *, attempt_id=None):
     """Qualify the prebuilt seed in a separate paired request before planning."""
     qualification = directory / 'qualification'
@@ -663,26 +906,49 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
                 raise ValueError('Managed Bluezone arm differs from source custody')
             bluezone_screen.launch(row['runtime'])
     with Store(directory / 'wave-lab') as store:
-        factory, lab = _mailboxes(store.home)
         wait = gui_wave_lab.GpuLeaseWait(on_stage)
-        runner = _WaveRunner(LabManager(store, factory, route='mailbox'),
-                             BluezoneWaveAgent(lab, name='bluezone-wave', kind='command', profile=BLUEZONE,
-                                               state=store.home / 'wave-agent'),
-                             directory, inputs, gpus, deliveries, sanitize(handoff), release, fresh, seed, wait)
-        dispatcher = _dispatcher(gpus, runner)
+        admitted = sanitize(handoff)
+        if external_enabled():
+            if release or handoff.get('profiling'):
+                raise ExternalLabError('remote_lab_unsupported_mode')
+            try:
+                pins = _stage_external_inputs(directory, inputs, deliveries, admitted)
+            except (OSError, ValueError) as exc:
+                raise ExternalLabError('remote_lab_inputs_invalid') from exc
+            factory = external_factory_mailbox(store.home)
+            runner = _RemoteWaveRunner(LabManager(store, factory, route='mailbox', resume_unpublished=True), None,
+                                       directory, inputs, gpus, deliveries, admitted, release, fresh, seed, external=pins)
+            dispatcher = default_dispatcher(bluezone_backend=BluezoneRemoteLabBackend(runner), bluezone_gpu_ids=gpus)
+        else:
+            factory, lab = _mailboxes(store.home)
+            runner = _WaveRunner(LabManager(store, factory, route='mailbox'),
+                                 BluezoneWaveAgent(lab, name='bluezone-wave', kind='command', profile=BLUEZONE,
+                                                   state=store.home / 'wave-agent'),
+                                 directory, inputs, gpus, deliveries, admitted, release, fresh, seed, wait)
+            dispatcher = _dispatcher(gpus, runner)
+        payload = dict(bluezone_wave_task=runner.wave_task_id, package_id=runner.package_id)
+        if runner.external_agent:
+            payload['external_agent'] = runner.external_agent
+            payload['external_mailbox_sha256'] = digest_of(factory.url)
         job = dispatcher.enqueue(handoff['continuous_campaign_id'], directory.name, BLUEZONE, handoff['model'],
-                                 dict(bluezone_wave_task=runner.wave_task_id, package_id=runner.package_id),
+                                 payload,
                                  required_gpus=2, idempotency_key=runner.wave_task_id)
         if job.state == 'failed' and job.bluezone_collection_pending:
             job = dispatcher.retry_bluezone_collection(job)
         try:
             while job.state in ('queued', 'leased', 'running'):
+                if runner.external_agent:
+                    root = directory.parent.parent if directory.name == 'qualification' else directory.parent
+                    reconcile_external_retirements(dispatcher, root)
                 try:
                     dispatcher.dispatch_next(target_profile=BLUEZONE, raise_on_contention=True)
                 except GpuLeaseBusy as busy:
                     wait.retry(busy)
                     continue
                 job = dispatcher.get_job(job.job_id)
+                if runner.external_agent and (job.receipt or {}).get('external_cancel_pending'):
+                    reconcile_external_retirements(dispatcher, root)
+                    raise ExternalLabError(job.error or 'remote_lab_cancelled')
                 if retry_collection and job.state == 'failed' and job.bluezone_collection_pending:
                     # Back off outside the leases and allow just one more collection cycle here.
                     retry_collection = False
@@ -690,7 +956,10 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
                     job = dispatcher.retry_bluezone_collection(job)
                 elif job.state in ('queued', 'leased', 'running'):
                     # Waiting behind another job does not start the physical lock timeout.
-                    wait.queued()
+                    if runner.external_agent and (job.receipt or {}).get('state') in ('accepted', 'running', 'reported'):
+                        wait.finish()
+                    else:
+                        wait.queued()
                     time.sleep(0.5)
         except GpuLeaseBusy:
             dispatcher.abandon_bluezone_wave(runner.wave_task_id)
@@ -707,6 +976,9 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
             runner.deliver_notifications(job.receipt)
             raise WaveMeasurementError(job.error, board, job.receipt)
         if job.state != 'completed':
+            if runner.external_agent:
+                raise ExternalLabError(job.error if job.error and job.error.startswith('remote_lab_')
+                                       else 'remote_lab_execution_failed')
             raise RuntimeError(job.error or f'Bluezone dispatch {job.state}')
         receipt = job.receipt
         handoff, board = runner.read_results(job)

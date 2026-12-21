@@ -300,6 +300,13 @@ class FactoryCockpitService:
         lab_data = self.lab_adapter.collect(stored_lab_requests=factory_data.get('stored_lab_requests'))
         return public_cockpit_value(lab_data, extra_secrets=self._secrets())
 
+    def lab_targets(self) -> dict[str, Any]:
+        adapter = self.lab_adapter
+        discovered = adapter.discover_targets()
+        for target in discovered['targets']:
+            target['launch_supported'] = self.continuous_controller.supports_lab_profile(target['target_profile'])
+        return public_cockpit_value(discovered, extra_secrets=adapter.secrets())
+
     def lab_request_detail(self, req_id: str) -> dict[str, Any]:
         try:
             detail = self.lab_adapter.get_request_detail(req_id, factory_adapter=self.factory_adapter)
@@ -782,6 +789,10 @@ def attach_cockpit_routes(
     @app.get(PREFIX + '/lab/requests')
     async def cockpit_lab_requests():
         return await call(resolved_service.lab_requests)
+
+    @app.get('/api/lab/targets')
+    async def cockpit_lab_targets():
+        return JSONResponse(await call(resolved_service.lab_targets), headers={'Cache-Control': 'no-store'})
 
     @app.get(PREFIX + '/lab/requests/{req_id}')
     async def cockpit_lab_request_detail(req_id: str):

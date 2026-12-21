@@ -1,26 +1,31 @@
 """Offline Bluezone campaign dispatch using fixture builds, GPU samples and profiles."""
+import asyncio
 from collections import Counter
 from copy import deepcopy
 import fcntl
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident, bluezone_screen as screen, fresh_bluezone, gui_wave_executor,
-    gui_wave_isolation, gui_wave_lab, kernel_profile,
+    agent_runtime, bluezone_resident, bluezone_screen as screen, bluezone_wave_dispatch, bluezone_wave_worker,
+    fresh_bluezone, gui_wave_executor, gui_wave_isolation, gui_wave_lab, kernel_profile,
 )
 from jiuwenswarm.factory.bluezone_wave_dispatch import WaveMeasurementError, dispatch_wave
 from jiuwenswarm.factory.lab_build import sha256_file
-from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+from jiuwenswarm.factory.lab_dispatcher import BluezoneRemoteLabBackend, default_dispatcher
+from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical
+from jiuwenswarm.factory.release import digest_of
+from jiuwenswarm.factory.store import Store
 from test_bluezone_fast_screen import stage_samples
 from test_kernel_profile import database, report  # noqa: F401
 from test_lab_device_dispatch import cluster  # noqa: F401
 from test_lab_dispatcher import BLUEZONE, GPU0, GPU1, SPARK, enqueue, lock_dir, spark  # noqa: F401
-from test_lab_http import FACTORY, LAB, server  # noqa: F401
+from test_lab_http import FACTORY, LAB, remote, server  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +140,164 @@ def test_dispatch_retries_only_the_busy_pair_and_restores_lab_stage(wave, monkey
     assert sum(sleeps) == 60 and stages == ['lab_queued', 'lab']
     status = dispatcher.status()
     assert status['queue_depth'] == 0 and not status['active_leases']
+
+
+@pytest.fixture
+def external_factory(wave, server, monkeypatch):
+    args, calls = wave
+    directory, _, gpus, _, _ = args
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR', raising=False)
+    monkeypatch.setenv('FACTORY_BLUEZONE_EXTERNAL_ROOT', str(directory.parent))
+    monkeypatch.setenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'isolated-worker')
+    monkeypatch.setenv('FACTORY_BLUEZONE_GPU_IDS', ','.join(gpus))
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', server[0])
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', FACTORY)
+    return args, calls
+
+
+def test_http_wave_setup_does_not_require_local_gpu_tools(external_factory, monkeypatch):
+    args, calls = external_factory
+    directory, inputs, _, _, handoff = args
+    gui_wave_executor.write_json(inputs['profile'], {'operations': [
+        {'op': 'MUL_MAT', 'shape': [2, 4], 'gpu_us_per_token': 1.0},
+    ]})
+
+    def local_gpu_check(*args, **kwargs):
+        pytest.fail('Factory must not touch local GPUs in external mode')
+
+    for name in ('_gpu_ids', 'gpu_locks', 'check_isolation'):
+        monkeypatch.setattr(gui_wave_executor, name, local_gpu_check)
+    monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
+    monkeypatch.setattr(gui_wave_executor.tla_check, 'preflight', lambda env: None)
+    monkeypatch.setattr(gui_wave_executor.reviewer_preflight, 'preflight', lambda: None)
+
+    def wave_inputs(root, *, spec, require_cuda):
+        assert root == directory.parent and require_cuda is False
+        return inputs
+
+    monkeypatch.setattr(gui_wave_executor, '_inputs', wave_inputs)
+
+    class SourceStageReached(Exception):
+        pass
+
+    def observe(stage):
+        assert stage == 'source'
+        raise SourceStageReached
+
+    with pytest.raises(SourceStageReached):
+        asyncio.run(gui_wave_executor.execute_wave(
+            {'target_profile': BLUEZONE, 'campaign_id': handoff['continuous_campaign_id']},
+            directory, on_stage=observe,
+        ))
+    assert not calls
+
+
+@pytest.mark.parametrize(('missing', 'reason'), [
+    (None, 'remote_lab_auth'),
+    ('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', 'remote_lab_auth'),
+    ('FACTORY_BLUEZONE_LAB_MAILBOX_URL', 'remote_lab_config'),
+    ('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'remote_lab_config'),
+    ('FACTORY_BLUEZONE_EXTERNAL_ROOT', 'remote_lab_config'),
+    ('FACTORY_BLUEZONE_GPU_IDS', 'remote_lab_config'),
+])
+def test_http_wave_worker_reports_a_safe_mailbox_auth_error(external_factory, monkeypatch, capsys, missing, reason):
+    args, calls = external_factory
+    directory, _, _, _, handoff = args
+    request = directory / 'wave-request.json'
+    output = directory / 'wave-result.json'
+    gui_wave_executor.write_json(request, dict(
+        target_profile=BLUEZONE, campaign_id=handoff['continuous_campaign_id'], wave_id=directory.name,
+    ))
+    if missing:
+        # The general Manager's URL and credentials cannot supply half of a dedicated configuration.
+        monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', bluezone_wave_dispatch.external_factory_mailbox(directory).url)
+        monkeypatch.setenv('FACTORY_LAB_TOKEN', FACTORY)
+        monkeypatch.delenv(missing)
+    else:
+        monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', LAB)
+    monkeypatch.setattr(sys, 'argv', ['gui_wave_executor', str(request), str(output)])
+
+    assert gui_wave_executor.main() == 1
+    result = gui_wave_executor.read_object(output)
+    log = capsys.readouterr().err
+    assert result['error_id'] == reason and result['stage'] == 'lab'
+    assert result['error'] in log and 'Traceback' not in log
+    assert all(token not in log + output.read_text() for token in (FACTORY, LAB))
+    assert not calls
+
+
+@pytest.mark.parametrize('outage', ['submit', 'poll'])
+def test_http_wave_persistent_outage_keeps_reservation_until_fenced(external_factory, monkeypatch, outage):
+    from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox
+
+    args, calls = external_factory
+    directory = args[0]
+    queue = default_dispatcher()
+    failures = []
+    sent = False
+    send = RemoteMailbox._call
+
+    def unavailable(mailbox, method, path, *args, **kwargs):
+        nonlocal sent
+        if outage == 'submit' and method == 'PUT' and path.endswith('/package'):
+            failures.append(path)
+            raise RemoteError('lost package reply', status=504)
+        if outage == 'poll' and sent and method == 'GET' and path.endswith('/messages'):
+            failures.append(path)
+            raise RemoteError('lost state reply', status=504)
+        if path.endswith('/close-if-unclaimed'):
+            raise RemoteError('cannot yet fence the request', status=504)
+        result = send(mailbox, method, path, *args, **kwargs)
+        if method == 'POST' and path.endswith('/messages'):
+            sent = True
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RemoteMailbox, '_call', unavailable)
+        with pytest.raises(bluezone_wave_dispatch.ExternalLabError, match='remote_lab_timeout'):
+            dispatch_wave(*deepcopy(args))
+    assert len(set(failures)) == 1 and len(failures) >= 3
+    job, = queue.external_retirements()
+    assert job.receipt['transport_failures'] == 3 and queue.status()['active_leases']
+    bluezone_wave_dispatch.reconcile_external_retirements(queue, directory.parent)
+    assert queue.get_job(job.job_id).state == 'cancelled'
+    assert queue.status()['active_leases'] == {} and not calls
+
+
+@pytest.mark.parametrize('accepted', [False, True])
+def test_http_wave_retirement_releases_queue_reservation_only_after_fence_or_ack(
+    external_factory, server, tmp_path, accepted,
+):
+    args, calls = external_factory
+    directory, inputs, gpus, deliveries, handoff = args
+    pins = bluezone_wave_dispatch._stage_external_inputs(directory, inputs, deliveries, handoff)
+    factory = bluezone_wave_dispatch.external_factory_mailbox(directory / 'wave-lab')
+    lab = remote(server[0], LAB, tmp_path, 'lab')
+    with Store(directory / 'wave-lab') as store:
+        runner = bluezone_wave_dispatch._RemoteWaveRunner(
+            LabManager(store, factory), None, *args, None, None, None, external=pins,
+        )
+        queue = default_dispatcher(bluezone_backend=BluezoneRemoteLabBackend(runner), bluezone_gpu_ids=gpus)
+        job = queue.enqueue(handoff['continuous_campaign_id'], directory.name, BLUEZONE, handoff['model'], dict(
+            bluezone_wave_task=runner.wave_task_id, package_id=runner.package_id, external_agent=runner.external_agent,
+            external_mailbox_sha256=digest_of(factory.url),
+        ), required_gpus=2, idempotency_key=runner.wave_task_id)
+        started = queue.dispatch_next(target_profile=BLUEZONE)
+        rid = started.receipt['request_id']
+        identity = dict(name=runner.external_agent, kind='command')
+        if accepted:
+            lab.post(rid, 'lab', 'accepted', {'lab': identity})
+        queue.abandon_bluezone_wave(runner.wave_task_id)
+        assert queue.status()['active_leases'] == {BLUEZONE: {gpu: job.job_id for gpu in gpus}}
+        bluezone_wave_dispatch.reconcile_external_retirements(queue, directory.parent)
+        if accepted:
+            assert queue.get_job(job.job_id).state == 'running'
+            assert factory.thread(rid)['state'] == 'cancel_requested'
+            lab.post(rid, 'lab', 'cancelled', {'lab': identity})
+            bluezone_wave_dispatch.reconcile_external_retirements(queue, directory.parent)
+        assert queue.get_job(job.job_id).state == 'cancelled'
+        assert queue.status()['active_leases'] == {}
+    assert not calls
 
 
 def test_paired_wave_retains_verified_report_and_replays_without_execution(wave, tmp_path):

@@ -1,5 +1,6 @@
 """Dispatcher tests using temporary SQLite queues, real flock files and a fixture mailbox."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,8 @@ from jiuwenswarm.factory import lab_dispatcher
 from jiuwenswarm.factory.gui_wave_isolation import GpuLeaseBusy, gpu_locks
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_dispatcher import (
-    BluezoneLocalLabBackend, HeterogeneousLabDispatcher, LabTarget, default_dispatcher,
+    BluezoneLocalLabBackend, BluezoneRemoteLabBackend, HeterogeneousLabDispatcher, LabResult, LabTarget,
+    default_dispatcher,
 )
 from jiuwenswarm.factory.lab_http import RemoteError
 from jiuwenswarm.factory.lab_mailbox import Mailbox, request_id_for
@@ -140,6 +142,77 @@ def test_only_owner_can_replay_abandoned_wave(tmp_path, lock_dir, other_first):
     assert done.job_id == interrupted.job_id and done.receipt == {'owner': 'original'}
     assert dispatcher.get_job(ordinary.job_id).state == 'queued'
     assert dispatcher.status()['active_leases'] == {}
+
+
+def test_remote_bluezone_resumes_only_the_pinned_agent_without_local_gpu_locks(tmp_path, monkeypatch):
+    db = tmp_path / 'jobs.sqlite'
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR', raising=False)
+    monkeypatch.delenv('FACTORY_BLUEZONE_GPU_IDS', raising=False)
+    received = []
+
+    def unexpected_local(*args, **kwargs):
+        pytest.fail('External Bluezone execution must not use the Factory GPU locks or local runner')
+
+    monkeypatch.setattr(lab_dispatcher, 'share_gpu_locks', unexpected_local)
+    unexpected_local.wave_task_id = 'remote-wave'
+    local = default_dispatcher(db, bluezone_runner=unexpected_local)
+
+    class Runner:
+        def __init__(self, task='remote-wave', agent='bluezone-agent-455'):
+            self.wave_task_id = task
+            self.external_agent = agent
+
+        def submit(self, job):
+            assert job.assigned_gpus == (GPU0, GPU1)
+            received.append(('submit', job.job_id))
+            return LabResult('running', {'request_id': 'remote-request'})
+
+        def poll(self, job):
+            assert job.receipt == {'request_id': 'remote-request'}
+            received.append(('poll', job.job_id))
+            return LabResult('completed', {'request_id': 'remote-request', 'verified': True})
+
+    def open_remote(runner):
+        return default_dispatcher(db, bluezone_backend=BluezoneRemoteLabBackend(runner),
+                                  bluezone_gpu_ids=(GPU0, GPU1))
+
+    runner = Runner()
+    dispatcher = open_remote(runner)
+    job = dispatcher.enqueue('campaign', 'remote', BLUEZONE, 'model', {
+        'bluezone_wave_task': runner.wave_task_id, 'external_agent': runner.external_agent,
+    }, required_gpus=2, idempotency_key=runner.wave_task_id)
+    assert local.dispatch_next(target_profile=BLUEZONE) is None
+    assert local.get_job(job.job_id).state == 'queued'
+    local_job = enqueue(dispatcher, 'local', priority=10, gpus=2, payload={'bluezone_wave_task': 'local-wave'})
+    running = dispatcher.dispatch_next(target_profile=BLUEZONE)
+    assert running.job_id == job.job_id and running.state == 'running'
+    assert dispatcher.status()['targets'][BLUEZONE]['backend_kind'] == 'remote_bluezone'
+
+    # A different worker or a restarted launcher must not release the reservation
+    # after the external submit may have committed.
+    local.abandon_bluezone_wave('remote-wave', cancelled=False)
+    for other in (local, open_remote(Runner(task='local-wave')), open_remote(Runner(agent='wrong-agent'))):
+        assert other.dispatch_next(target_profile=BLUEZONE) is None
+        assert other.get_job(job.job_id) == running
+        assert other.status()['active_leases'] == {BLUEZONE: {GPU0: job.job_id, GPU1: job.job_id}}
+
+    reopened = open_remote(Runner())
+    done = reopened.dispatch_next(target_profile=BLUEZONE)
+    assert done.job_id == job.job_id and done.state == 'completed'
+    assert done.receipt == {'request_id': 'remote-request', 'verified': True}
+    assert received == [('submit', job.job_id), ('poll', job.job_id)]
+    assert reopened.get_job(local_job.job_id) == local_job
+    assert reopened.status()['active_leases'] == {}
+
+    monkeypatch.setenv('FACTORY_BLUEZONE_GPU_IDS', f'{GPU0},{GPU1}')
+    unexpected_local.wave_task_id = 'local-wave'
+    local = default_dispatcher(db, bluezone_runner=unexpected_local)
+    with ExitStack() as stack:
+        leased, _ = local._claim(stack, {}, BLUEZONE)
+    assert leased.job_id == local_job.job_id and leased.state == 'leased'
+    assert reopened.dispatch_next(target_profile=BLUEZONE) is None
+    assert reopened.get_job(local_job.job_id) == leased
+    assert reopened.status()['active_leases'] == {BLUEZONE: {GPU0: local_job.job_id, GPU1: local_job.job_id}}
 
 
 @pytest.mark.parametrize('stage', ['waiting', 'qualifying'])

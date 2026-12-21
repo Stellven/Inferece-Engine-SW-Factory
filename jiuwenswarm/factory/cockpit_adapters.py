@@ -55,7 +55,7 @@ SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|ht
 ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
 
 _HOST_PATH_PATTERNS = (
-    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp)/[^\s"\'`,;)}\]]+'),
+    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp|run/user/[0-9]+)/[^\s"\'`,;)}\]]+'),
     re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:\\(?:Users|Windows|Temp)\\[^\s"\'`,;)}\]]+'),
 )
 
@@ -2573,7 +2573,7 @@ class LabBridgeAdapter:
             return self._explicit_token.strip() or None
         try:
             return lab_http.read_token(path=self._explicit_token_file, env='FACTORY_LAB_TOKEN')
-        except OSError:
+        except (OSError, UnicodeError):
             return None
 
     def _resolved_rsi_token(self) -> str | None:
@@ -2609,6 +2609,130 @@ class LabBridgeAdapter:
     def _remote_headers(self) -> dict[str, str]:
         tok = self._resolved_token()
         return {'Authorization': f'Bearer {tok}'} if tok else {}
+
+    def discover_targets(self) -> dict[str, Any]:
+        """Return only the live Lab metadata needed to select a launch profile."""
+        from .gui_wave_executor import external_enabled
+
+        url = self._resolved_url()
+        if not external_enabled():
+            return self._discover_targets_at(url, self._remote_headers())
+
+        # Discovery must use the same dedicated endpoint and Factory role as dispatch.
+        # Never forward the Manager's saved credentials to a different mailbox.
+        dedicated = os.environ.get('FACTORY_BLUEZONE_LAB_MAILBOX_URL', '').strip().rstrip('/')
+        if self._explicit_token is not None and not self._explicit_token.strip():
+            # A read-only preview explicitly opted out of all Lab credentials.
+            return self._discover_targets_at(dedicated, {})
+        try:
+            token = lab_http.read_token(env='FACTORY_BLUEZONE_LAB_FACTORY_TOKEN')
+        except (OSError, UnicodeError):
+            token = None
+        dedicated_headers = {'Authorization': f'Bearer {token}'} if token else {}
+        if dedicated == url or not url:
+            return self._discover_targets_at(dedicated, dedicated_headers)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            registered = pool.submit(self._discover_targets_at, url, self._remote_headers())
+            external = pool.submit(self._discover_targets_at, dedicated, dedicated_headers)
+            general, bluezone = registered.result(), external.result()
+        if general['status'] != 'live':
+            return bluezone
+        rows = [row for row in general['targets'] if row['target_profile'] != 'bluezone-sm89']
+        rows.extend(row for row in bluezone['targets'] if row['target_profile'] == 'bluezone-sm89')
+        if not any(row['target_profile'] == 'bluezone-sm89' for row in rows):
+            from .model_catalog import TARGET_DEFAULTS
+
+            profile = 'bluezone-sm89'
+            rows.append(dict(target_id=profile, target_profile=profile, state='offline', queue_depth=None,
+                             label=TARGET_DEFAULTS[profile]['short_name'], hardware=TARGET_DEFAULTS[profile]['label']))
+        return {'status': bluezone['status'], 'targets': rows}
+
+    def _discover_targets_at(self, url, headers):
+        from .lab_device import DEVICE_TTL_S, observation_time
+        from .model_catalog import TARGET_DEFAULTS
+
+        if not url:
+            return {'status': 'not_configured', 'targets': []}
+        if not headers:
+            return {'status': 'auth_required', 'targets': []}
+
+        def probe(path: str) -> tuple[int, dict[str, Any]]:
+            try:
+                status, body = _http_json(url, 'GET', path, headers=headers, timeout=self.timeout, max_bytes=4 << 20)
+            except (OSError, http.client.HTTPException, ValueError):
+                return 502, {}
+            return (status, body) if isinstance(body, dict) else (502, {})
+
+        health_status, health = probe('/v1/health')
+        if health_status in (401, 403) or (health_status == 200 and health.get('role') not in (None, 'factory')):
+            return {'status': 'auth_required', 'targets': []}
+        if health_status != 200:
+            return {'status': 'offline', 'targets': []}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            (target_status, target_body), (queue_status, queue_body) = pool.map(
+                probe, ('/v1/targets', '/v1/queue'),
+            )
+        # A public health response alone proves neither Factory access nor device availability.
+        if queue_status in (401, 403):
+            return {'status': 'auth_required', 'targets': []}
+        legacy = queue_status == 404 and health.get('role') == 'factory'
+        if not legacy and (queue_status != 200 or not any(
+                isinstance(queue_body.get(key), list) for key in ('devices', 'deliveries', 'queue'))):
+            return {'status': 'offline', 'targets': []}
+        targets = self._normalize_gateway_targets(target_body if target_status == 200 else {}, health)
+        raw_devices = queue_body.get('devices') if queue_status == 200 else None
+        devices = {}
+        if isinstance(raw_devices, list):
+            for device in raw_devices:
+                if isinstance(device, dict) and isinstance(device.get('target_id'), str):
+                    devices[device['target_id']] = device
+
+        if target_status == 404 and 'targets_readiness' not in health:
+            # A dedicated mailbox has no target index. Its authenticated health
+            # reports the attached Agent's profile and current GPU observation.
+            device = health.get('device')
+            try:
+                age = time.time() - observation_time(device).timestamp()
+            except ValueError:
+                age = None
+            if age is not None and (profile := device.get('profile')):
+                live = 0 <= age <= DEVICE_TTL_S
+                deliveries = queue_body.get('deliveries') if queue_status == 200 else None
+                depth = None
+                if isinstance(deliveries, list) and all(isinstance(row, dict) and 'state' in row for row in deliveries):
+                    depth = sum(row['state'] == 'requested' for row in deliveries)
+                targets = [dict(target_id=profile, profile=profile, enabled=True, reachable=True, ready=live)]
+                devices[profile] = dict(profile=profile, state=('busy' if device['busy'] else 'idle') if live else 'stale',
+                                        queue_depth=depth)
+        elif not (isinstance(target_body.get('targets'), list) or isinstance(health.get('targets_readiness'), dict)):
+            return {'status': 'offline', 'targets': []}
+
+        rows = []
+        for target in targets:
+            target_id, profile = target['target_id'], target['profile']
+            if not SAFE_WAVE_ID.fullmatch(target_id) or not isinstance(profile, str) or not SAFE_WAVE_ID.fullmatch(profile):
+                continue
+            device = devices.get(target_id, {})
+            if device.get('profile') not in (None, profile):
+                device = {}
+            state = 'offline'
+            if target['enabled'] and target['reachable'] and target['ready']:
+                if device.get('state') == 'busy':
+                    state = 'busy'
+                elif device.get('state') == 'idle' or (raw_devices is None and not device and target.get('advertised')):
+                    state = 'ready'
+            depth = device.get('queue_depth')
+            rows.append({
+                'target_id': target_id,
+                'target_profile': profile,
+                'label': TARGET_DEFAULTS.get(profile, {}).get('short_name') or profile,
+                'hardware': TARGET_DEFAULTS.get(profile, {}).get('label'),
+                'state': state,
+                'queue_depth': depth if type(depth) is int and depth >= 0 else None,
+            })
+        return {'status': 'live', 'targets': rows}
 
     def _summarize_thread(
         self,
@@ -4484,6 +4608,12 @@ class ContinuousRunController:
             self._save_campaign(next_camp)
             self._launch_campaign_thread_locked(next_id, command, claim)
 
+    def supports_lab_profile(self, profile: str) -> bool | None:
+        if self._wave_executor is None:
+            return False
+        supports_profile = getattr(self._wave_executor, 'supports_profile', None)
+        return supports_profile(profile) if supports_profile is not None else None
+
     def _save_campaign(self, campaign, *, stopping=False):
         history = self._history.get(campaign['campaign_id'])
         if history is None:
@@ -4690,7 +4820,14 @@ class ContinuousRunController:
         with self._lock:
             self._prune_active_locked()
             if fresh:
-                campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
+                from .bluezone_wave_dispatch import ExternalLabError, external_enabled
+
+                try:
+                    inputs = (fresh_bluezone.preflight(self._wave_executor.root, external=True) if external_enabled()
+                              else fresh_bluezone.preflight(self._wave_executor.root))
+                except ExternalLabError as exc:
+                    raise ValueError(attempts.diagnostic(str(exc), 'lab')['reason']) from None
+                campaign[fresh_bluezone.MODE] = inputs.identity
             claim = self.release_campaigns.claim() if release_gate else None
             if claim is not None:
                 claim.__enter__()

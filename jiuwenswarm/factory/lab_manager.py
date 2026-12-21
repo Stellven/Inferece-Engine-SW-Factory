@@ -460,7 +460,7 @@ def admission_problems(report, package, request_id=None):
 
 # ---- the factory side ------------------------------------------------------------------
 class LabManager:
-    def __init__(self, store, mailbox=None, route=None):
+    def __init__(self, store, mailbox=None, route=None, *, resume_unpublished=False):
         self.store = store
         self.mailbox = mailbox or open_mailbox(None, store.home)
         route = route or os.environ.get('FACTORY_LAB_ROUTE', 'auto')
@@ -472,6 +472,7 @@ class LabManager:
         if route == 'auto':
             route = 'mailbox' if remote or manager_url() else 'queue'
         self.route = route
+        self.resume_unpublished = resume_unpublished and remote and route == 'mailbox'
 
     def profile_wave(self, wave_handoff, requests):
         """Schedule or poll post-score diagnostics via the trusted multi-target Manager."""
@@ -1387,7 +1388,9 @@ class LabManager:
                 )
                 if normalized_prev != intent or previous.get('run_id') not in (None, run_id):
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy') from None
-                may_publish = False
+                # A comparison wave can resume PUT or POST on the exact pinned mailbox.
+                # Release/custody publication must retain its existing reconciliation rules.
+                may_publish = self.resume_unpublished and not release_digest and not delivery and previous == intent
         if may_publish:
             self.mailbox.open_request(request_id, package)
             thread = self.mailbox.thread(request_id)

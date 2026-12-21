@@ -98,21 +98,42 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
             route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
 
         page.route(f'{origin}/**', forward)
+        page.route(f'{origin}/api/lab/targets', lambda route: route.fulfill(json={
+            'status': 'live',
+            'targets': [
+                {'target_id': 'bluezone-worker', 'target_profile': 'bluezone-sm89', 'label': 'Bluezone',
+                 'hardware': 'RTX 4080 SUPER', 'state': 'ready', 'queue_depth': 0, 'launch_supported': True},
+                {'target_id': 'spark-worker', 'target_profile': 'spark-gb10', 'label': 'Spark',
+                 'hardware': 'DGX Spark GB10', 'state': 'busy', 'queue_depth': None, 'launch_supported': False},
+            ],
+        }))
         with page.expect_response(lambda response: response.url.endswith('/cockpit/snapshot')) as snapshot:
             page.goto(f'{origin}/')
         expect(page.get_by_test_id('optimize-my-model-view')).to_be_visible()
         assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
-        page.get_by_test_id('optimize-open-dev-cockpit').click()
         expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        page.get_by_test_id('cockpit-nav-overview').click()
+        expect(page.get_by_test_id('three-loop-flywheel')).to_be_visible()
         expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
         page.get_by_test_id('cockpit-nav-benchmark').click()
         expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
         page.get_by_test_id('cockpit-nav-factory').click()
         page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
+        selector = page.get_by_test_id('wave-intake-profile')
+        expect(selector.locator('option[value="bluezone-sm89"]')).to_have_text('RTX 4080 SUPER · Ready')
+        expect(selector.locator('option[value="spark-gb10"]')).to_have_text('DGX Spark GB10 · Busy')
+        statuses = page.get_by_test_id('factory-runs-lab-targets')
+        expect(statuses).to_contain_text('bluezone-worker · Ready · 0 queued')
+        selector.select_option('spark-gb10')
+        expect(statuses).to_contain_text('spark-worker · Busy · Queue depth unknown')
+        expect(statuses).to_contain_text('Launch unavailable in this Cockpit')
+        page.get_by_test_id('intake-mode-single').click()
+        expect(page.get_by_test_id('factory-runs-wave-intake-submit')).to_be_disabled()
+        selector.select_option('bluezone-sm89')
+        expect(page.get_by_test_id('factory-runs-wave-intake-submit')).to_be_enabled()
         prompt = 'Improve greedy decode throughput for this GPU pair'
         page.get_by_test_id('factory-runs-wave-intake-prompt').fill(prompt)
 
-        page.get_by_test_id('intake-mode-single').click()
         with page.expect_response(lambda response: response.request.method == 'POST') as single:
             page.get_by_test_id('factory-runs-wave-intake-submit').click()
         assert single.value.ok
@@ -335,6 +356,267 @@ def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_lab_target_discovery_uses_factory_auth_and_public_metadata(tmp_path, monkeypatch):
+    factory_token = 'fixture-lab-factory-token'
+    operator_token = 'fixture-cockpit-operator-token'
+    private_url = 'http://private-lab.invalid:1234'
+    private_directory = '/home/private/manager-state'
+    fetched = []
+
+    def target(target_id, profile, enabled=True):
+        return {
+            'target_id': target_id,
+            'enabled': enabled,
+            'mailbox_url': private_url,
+            'target': {'profile': profile, 'host': private_directory},
+            'health': {'reachable': enabled},
+            'readiness': {'ready': enabled, 'advertised': enabled, 'issues': [factory_token]},
+        }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            authenticated = self.headers.get('Authorization') == f'Bearer {factory_token}'
+            fetched.append(self.path)
+            if self.path == '/v1/health':
+                payload = {'role': 'factory'} if authenticated else {'status': 'ok', 'factory_home': private_directory}
+            elif self.path == '/v1/targets' and authenticated:
+                payload = {'targets': [
+                    target('bluezone-worker', 'bluezone-sm89'),
+                    target('spark-worker', 'spark-gb10'),
+                    target('disabled-worker', 'spark-gb10', enabled=False),
+                    target('stale-worker', 'bluezone-sm89'),
+                    target(private_url, 'bluezone-sm89'),
+                ]}
+            elif self.path == '/v1/queue' and not authenticated:
+                self.send_error(401)
+                return
+            elif self.path == '/v1/queue':
+                payload = {'devices': [
+                    {'target_id': 'bluezone-worker', 'profile': 'bluezone-sm89', 'state': 'idle', 'queue_depth': 0},
+                    {'target_id': 'spark-worker', 'profile': 'spark-gb10', 'state': 'busy', 'queue_depth': 2},
+                    {'target_id': 'stale-worker', 'profile': 'bluezone-sm89', 'state': 'stale', 'queue_depth': -1},
+                ]}
+            else:
+                self.send_error(404)
+                return
+            raw = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', operator_token)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('FACTORY_LAB_TOKEN', factory_token)
+    monkeypatch.delenv('FACTORY_LAB_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'runs'))
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+            client = TestClient(create_cockpit_app(dist_dir=tmp_path, lab_url=lab_url, rsi_url='', read_only=False))
+            assert client.get('/api/lab/targets').status_code == 401
+            assert fetched == []
+
+            client.auth = ('operator', operator_token)
+            response = client.get('/api/lab/targets')
+            assert response.status_code == 200
+            assert response.headers['Cache-Control'] == 'no-store'
+            assert sorted(fetched) == ['/v1/health', '/v1/queue', '/v1/targets']
+            assert all(private not in response.text for private in (factory_token, private_url, private_directory))
+            payload = response.json()
+            assert payload['status'] == 'live'
+            rows = {row['target_id']: row for row in payload['targets']}
+            assert rows.keys() == {'bluezone-worker', 'spark-worker', 'disabled-worker', 'stale-worker'}
+            assert 'RTX 4080 SUPER' in rows['bluezone-worker']['hardware']
+            assert 'GB10' in rows['spark-worker']['hardware']
+            assert (rows['bluezone-worker']['state'], rows['bluezone-worker']['queue_depth']) == ('ready', 0)
+            assert (rows['spark-worker']['state'], rows['spark-worker']['queue_depth']) == ('busy', 2)
+            assert rows['disabled-worker']['state'] == rows['stale-worker']['state'] == 'offline'
+            assert rows['disabled-worker']['queue_depth'] is None
+            assert rows['stale-worker']['queue_depth'] is None
+            assert rows['bluezone-worker']['launch_supported'] is True
+            assert rows['spark-worker']['launch_supported'] is False
+
+            fetched.clear()
+            monkeypatch.setenv('FACTORY_LAB_TOKEN', 'fixture-wrong-role')
+            assert client.get('/api/lab/targets').json() == {'status': 'auth_required', 'targets': []}
+            assert sorted(fetched) == ['/v1/health', '/v1/queue', '/v1/targets']
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize('role,queue_code,expected', [
+    (None, 200, 'live'), (None, 401, 'auth_required'), ('factory', 403, 'auth_required'),
+    ('factory', 502, 'offline'), ('lab', 200, 'auth_required'),
+])
+def test_lab_target_discovery_checks_protected_queue(monkeypatch, role, queue_code, expected):
+    from jiuwenswarm.factory import cockpit_adapters
+
+    monkeypatch.delenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', raising=False)
+
+    def probe(_url, _method, path, **_kwargs):
+        if path == '/v1/health':
+            return 200, {'role': role, 'targets_readiness': {'worker': {
+                'profile': 'bluezone-sm89', 'reachable': True, 'ready': True, 'advertised': True,
+            }}}
+        if path == '/v1/queue':
+            return queue_code, {'devices': [], 'pending': []}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    result = LabBridgeAdapter(manager_url='http://manager.invalid', token='manager-token').discover_targets()
+    assert result['status'] == expected
+    if expected == 'live':
+        # The protected queue contains no active observation for this advertised target.
+        assert [target['state'] for target in result['targets']] == ['offline']
+    else:
+        assert result['targets'] == []
+
+
+@pytest.mark.parametrize('dedicated,expected', [
+    ('http://bluezone.invalid', 'auth_required'), ('http://manager.invalid/', 'auth_required'),
+    ('', 'not_configured'),
+])
+def test_lab_target_discovery_does_not_borrow_manager_credentials(monkeypatch, dedicated, expected):
+    from jiuwenswarm.factory import cockpit_adapters
+
+    manager_url = 'http://manager.invalid'
+    monkeypatch.setenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'paired-agent')
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', dedicated)
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', raising=False)
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE', raising=False)
+
+    def probe(url, _method, path, *, headers, **_kwargs):
+        assert url == manager_url and url != dedicated.rstrip('/')
+        assert headers['Authorization'] == 'Bearer manager-token'
+        if path == '/v1/health':
+            return 200, {'role': 'factory', 'targets_readiness': {'old-bluezone': {
+                'profile': 'bluezone-sm89', 'reachable': True, 'ready': True, 'advertised': True,
+            }}}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    result = LabBridgeAdapter(manager_url=manager_url, token='manager-token').discover_targets()
+    assert result['status'] == expected
+    assert all(t['state'] == 'offline' and t['target_id'] != 'old-bluezone' for t in result['targets'])
+
+
+def test_lab_target_discovery_respects_read_only_credential_opt_out(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import cockpit_adapters
+
+    monkeypatch.setenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'paired-agent')
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', 'http://bluezone.invalid')
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', 'fixture-factory-token')
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE', raising=False)
+    requests = []
+
+    def probe(url, *_args, **_kwargs):
+        requests.append(url)
+        return 401, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    app = create_cockpit_app(dist_dir=tmp_path, lab_url='http://manager.invalid', read_only=True,
+                             use_lab_credentials=False)
+    with TestClient(app) as client:
+        assert client.get('/api/lab/targets').json() == {'status': 'auth_required', 'targets': []}
+    assert requests == []
+
+
+def test_lab_target_discovery_keeps_queue_depth_unknown_on_legacy_manager(monkeypatch):
+    from jiuwenswarm.factory import cockpit_adapters
+
+    def probe(_url, _method, path, **_kwargs):
+        if path == '/v1/health':
+            return 200, {'role': 'factory', 'targets_readiness': {'spark-legacy': {
+                'profile': 'spark-gb10', 'reachable': True, 'ready': True, 'advertised': True,
+            }}}
+        if path == '/v1/queue':
+            return 200, {'deliveries': []}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    result = LabBridgeAdapter(manager_url='http://fixture.invalid', token='fixture').discover_targets()
+    assert result['status'] == 'live'
+    assert len(result['targets']) == 1
+    assert result['targets'][0]['state'] == 'ready'
+    assert result['targets'][0]['queue_depth'] is None
+    assert LabBridgeAdapter(manager_url='').discover_targets() == {'status': 'not_configured', 'targets': []}
+
+
+def test_lab_target_discovery_reads_dedicated_mailbox_heartbeat(tmp_path):
+    from jiuwenswarm.factory import lab_http, lab_mailbox
+
+    factory_token = 'fixture-dedicated-factory-token'
+    lab_mailbox.Mailbox(tmp_path).publish_device({
+        'gpu_uuid': 'GPU-d0000000-0000-0000-0000-000000000000',
+        'profile': 'bluezone-sm89',
+        'observed_at': lab_mailbox.now(),
+        'free_vram_bytes': 1024,
+        'busy': True,
+        'lease_owner': None,
+    })
+    with lab_http.serve(tmp_path, port=0, factory_token=factory_token, log=None) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            lab = LabBridgeAdapter(manager_url=f'http://127.0.0.1:{server.server_port}', token=factory_token)
+            result = lab.discover_targets()
+            assert result['status'] == 'live'
+            assert len(result['targets']) == 1
+            assert result['targets'][0]['target_profile'] == 'bluezone-sm89'
+            assert result['targets'][0]['state'] == 'busy'
+            assert result['targets'][0]['queue_depth'] == 0
+            assert 'gpu_uuid' not in result['targets'][0]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_lab_target_discovery_uses_the_mailbox_that_executes_bluezone(monkeypatch):
+    from jiuwenswarm.factory import cockpit_adapters, lab_mailbox
+
+    manager_url = 'http://manager.invalid'
+    dedicated_url = 'http://bluezone.invalid'
+    monkeypatch.setenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'paired-agent')
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', dedicated_url)
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', 'dedicated-token')
+    monkeypatch.delenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE', raising=False)
+
+    def probe(url, _method, path, *, headers, **_kwargs):
+        if url == manager_url:
+            assert headers['Authorization'] == 'Bearer manager-token'
+            if path == '/v1/health':
+                return 200, {'role': 'factory', 'targets_readiness': {
+                    'old-bluezone': {'profile': 'bluezone-sm89', 'reachable': True, 'ready': True, 'advertised': True},
+                    'spark-worker': {'profile': 'spark-gb10', 'reachable': True, 'ready': True, 'advertised': True},
+                }}
+        else:
+            assert url == dedicated_url and headers['Authorization'] == 'Bearer dedicated-token'
+            if path == '/v1/health':
+                return 200, {'role': 'factory', 'device': {
+                    'gpu_uuid': 'GPU-d0000000-0000-0000-0000-000000000000', 'profile': 'bluezone-sm89',
+                    'observed_at': lab_mailbox.now(), 'free_vram_bytes': 1024, 'busy': True, 'lease_owner': None,
+                }}
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    targets = LabBridgeAdapter(manager_url=manager_url, token='manager-token').discover_targets()
+    assert {row['target_id']: row['state'] for row in targets['targets']} == {
+        'spark-worker': 'ready', 'bluezone-sm89': 'busy',
+    }
+    dedicated = LabBridgeAdapter(manager_url='').discover_targets()
+    assert [(row['target_id'], row['state']) for row in dedicated['targets']] == [('bluezone-sm89', 'busy')]
 
 
 def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path):

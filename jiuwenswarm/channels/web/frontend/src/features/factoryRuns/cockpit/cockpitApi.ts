@@ -1374,6 +1374,21 @@ export interface CockpitModelCatalogPayload {
   models: CockpitModelEntry[];
 }
 
+export interface CockpitLabTarget {
+  target_id: string;
+  target_profile: string;
+  label: string;
+  hardware: string | null;
+  state: 'ready' | 'busy' | 'offline';
+  queue_depth: number | null;
+  launch_supported: boolean | null;
+}
+
+export interface CockpitLabTargetsPayload {
+  status: 'live' | 'not_configured' | 'offline' | 'auth_required';
+  targets: CockpitLabTarget[];
+}
+
 export interface RegisterModelPayload {
   local_path?: string;
   hf_repo?: string;
@@ -1401,6 +1416,10 @@ export const cockpitApi = {
 
   getLabRequests(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['lab']> {
     return fetchJson<CockpitSnapshot['loops']['lab']>('/api/factory/cockpit/lab/requests', { signal });
+  },
+
+  getLabTargets(signal?: AbortSignal): Promise<CockpitLabTargetsPayload> {
+    return fetchJson<CockpitLabTargetsPayload>('/api/lab/targets', { signal });
   },
 
   getLabRequestDetail(reqId: string, signal?: AbortSignal): Promise<LabRequestDetail> {

@@ -76,3 +76,42 @@ weights from NumPy seed 121, SHA-256
 `8faaa2aa108a1f67b516612bcf98539c6ea0acee496a12ff1c95da4289bc6b02`.
 These runs check measurement and delivery. Nsight reported unavailable.
 No live Bluezone, GPU, production mailbox or external webhook was used.
+
+## Local review follow-up · 2026-12-21
+
+Tested an isolated candidate on M2 `1826be15a91d59845c4f17dcc572a64602467658`.
+The code and schema SHA-256 is `3eb02006bc92af453e9777383e8b21ea1a036dba26620268e7209969de7968a3`
+using the diff command above with this base. The earlier V1–V4 counts describe
+the original revision.
+
+On PR head `8e4d0d81a`, replacing a streaming or variance result with just
+its ID left the report valid and preserved respectively 9 or 10 rows after
+rebuild. The candidate rejects both at the agent and manager and indexes
+zero rows. It also requires observations for completed sweep, long-context
+and profiler probes. The profiler fixture simulates the capture tool.
+V2 receipts bind attachment IDs to the hashed report envelope. The four
+delivery cases again index both expected measurements after restart.
+
+Use the environment and `run_lab_checks` helper above with the Factory test
+dependencies. For Cockpit, use the web dependencies, built SPA and Chromium
+with a standard temporary directory under `/tmp`. The first run used a
+`/run/user` path and lacked the web dependencies. Two path redaction
+assertions and one import failed on both clean M2 and the candidate. The
+browser cases skipped until the browser was configured.
+
+```bash
+run_lab_checks \
+  tests/factory/test_{lab_diagnostic_source,lab_measurement_index,lab_rsi_features,lab_protocol_schemas,spark_diagnostic_runners}.py \
+  tests/factory/test_{lab_manager_e2e_issues,managed_engine_failure,lab_observed_report,lab_report_receipts,spark_command_adapter}.py \
+  tests/factory/test_cockpit_tailnet_server.py::test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401
+COCKPIT_TEST_BUILT_SPA=1 run_lab_checks --confcutdir=tests/factory \
+  tests/factory/test_{factory_cockpit_http,cockpit_benchmark_provenance}.py
+```
+
+The Lab group passed all 258 checks. The Cockpit group passed all 39,
+including the two Chromium cases. The V4 command above passed with both
+local notification settings using
+the same CPU engine and synthetic model. Linked requests
+`labreq-7fbc48229fcd5fb1483fbbee` and `labreq-e04d788f7992fdf7794ad22a`
+retained the three timings and five measured runs. GitHub CI on the
+updated branch and a real agent wave through Bluezone still need verification.

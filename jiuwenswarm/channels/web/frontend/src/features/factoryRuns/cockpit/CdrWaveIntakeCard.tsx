@@ -3,15 +3,20 @@ import { Copy, Play, Repeat, Square } from 'lucide-react';
 import {
   cockpitApi,
   type CdrWavesPayload,
+  type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
   type ContinuousRunsPayload,
 } from './cockpitApi';
 import {
   HARDWARE_MODEL_PROFILES,
   buildContinuousRunSchedule,
+  describeWaveErrorRemediation,
+  formatHumanCampaignLabel,
   matchesBenchmarkScope,
+  sortModelsForTargetProfile,
   type HardwareProfileId,
 } from './cockpitModel';
+import { CopyableIdBadge } from './CopyableIdBadge';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
@@ -68,10 +73,23 @@ export function CdrWaveIntakeCard({
   // Issue #258: Continuous Run (N Iterations) controls
   const [continuousMode, setContinuousMode] = useState<boolean>(initialContinuousMode);
   const [iterationsK, setIterationsK] = useState<number>(8);
+  const [iterationsDraft, setIterationsDraft] = useState<string>('8');
   const [deliveriesPerRun, setDeliveriesPerRun] = useState(initialPreset.deliveriesPerRun);
+  const [deliveriesDraft, setDeliveriesDraft] = useState<string>(String(initialPreset.deliveriesPerRun));
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
   const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
   const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
+  const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedPackId, setSelectedPackId] = useState<string>('');
+  const [showRegisterModel, setShowRegisterModel] = useState<boolean>(false);
+  const [regSourceMode, setRegSourceMode] = useState<'gguf' | 'hf'>('gguf');
+  const [regLocalPath, setRegLocalPath] = useState<string>('');
+  const [regHfRepo, setRegHfRepo] = useState<string>('');
+  const [regLabel, setRegLabel] = useState<string>('');
+  const [regQuant, setRegQuant] = useState<string>('');
+  const [regSubmitting, setRegSubmitting] = useState<boolean>(false);
+  const [regMessage, setRegMessage] = useState<{ tone: 'idle' | 'ok' | 'err'; text: string }>({ tone: 'idle', text: '' });
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
   const [finalists, setFinalists] = useState<1 | 3>(1);
   const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
@@ -90,6 +108,136 @@ export function CdrWaveIntakeCard({
     setParentWinner(initialParentWinner);
   }, [initialParentWinner]);
 
+  useEffect(() => {
+    setIterationsDraft(String(iterationsK));
+  }, [iterationsK]);
+
+  useEffect(() => {
+    setDeliveriesDraft(String(deliveriesPerRun));
+  }, [deliveriesPerRun]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    cockpitApi
+      .getModels(ctrl.signal)
+      .then((data) => {
+        if (!ctrl.signal.aborted) {
+          setModelCatalog(data);
+        }
+      })
+      .catch(() => {
+        // Offline/test environments without /models gracefully fall back to built-in profiles
+      });
+    return () => ctrl.abort();
+  }, []);
+
+  const catalogTargets = useMemo(() => {
+    const builtIn = [
+      { target_profile: 'bluezone-sm89', label: 'bluezone-sm89 (2× RTX 4080 SUPER · 16 GiB/card)' },
+      { target_profile: 'spark-gb10', label: 'spark-gb10 (DGX Spark GB10 · 108 GiB unified)' },
+    ];
+    if (!modelCatalog?.targets?.length) return builtIn;
+    const seen = new Set(builtIn.map((t) => t.target_profile));
+    const merged = [...builtIn];
+    for (const t of modelCatalog.targets) {
+      if (!seen.has(t.target_profile)) {
+        seen.add(t.target_profile);
+        merged.push({ target_profile: t.target_profile, label: `${t.target_profile} (${t.label})` });
+      }
+    }
+    return merged;
+  }, [modelCatalog]);
+
+  const compatibleModels = useMemo(() => {
+    const all = modelCatalog?.models ?? [];
+    if (all.length === 0) return [];
+    const matching = all.filter(
+      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
+    );
+    return sortModelsForTargetProfile(matching.length > 0 ? matching : all, targetProfile);
+  }, [modelCatalog, targetProfile]);
+
+  const activeModel = useMemo(() => {
+    if (compatibleModels.length === 0) return null;
+    if (selectedModelId) {
+      const hit = compatibleModels.find((m) => m.model_id === selectedModelId);
+      if (hit) return hit;
+    }
+    return compatibleModels[0];
+  }, [compatibleModels, selectedModelId]);
+
+  const activePacks = useMemo(() => {
+    if (!activeModel) return [];
+    const scoped = activeModel.packs.filter(
+      (p) => !p.compatible_targets.length || p.compatible_targets.includes(targetProfile),
+    );
+    return scoped.length > 0 ? scoped : activeModel.packs;
+  }, [activeModel, targetProfile]);
+
+  const activePack = useMemo(() => {
+    if (activePacks.length === 0) return null;
+    if (weightQuant !== 'auto') {
+      const quantMatch = activePacks.find(
+        (p) => p.quant.toUpperCase() === weightQuant.toUpperCase() && p.staged_locally,
+      ) ?? activePacks.find((p) => p.quant.toUpperCase() === weightQuant.toUpperCase());
+      if (quantMatch) return quantMatch;
+    }
+    if (selectedPackId) {
+      const hit = activePacks.find((p) => p.pack_id === selectedPackId);
+      if (hit) return hit;
+    }
+    return activePacks.find((p) => p.staged_locally) ?? activePacks[0];
+  }, [activePacks, selectedPackId, weightQuant]);
+
+  const handleSelectModel = (newModelId: string) => {
+    setSelectedModelId(newModelId);
+    const chosen = compatibleModels.find((m) => m.model_id === newModelId);
+    if (chosen) {
+      const preferred = chosen.packs.find((p) => p.staged_locally) ?? chosen.packs[0];
+      setSelectedPackId(preferred?.pack_id ?? '');
+    }
+  };
+
+  const handleRegisterModel = async () => {
+    setRegSubmitting(true);
+    setRegMessage({ tone: 'idle', text: '' });
+    try {
+      const res = await cockpitApi.registerModel({
+        ...(regSourceMode === 'gguf' ? { local_path: regLocalPath.trim() } : { hf_repo: regHfRepo.trim() }),
+        ...(regLabel.trim() ? { label: regLabel.trim() } : {}),
+        ...(regQuant.trim() ? { quant: regQuant.trim() } : {}),
+        compatible_targets: [targetProfile],
+      });
+      if (!res.ok) {
+        setRegMessage({ tone: 'err', text: res.detail || `Registration failed (HTTP ${res.status})` });
+        return;
+      }
+      if (res.catalog) {
+        setModelCatalog(res.catalog);
+      }
+      const registeredId = res.entry?.model_id;
+      const registeredPack = res.entry?.pack_id;
+      if (registeredId) setSelectedModelId(registeredId);
+      if (registeredPack) setSelectedPackId(registeredPack);
+      const insp = res.entry?.gguf_inspection;
+      const inspNote = insp
+        ? ` · GGUF ${insp.architecture ?? (insp.is_moe ? 'MoE' : 'dense')}, ${insp.size_gb ?? '?'} GB${insp.groups ? ` (${insp.groups.routed_moe_experts} MoE / ${insp.groups.sensitive_core} core tensors)` : ''}`
+        : '';
+      setRegMessage({
+        tone: 'ok',
+        text: `Registered ${res.entry?.label ?? registeredId}${inspNote}`,
+      });
+      setRegLocalPath('');
+      setRegHfRepo('');
+      setRegLabel('');
+      setRegQuant('');
+    } catch (err) {
+      setRegMessage({ tone: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRegSubmitting(false);
+    }
+  };
+
   const activeCampaign: ContinuousRunCampaign | null = useMemo(() => {
     const serverCampaigns = continuousRuns?.campaigns ?? [];
     const serverActive = serverCampaigns.find((campaign) => campaign.campaign_id === continuousRuns?.active_campaign_id);
@@ -105,20 +253,99 @@ export function CdrWaveIntakeCard({
     const opts: Array<{ value: string; label: string }> = [
       { value: '', label: 'None (start Iteration 1 from GPU stock baseline)' },
     ];
+    const seen = new Set<string>(['']);
+    const prof = HARDWARE_MODEL_PROFILES[targetProfile] ?? HARDWARE_MODEL_PROFILES['bluezone-sm89'];
+    const activeModelHint = (activeModel?.label ?? activeModel?.model_id ?? '').toLowerCase();
+    const matchesTargetOrModel = (row: { target_profile?: string; model?: string }) => {
+      if (matchesBenchmarkScope(row, prof)) return true;
+      const rowTarget = (row.target_profile ?? '').trim().toLowerCase();
+      // Never leak a wave explicitly bound to a different hardware target
+      if (rowTarget && rowTarget !== 'unknown' && rowTarget !== targetProfile.toLowerCase()) {
+        return false;
+      }
+      if (rowTarget === targetProfile.toLowerCase()) return true;
+      const rowModel = (row.model ?? '').trim().toLowerCase();
+      if (rowModel && rowModel !== 'unknown') {
+        if (activeModelHint && (activeModelHint.includes(rowModel) || rowModel.includes(activeModelHint.split(' ').pop() || ''))) {
+          return true;
+        }
+        if (targetProfile === 'bluezone-sm89' && (rowModel.includes('granite') || rowModel.includes('lfm2.5'))) {
+          return true;
+        }
+        if (targetProfile === 'spark-gb10' && rowModel.includes('mimo')) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (const step of cdrWaves?.carryover_progression ?? []) {
-      if (!matchesBenchmarkScope(step, HARDWARE_MODEL_PROFILES[targetProfile])) continue;
+      if (!step.best_candidate_id || !matchesTargetOrModel(step)) continue;
+      const val = `${step.wave_id}:${step.best_candidate_id}`;
+      if (seen.has(val)) continue;
+      seen.add(val);
       opts.push({
-        value: `${step.wave_id}:${step.best_candidate_id}`,
+        value: val,
         label: `${step.label} → ${step.best_candidate_id} (${step.best_decode_tok_s.toFixed(1)} tok/s${
           step.best_speedup_x ? ` · ${step.best_speedup_x.toFixed(3)}×` : ''
         })`,
       });
     }
+    // Also surface certified wave winners even if carryover_progression was empty
+    for (const wave of cdrWaves?.waves ?? []) {
+      if (!wave.best_candidate_id || wave.best_decode_tok_s == null || !matchesTargetOrModel(wave)) continue;
+      const val = `${wave.wave_id}:${wave.best_candidate_id}`;
+      if (seen.has(val)) continue;
+      seen.add(val);
+      opts.push({
+        value: val,
+        label: `${wave.label || wave.wave_id} → ${wave.best_candidate_id} (${wave.best_decode_tok_s.toFixed(1)} tok/s${
+          wave.best_speedup_x ? ` · ${wave.best_speedup_x.toFixed(3)}×` : ''
+        })`,
+      });
+    }
     return opts;
-  }, [cdrWaves?.carryover_progression, targetProfile]);
+  }, [activeModel?.label, activeModel?.model_id, cdrWaves?.carryover_progression, cdrWaves?.waves, targetProfile]);
   const parentWinner = parentOptions.some((option) => option.value === selectedParentWinner)
     ? selectedParentWinner
     : '';
+
+  const overrideConflicts = useMemo(() => {
+    const warnings: string[] = [];
+    const text = prompt.toLowerCase();
+    if (weightQuant !== 'auto') {
+      const mentionedQuants = (['Q4_K_M', 'Q2_K', 'IQ2_XS', 'MXFP4'] as const).filter((q) =>
+        text.includes(q.toLowerCase()),
+      );
+      if (mentionedQuants.length === 1 && mentionedQuants[0] !== weightQuant) {
+        warnings.push(
+          `Prompt mentions ${mentionedQuants[0]}, but Advanced Quantization Lock is set to ${weightQuant}.`,
+        );
+      }
+    }
+    if (kvCache !== 'auto') {
+      const mentionedKv = (['f16', 'q8_0', 'q4_0'] as const).filter((kv) =>
+        new RegExp(`\\b${kv}\\b`, 'i').test(prompt),
+      );
+      if (mentionedKv.length === 1 && mentionedKv[0] !== kvCache) {
+        warnings.push(
+          `Prompt mentions ${mentionedKv[0]} KV, but Advanced KV Cache Precision is set to ${kvCache}.`,
+        );
+      }
+    }
+    return warnings;
+  }, [kvCache, prompt, weightQuant]);
+
+  const activeAdvancedCount = useMemo(() => {
+    let count = 0;
+    if (weightQuant !== 'auto') count += 1;
+    if (kvCache !== 'auto') count += 1;
+    if (parentWinner) count += 1;
+    if (profileTier !== 'off') count += 1;
+    const defaultShape = PROMPT_PRESETS[targetProfile]?.shape ?? '4x2x4';
+    if (dimensionShape.trim() !== defaultShape) count += 1;
+    return count;
+  }, [dimensionShape, kvCache, parentWinner, profileTier, targetProfile, weightQuant]);
 
   const applyPreset = (profile: HardwareProfileId) => {
     const preset = PROMPT_PRESETS[profile];
@@ -153,12 +380,14 @@ export function CdrWaveIntakeCard({
   );
 
   const intentPayload = useMemo(() => {
-    const prof = HARDWARE_MODEL_PROFILES[targetProfile];
+    const prof = HARDWARE_MODEL_PROFILES[targetProfile] ?? HARDWARE_MODEL_PROFILES['bluezone-sm89'];
     const base = {
       schema: continuousMode ? 'factory.continuous-run-intent/1' : 'factory.cdr-wave-intent/1',
       objective: prompt.trim(),
-      target_profile: prof.id,
-      model: prof.model,
+      target_profile: targetProfile,
+      model: activeModel?.label ?? prof.model,
+      ...(selectedModelId ? { model_id: selectedModelId } : activeModel ? { model_id: activeModel.model_id } : {}),
+      ...(activePack ? { pack_id: activePack.pack_id } : {}),
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
       hardware_guard: {
         memory_kind: prof.memoryKind,
@@ -186,7 +415,7 @@ export function CdrWaveIntakeCard({
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, shapeSummary, targetProfile, weightQuant]);
+  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, selectedModelId, shapeSummary, targetProfile, weightQuant]);
 
   const handleCopyJson = async () => {
     try {
@@ -285,6 +514,8 @@ export function CdrWaveIntakeCard({
                 ...profiling,
                 ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
                 ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
+                ...(selectedModelId ? { model_id: selectedModelId } : {}),
+                ...(selectedPackId ? { pack_id: selectedPackId } : {}),
               }),
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
@@ -339,9 +570,10 @@ export function CdrWaveIntakeCard({
       }
       setSubmitState({
         tone: 'err',
-        message: res.status === 400 && (freshBluezone || res.detail?.startsWith('reviewer_'))
-          ? res.message || res.detail || 'Run blocked. Check Factory configuration.'
-          : 'The Cockpit could not start your run. Check the run status before trying again.',
+        message:
+          res.status === 400 && (res.message || res.detail)
+            ? String(res.message || res.detail).slice(0, 240)
+            : 'The Cockpit could not start your run. Check the run status before trying again.',
       });
     } catch {
       setSubmitState({
@@ -442,7 +674,22 @@ export function CdrWaveIntakeCard({
 
       {/* Live Continuous Run Progress Banner + Graceful Stop After Current Run */}
       {continuousRuns?.blocker && (
-        <p role="alert" data-testid="factory-runs-launch-blocker">{continuousRuns.blocker.message}</p>
+        <div
+          role="alert"
+          data-testid="factory-runs-launch-blocker"
+          style={{
+            marginBottom: 10,
+            padding: '9px 12px',
+            borderRadius: 8,
+            border: '1px solid #fcd34d',
+            background: '#fffbeb',
+            color: '#92400e',
+            fontSize: 11.5,
+            fontWeight: 600,
+          }}
+        >
+          Launch prerequisite required: {continuousRuns.blocker.message}
+        </div>
       )}
 
       {activeCampaign?.bridge_diagnostic && (
@@ -507,8 +754,8 @@ export function CdrWaveIntakeCard({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
-                Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
+              <span style={{ fontWeight: 800, fontSize: 12, color: '#0f172a' }}>
+                {formatHumanCampaignLabel(activeCampaign)} ·{' '}
                 {activeCampaign.status === 'running'
                   ? activeCampaign.phase ?? 'Running'
                   : activeCampaign.status === 'stopping_after_current'
@@ -519,17 +766,41 @@ export function CdrWaveIntakeCard({
                         ? 'Completed'
                         : activeCampaign.status}
               </span>
-              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
-                <span data-testid="factory-runs-campaign-id">{activeCampaign.campaign_id}</span> · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
-                {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
-                {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6, display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                <CopyableIdBadge value={activeCampaign.campaign_id} maxChars={24} testId="factory-runs-campaign-id" />
+                <span>
+                  {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
+                  {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
+                  {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
+                </span>
                 {activeCampaign.report_sha256 && (
-                  <div data-testid="factory-runs-lab-report-sha256">{activeCampaign.report_sha256}</div>
+                  <CopyableIdBadge value={activeCampaign.report_sha256} prefix="sha256" maxChars={16} testId="factory-runs-lab-report-sha256" />
                 )}
               </span>
               {activeCampaign.error && (
-                <div role="alert" className="ck-mono" style={{ fontSize: 10.2, color: '#b91c1c' }}>
-                  {activeCampaign.error}
+                <div
+                  role="alert"
+                  style={{
+                    fontSize: 10.8,
+                    color: '#991b1b',
+                    background: '#fef2f2',
+                    border: '1px solid #fecaca',
+                    borderRadius: 6,
+                    padding: '5px 8px',
+                    width: '100%',
+                  }}
+                >
+                  <div className="ck-mono" style={{ fontWeight: 700 }}>{activeCampaign.error}</div>
+                  {(() => {
+                    const lastAttempt = activeCampaign.wave_attempts?.[activeCampaign.wave_attempts.length - 1];
+                    const hint = describeWaveErrorRemediation({
+                      stage: lastAttempt?.stage,
+                      errorId: lastAttempt?.error_id,
+                      reason: activeCampaign.error,
+                      exitCode: lastAttempt?.exit_code,
+                    });
+                    return hint ? <div style={{ color: '#92400e', marginTop: 3 }}>{hint}</div> : null;
+                  })()}
                 </div>
               )}
             </div>
@@ -636,12 +907,15 @@ export function CdrWaveIntakeCard({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
             Plain-English Optimization Prompt
+            <div style={{ fontSize: 10.3, fontWeight: 500, color: '#64748b', marginTop: 2 }} data-testid="cdr-prompt-scope-hint">
+              Describe your goal or extra constraints (e.g., exact greedy parity, TTFT target). Hardware Target &amp; Model below are bound automatically — no need to repeat them in text.
+            </div>
             <textarea
               rows={3}
               value={prompt}
               aria-label="Plain-English Optimization Prompt"
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Describe the target model, hardware profile, and decode/TTFT objective..."
+              placeholder="Maximize decode throughput with exact greedy parity (no need to repeat target hardware or model)..."
               style={{
                 width: '100%',
                 marginTop: 4,
@@ -656,12 +930,22 @@ export function CdrWaveIntakeCard({
             />
           </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          {/* Minimal Non-Redundant Selectors: Hardware Target + Model (Issue #454 / #448) */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, alignItems: 'start' }} data-testid="cdr-dynamic-model-selector">
             <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
               Target Profile
               <select
                 value={targetProfile}
-                onChange={(e) => applyPreset(e.target.value as HardwareProfileId)}
+                onChange={(e) => {
+                  const next = e.target.value as HardwareProfileId;
+                  setSelectedModelId('');
+                  setSelectedPackId('');
+                  if (next in PROMPT_PRESETS) {
+                    applyPreset(next);
+                  } else {
+                    setTargetProfile(next);
+                  }
+                }}
                 style={{
                   width: '100%',
                   marginTop: 4,
@@ -672,93 +956,181 @@ export function CdrWaveIntakeCard({
                 }}
                 data-testid="wave-intake-profile"
               >
-                <option value="bluezone-sm89">bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)</option>
-                <option value="spark-gb10">spark-gb10 (DGX Spark GB10 · MiMo)</option>
+                {catalogTargets.map((t) => (
+                  <option key={t.target_profile} value={t.target_profile}>
+                    {t.label}
+                  </option>
+                ))}
               </select>
             </label>
 
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              Dimension Shape (C × D × R)
-              <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
-                {PRESET_SHAPES.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    className={`ck-sub-btn ${dimensionShape === s ? 'on-l1' : ''}`}
-                    style={{ padding: '4px 8px', fontSize: 10.5 }}
-                    onClick={() => setDimensionShape(s)}
-                    data-testid={`wave-shape-${s}`}
-                  >
-                    {s}
-                  </button>
-                ))}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <label htmlFor="cdr-model-select-input" style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  Model ({compatibleModels.length || 1})
+                </label>
+                <button
+                  type="button"
+                  className="ck-sub-btn"
+                  style={{ fontSize: 10, padding: '1px 7px' }}
+                  onClick={() => setShowRegisterModel((v) => !v)}
+                  data-testid="cdr-register-model-toggle"
+                >
+                  {showRegisterModel ? 'Close' : '+ Register GGUF / HF'}
+                </button>
+              </div>
+              <select
+                id="cdr-model-select-input"
+                value={activeModel?.model_id ?? ''}
+                onChange={(e) => handleSelectModel(e.target.value)}
+                aria-label="Catalog Model"
+                disabled={compatibleModels.length === 0}
+                style={{
+                  width: '100%',
+                  padding: '6px 8px',
+                  borderRadius: 7,
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  fontSize: 11,
+                }}
+                data-testid="cdr-model-select"
+              >
+                {compatibleModels.length === 0 ? (
+                  <option value="">{HARDWARE_MODEL_PROFILES[targetProfile]?.model ?? 'Target default model'}</option>
+                ) : (
+                  compatibleModels.map((m) => (
+                    <option key={m.model_id} value={m.model_id}>
+                      {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          </div>
+
+          {activeModel && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} data-testid="cdr-model-meta-pills">
+              <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
+                arch: {activeModel.architecture}
+              </span>
+              {activeModel.vram_gb != null && (
+                <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                  VRAM: ~{activeModel.vram_gb} GiB
+                </span>
+              )}
+              {activePack?.staged_locally && (
+                <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
+                  GGUF Staged ({activePack.quant})
+                </span>
+              )}
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                Quant / KV / Shape: {activeAdvancedCount === 0 ? 'Auto (Intent Compiler)' : `${activeAdvancedCount} Advanced override${activeAdvancedCount > 1 ? 's' : ''}`}
+              </span>
+            </div>
+          )}
+
+          {showRegisterModel && (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+              data-testid="cdr-register-model-form"
+            >
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`ck-sub-btn ${regSourceMode === 'gguf' ? 'on-l1' : ''}`}
+                  style={{ fontSize: 10.2, padding: '2px 8px' }}
+                  onClick={() => setRegSourceMode('gguf')}
+                >
+                  Local GGUF Path
+                </button>
+                <button
+                  type="button"
+                  className={`ck-sub-btn ${regSourceMode === 'hf' ? 'on-l1' : ''}`}
+                  style={{ fontSize: 10.2, padding: '2px 8px' }}
+                  onClick={() => setRegSourceMode('hf')}
+                >
+                  Hugging Face Repo ID
+                </button>
+              </div>
+
+              {regSourceMode === 'gguf' ? (
                 <input
                   type="text"
-                  value={dimensionShape}
-                  onChange={(e) => setDimensionShape(e.target.value)}
-                  style={{
-                    width: 62,
-                    padding: '4px 6px',
-                    borderRadius: 6,
-                    border: '1px solid #cbd5e1',
-                    fontSize: 10.8,
-                    fontFamily: 'SF Mono,Menlo,monospace',
-                  }}
-                  aria-label="Custom C x D x R shape"
-                  data-testid="wave-shape-input"
+                  value={regLocalPath}
+                  onChange={(e) => setRegLocalPath(e.target.value)}
+                  placeholder="/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf"
+                  aria-label="Local GGUF Path"
+                  className="ck-mono"
+                  style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-local-path-input"
                 />
+              ) : (
+                <input
+                  type="text"
+                  value={regHfRepo}
+                  onChange={(e) => setRegHfRepo(e.target.value)}
+                  placeholder="LiquidAI/LFM2.5-24B-A2B-GGUF"
+                  aria-label="Hugging Face Repo ID"
+                  className="ck-mono"
+                  style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-hf-repo-input"
+                />
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.6fr auto', gap: 6, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  value={regLabel}
+                  onChange={(e) => setRegLabel(e.target.value)}
+                  placeholder="Display label (optional)"
+                  aria-label="Model Display Label"
+                  style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-label-input"
+                />
+                <input
+                  type="text"
+                  value={regQuant}
+                  onChange={(e) => setRegQuant(e.target.value)}
+                  placeholder="Quant (e.g. Q4_K_M)"
+                  aria-label="Model Quant"
+                  className="ck-mono"
+                  style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-quant-input"
+                />
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-l2"
+                  disabled={regSubmitting || (regSourceMode === 'gguf' ? !regLocalPath.trim() : !regHfRepo.trim())}
+                  onClick={() => void handleRegisterModel()}
+                  style={{ padding: '5px 10px', fontSize: 10.6 }}
+                  data-testid="cdr-register-model-submit"
+                >
+                  {regSubmitting ? 'Inspecting…' : 'Inspect & Register'}
+                </button>
               </div>
-            </label>
-          </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              Weight Quant (Continuous Run Lock)
-              <select
-                value={weightQuant}
-                onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
-                aria-label="Weight Quant"
-                style={{
-                  width: '100%',
-                  marginTop: 4,
-                  padding: '6px 8px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 11,
-                }}
-                data-testid="cdr-weight-quant-select"
-              >
-                <option value="auto">Auto (target default)</option>
-                <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
-                <option value="Q2_K">Q2_K (2-bit K-quant)</option>
-                <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
-                <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
-              </select>
-            </label>
-
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              KV Cache Precision
-              <select
-                value={kvCache}
-                onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
-                aria-label="KV Cache Precision"
-                style={{
-                  width: '100%',
-                  marginTop: 4,
-                  padding: '6px 8px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 11,
-                }}
-                data-testid="cdr-kv-cache-select"
-              >
-                <option value="auto">Auto (target default)</option>
-                <option value="f16">f16 (exact FP16 KV)</option>
-                <option value="q8_0">q8_0 (8-bit quantized KV)</option>
-                <option value="q4_0">q4_0 (4-bit quantized KV)</option>
-              </select>
-            </label>
-          </div>
+              {regMessage.text && (
+                <div
+                  className="ck-mono"
+                  style={{
+                    fontSize: 10.4,
+                    color: regMessage.tone === 'err' ? '#b91c1c' : '#047857',
+                  }}
+                  data-testid="cdr-register-model-status"
+                >
+                  {regMessage.text}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Continuous Run Controls (Iterations K, Deliveries per run N, Carryover checkbox) */}
           {continuousMode && (
@@ -779,11 +1151,26 @@ export function CdrWaveIntakeCard({
                   Iterations (K · 1–20)
                   <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
                     <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={iterationsK}
-                      onChange={(e) => setIterationsK(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Iterations (K)"
+                      value={iterationsDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!/^\d*$/.test(raw)) return;
+                        setIterationsDraft(raw);
+                        if (raw !== '') {
+                          const parsed = Number(raw);
+                          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 20) {
+                            setIterationsK(parsed);
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(1, Math.min(20, Number(iterationsDraft) || 1));
+                        setIterationsK(clamped);
+                        setIterationsDraft(String(clamped));
+                      }}
                       style={{
                         width: 56,
                         padding: '4px 6px',
@@ -801,7 +1188,10 @@ export function CdrWaveIntakeCard({
                         type="button"
                         className={`ck-sub-btn ${iterationsK === k ? 'on-l2' : ''}`}
                         style={{ padding: '3px 7px', fontSize: 10 }}
-                        onClick={() => setIterationsK(k)}
+                        onClick={() => {
+                          setIterationsK(k);
+                          setIterationsDraft(String(k));
+                        }}
                       >
                         K={k}
                       </button>
@@ -810,26 +1200,77 @@ export function CdrWaveIntakeCard({
                 </label>
 
                 <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
-                  Deliveries per run (N)
-                  <input
-                    type="number"
-                    min={1}
-                    max={4096}
-                    value={deliveriesPerRun}
-                    onChange={(e) => setDeliveriesPerRun(Math.max(1, Math.min(4096, Number(e.target.value) || 32)))}
-                    style={{
-                      width: '100%',
-                      marginTop: 4,
-                      padding: '4px 8px',
-                      borderRadius: 6,
-                      border: '1px solid #86efac',
-                      fontSize: 11.2,
-                      fontWeight: 700,
-                      fontFamily: 'SF Mono,Menlo,monospace',
-                    }}
-                    data-testid="continuous-run-deliveries-n"
-                  />
+                  Delivery Size per run (N)
+                  <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Deliveries per run (N)"
+                      value={deliveriesDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!/^\d*$/.test(raw)) return;
+                        setDeliveriesDraft(raw);
+                        if (raw !== '') {
+                          const parsed = Number(raw);
+                          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4096) {
+                            setDeliveriesPerRun(parsed);
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(1, Math.min(4096, Number(deliveriesDraft) || 32));
+                        setDeliveriesPerRun(clamped);
+                        setDeliveriesDraft(String(clamped));
+                      }}
+                      style={{
+                        width: 60,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        border: '1px solid #86efac',
+                        fontSize: 11.2,
+                        fontWeight: 700,
+                        fontFamily: 'SF Mono,Menlo,monospace',
+                      }}
+                      data-testid="continuous-run-deliveries-n"
+                    />
+                    {[8, 16, 32, 64].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`ck-sub-btn ${deliveriesPerRun === n ? 'on-l2' : ''}`}
+                        style={{ padding: '3px 7px', fontSize: 10 }}
+                        onClick={() => {
+                          setDeliveriesPerRun(n);
+                          setDeliveriesDraft(String(n));
+                        }}
+                      >
+                        N={n}
+                      </button>
+                    ))}
+                  </div>
                 </label>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 10.6,
+                  lineHeight: 1.45,
+                  color: '#1e3a8a',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 7,
+                  padding: '7px 10px',
+                }}
+                data-testid="cdr-delivery-size-explainer"
+              >
+                <strong>How Delivery Size (N={deliveriesPerRun}) works:</strong> CC actors author{' '}
+                <strong># Patches</strong> across disjoint <code>C × D × R</code> slots, expanding into{' '}
+                <strong># Combinations</strong>. Before compiling or using GPU time, the scheduler runs{' '}
+                <strong>3 filters</strong> — <strong>1st Filter (Traits)</strong>,{' '}
+                <strong>2nd Filter (Ledger &amp; VRAM)</strong>, and <strong>3rd Filter (Roofline + RSI)</strong> — and
+                sends only the top <strong>{deliveriesPerRun}</strong> combinations to Lab for real GPU{' '}
+                <strong>Predicted vs Actual</strong> measurement. Pick smaller N for faster iteration or larger N for wider search.
               </div>
 
               <label
@@ -854,59 +1295,211 @@ export function CdrWaveIntakeCard({
             </div>
           )}
 
-          {continuousMode && targetProfile === 'bluezone-sm89' && (
-            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <label>
-                GPU diagnostics after scoring{' '}
-                <select
-                  data-testid="factory-runs-kernel-profile-tier"
-                  value={profileTier}
-                  onChange={(e) => setProfileTier(e.target.value as typeof profileTier)}
-                >
-                  <option value="off">Off</option>
-                  <option value="tier3a">Kernel timings · nsys</option>
-                  <option value="auto">Auto · counters when available</option>
-                  <option value="tier3b">Timings + winner counters · ncu</option>
-                </select>
-              </label>
-              {profiling && (
-                <label>
-                  Profile{' '}
+          {/* Optional Collapsed Advanced Overrides Drawer (Issue #454 / #448) */}
+          <details
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: '1px solid #e2e8f0',
+              background: '#f8fafc',
+            }}
+            data-testid="cdr-advanced-overrides-drawer"
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontSize: 11,
+                fontWeight: 700,
+                color: '#334155',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              data-testid="cdr-advanced-overrides-toggle"
+            >
+              <span>Advanced Overrides (Quant, KV, Shape, Starting Point, Diagnostics)</span>
+              <span className={`ck-pill ${activeAdvancedCount > 0 ? 'ck-pill-amber' : 'ck-pill-muted'} ck-mono`} style={{ fontSize: 9.6 }}>
+                {activeAdvancedCount > 0 ? `${activeAdvancedCount} active` : 'Auto · Intent Compiler'}
+              </span>
+            </summary>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  Quantization Lock
                   <select
-                    data-testid="factory-runs-kernel-profile-finalists"
-                    value={finalists}
-                    onChange={(e) => setFinalists(e.target.value === '3' ? 3 : 1)}
+                    value={weightQuant}
+                    onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
+                    aria-label="Weight Quant"
+                    style={{
+                      width: '100%',
+                      marginTop: 4,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 11,
+                    }}
+                    data-testid="cdr-weight-quant-select"
                   >
-                    <option value={1}>Winner only</option>
-                    <option value={3}>Top 3</option>
+                    <option value="auto">Auto (inferred by Intent Compiler)</option>
+                    <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
+                    <option value="Q2_K">Q2_K (2-bit K-quant)</option>
+                    <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
+                    <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
                   </select>
                 </label>
+
+                <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  KV Cache Precision
+                  <select
+                    value={kvCache}
+                    onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
+                    aria-label="KV Cache Precision"
+                    style={{
+                      width: '100%',
+                      marginTop: 4,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 11,
+                    }}
+                    data-testid="cdr-kv-cache-select"
+                  >
+                    <option value="auto">Auto (inferred by Intent Compiler)</option>
+                    <option value="f16">f16 (exact FP16 KV)</option>
+                    <option value="q8_0">q8_0 (8-bit quantized KV)</option>
+                    <option value="q4_0">q4_0 (4-bit quantized KV)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Dimension Shape Override (C × D × R) <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
+                <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {PRESET_SHAPES.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`ck-sub-btn ${dimensionShape === s ? 'on-l1' : ''}`}
+                      style={{ padding: '4px 8px', fontSize: 10.5 }}
+                      onClick={() => setDimensionShape(s)}
+                      data-testid={`wave-shape-${s}`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                  <input
+                    type="text"
+                    value={dimensionShape}
+                    onChange={(e) => setDimensionShape(e.target.value)}
+                    style={{
+                      width: 66,
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 10.8,
+                      fontFamily: 'SF Mono,Menlo,monospace',
+                    }}
+                    aria-label="Custom C x D x R shape"
+                    data-testid="wave-shape-input"
+                  />
+                </div>
+              </label>
+
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Starting point
+                <select
+                  value={parentWinner}
+                  onChange={(e) => setParentWinner(e.target.value)}
+                  style={{
+                    width: '100%',
+                    marginTop: 4,
+                    padding: '6px 8px',
+                    borderRadius: 7,
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    fontSize: 11,
+                  }}
+                  data-testid="factory-runs-wave-intake-starting-point"
+                >
+                  {parentOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {continuousMode && targetProfile === 'bluezone-sm89' && (
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
+                  <label style={{ fontWeight: 700, color: '#334155' }}>
+                    GPU diagnostics after scoring{' '}
+                    <select
+                      data-testid="factory-runs-kernel-profile-tier"
+                      value={profileTier}
+                      onChange={(e) => setProfileTier(e.target.value as typeof profileTier)}
+                    >
+                      <option value="off">Off</option>
+                      <option value="tier3a">Kernel timings · nsys</option>
+                      <option value="auto">Auto · counters when available</option>
+                      <option value="tier3b">Timings + winner counters · ncu</option>
+                    </select>
+                  </label>
+                  {profiling && (
+                    <label style={{ fontWeight: 700, color: '#334155' }}>
+                      Profile{' '}
+                      <select
+                        data-testid="factory-runs-kernel-profile-finalists"
+                        value={finalists}
+                        onChange={(e) => setFinalists(e.target.value === '3' ? 3 : 1)}
+                      >
+                        <option value={1}>Winner only</option>
+                        <option value={3}>Top 3</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
               )}
             </div>
-          )}
+          </details>
 
-          <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-            Starting point
-            <select
-              value={parentWinner}
-              onChange={(e) => setParentWinner(e.target.value)}
+          {overrideConflicts.length > 0 && (
+            <div
+              role="status"
               style={{
-                width: '100%',
-                marginTop: 4,
-                padding: '6px 8px',
-                borderRadius: 7,
-                border: '1px solid #cbd5e1',
-                fontSize: 11,
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid #f59e0b',
+                background: '#fffbeb',
+                color: '#92400e',
+                fontSize: 10.8,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
               }}
-              data-testid="factory-runs-wave-intake-starting-point"
+              data-testid="cdr-override-conflict-warning"
             >
-              {parentOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              <span>
+                <strong>Prompt vs. Override Conflict:</strong> {overrideConflicts.join(' ')}
+              </span>
+              <button
+                type="button"
+                className="ck-sub-btn"
+                style={{ fontSize: 10.2, padding: '2px 8px' }}
+                onClick={() => {
+                  setWeightQuant('auto');
+                  setKvCache('auto');
+                }}
+              >
+                Reset Overrides to Auto
+              </button>
+            </div>
+          )}
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {continuousMode ? (
@@ -914,7 +1507,8 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting}
+                disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                title={continuousRuns?.blocker?.message}
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
               >
@@ -926,7 +1520,8 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
+                disabled={(isTailnetCockpit() && (isRunningCampaign || submitting)) || Boolean(continuousRuns?.blocker)}
+                title={continuousRuns?.blocker?.message}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >
@@ -948,7 +1543,8 @@ export function CdrWaveIntakeCard({
                 <button
                   type="button"
                   className="ck-btn ck-btn-l1"
-                  disabled={isRunningCampaign || submitting}
+                  disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                  title={continuousRuns?.blocker?.message}
                   onClick={() => void startCockpitRun(1, freshMatrix.C * freshMatrix.R, false, true)}
                   data-testid="factory-runs-fresh-bluezone-submit"
                 >

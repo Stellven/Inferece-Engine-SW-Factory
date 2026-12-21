@@ -162,7 +162,7 @@ def test_cockpit_ux(request, browser, tmp_path):
 
                 def land():
                     launch = monotonic()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded", timeout=4500)
+                    page.goto(f"{origin}/?view=cockpit", wait_until="domcontentloaded", timeout=4500)
                     brand = human.text("Software Factory Lab RSI Cockpit")
                     velocity = human.role("button", re.compile(r"^VERIFIED VELOCITY", re.I))
                     waves = human.role("button", re.compile(r"^ROOFLINE.*\b[1-9]\d* C.?D.?R waves?", re.I))
@@ -339,7 +339,9 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
     }
     snapshot["loops"]["lab"]["requests"] = [blocked_request]
     series = build_live_benchmark_series(deliveries=[
-        {"delivery_id": "bluezone-fixture"}, {"delivery_id": "spark-fixture"},
+        {"delivery_id": "bluezone-fixture", "lab_state": "reported", "report_sha256": "a" * 64,
+         "metrics": {"decode_tok_s": 291.23, "client_ttft_ms": 58.67}},
+        {"delivery_id": "spark-fixture"},
     ])["series"]
     series[0].update(target_profile="bluezone-sm89", model="Granite-4.0-H-Tiny", generation_label="Bluezone fixture row")
     series[1].update(target_profile="spark-gb10", model="MiMo", generation_label="Spark fixture row")
@@ -367,7 +369,7 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         page = context.new_page()
         console_errors = []
         page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-        page.goto(OFFLINE_ORIGIN)
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit")
         nav = page.get_by_role("navigation", name="3-Loop Cockpit Navigation")
         expect(nav.get_by_role("button")).to_have_count(7)
         assert nav.evaluate("""nav => [...nav.querySelectorAll('button')].every(button => {
@@ -382,6 +384,8 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         scope = ledger.get_by_test_id("factory-runs-benchmark-ledger-scope")
         expect(scope).to_contain_text("BLUEZONE sm_89")
         expect(ledger).to_contain_text("Bluezone fixture row")
+        expect(ledger).to_contain_text("291.2 tok/s")
+        expect(ledger).to_contain_text("58.67 ms")
         expect(ledger).not_to_contain_text("Spark fixture row")
         page.get_by_role("button", name=re.compile("^SPARK GB10")).click()
         expect(scope).to_contain_text("SPARK GB10")
@@ -391,6 +395,7 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         page.get_by_test_id("factory-runs-benchmark-continuous-run").click()
         target = page.get_by_role("combobox", name="Target Profile", exact=True)
         objective = page.get_by_test_id("factory-runs-wave-intake-prompt")
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
         starting_point = page.get_by_label("Starting point")
         expect(target).to_have_value("spark-gb10")
         expect(objective).to_have_value(re.compile("MiMo.*spark-gb10"))
@@ -411,9 +416,11 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
 
         page.get_by_role("button", name="← Back to Cockpit View").click()
         page.get_by_role("button", name="2. Planner (TaskGraph)").click()
-        example = page.get_by_test_id("factory-runs-planner-topology-example")
-        expect(example).to_have_text("EXAMPLE")
-        expect(example.locator("../..").locator("svg")).not_to_contain_text(re.compile("DONE|VERIFIED|BOUND|SEALED"))
+        topology_badge = page.locator(
+            '[data-testid="factory-runs-planner-topology-empty"], [data-testid="factory-runs-planner-topology-live"]'
+        ).first
+        expect(topology_badge).to_be_visible()
+        expect(page.locator("body")).not_to_contain_text(re.compile("prepare_env|pack_weights|Play Orchestration"))
 
         page.get_by_test_id("cockpit-nav-lab").click()
         blocked = page.get_by_role("button", name="Blocked/Failed (1)", exact=True)
@@ -471,7 +478,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
 
     context.route("**/*", serve)
     try:
-        page.goto(OFFLINE_ORIGIN)
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit")
         tile = page.get_by_test_id("factory-runs-active-campaign")
         expect(tile).to_contain_text("crun-012345abcdef")
         expect(tile).to_contain_text("Iter 3/5")
@@ -686,7 +693,8 @@ def test_issue_425_quant_kv_batch_progress_and_bridge_quota_banner(browser, cock
         expect(banner).to_contain_text("3× TURN_FAILED")
         expect(banner).to_contain_text("studio-route.env")
 
-        # 3) Quant & KV selectors lock Q4_K_M + f16 on standard continuous-run submission
+        # 3) Quant & KV selectors inside Advanced Overrides lock Q4_K_M + f16 on standard continuous-run submission
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
         page.get_by_test_id("cdr-weight-quant-select").select_option("Q4_K_M")
         page.get_by_test_id("cdr-kv-cache-select").select_option("f16")
         upstream["continuous_runs"]["active_campaign_id"] = None
@@ -695,5 +703,810 @@ def test_issue_425_quant_kv_batch_progress_and_bridge_quota_banner(browser, cock
         assert posted_payloads and posted_payloads[-1]["weight_quant"] == "Q4_K_M"
         assert posted_payloads[-1]["kv_cache"] == "f16"
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_430_cdr_heatmap_reveal_and_filter_funnel(browser, cockpit_client, width, height):
+    """Issue #430: Scene 5 Predicted vs Actual C x (D x R) heatmap reveal & 3-stage filter funnel."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    wave_id = "wave-round-2-scene5"
+    def _cand(cid, c, d, r, tok, sx):
+        return {
+            "id": cid, "quant": d, "source": "lab_report", "gpu": None,
+            "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+            "stack": {"C": c, "D": d, "R": r},
+            "decode_tok_s": tok, "ttft_ms": 62.0, "vram_peak_mib": 3200.0, "speedup_x": sx,
+            "ci95": None, "comparison_baseline": "stock-q4km", "comparison_text": f"{sx:.2f}x vs stock",
+            "control": False, "evaluated": True, "parity": True, "stage1": True,
+            "eligible": True, "is_pareto": cid == "cdr-01",
+        }
+
+    wave_summary = {
+        "wave_id": wave_id,
+        "label": "Round 2 · Granite SM89 CDR",
+        "objective": "Optimize Granite-4.0-H-Tiny decode throughput on bluezone-sm89",
+        "target_profile": "bluezone-sm89",
+        "model": "Granite-4.0-H-Tiny",
+        "dimension_shape": "4 × 4 × 4",
+        "parent_winner": None,
+        "disjoint": True,
+        "tlc_passed": True,
+        "updated_at": 1796900000,
+        "updated_at_iso": "2026-12-16T12:00:00Z",
+        "files": ["cdr-filter-report.json", "predicted-heatmap.json"],
+        "stock_baseline_decode": 298.6,
+        "best_candidate_id": "cdr-01",
+        "best_quant": "Q4_K_M",
+        "best_decode_tok_s": 496.8,
+        "best_speedup_x": 1.664,
+        "best_vram_mib": 3200.0,
+        "evaluated_count": 3,
+        "total_candidates": 3,
+        "pruned_count": 1,
+        "pruned_decisions": [],
+        "candidates": [
+            _cand("cdr-01", "c-gemv-v2", "Q4_K_M", "cuda_graph", 496.8, 1.664),
+            _cand("cdr-02", "c-gemv-v2", "Q2_K", "cuda_graph", 462.1, 1.548),
+            _cand("cdr-03", "stock", "Q4_K_M", "eager", 304.2, 1.019),
+        ],
+    }
+    upstream["cdr_waves"] = {
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "source": "wave_receipt"},
+        "waves": [wave_summary],
+        "carryover_progression": [],
+    }
+
+    cdr_report = {
+        "schema": "cdr_filter_report.v1",
+        "source": "cdr_report",
+        "wave_id": wave_id,
+        "target_profile": "bluezone-sm89",
+        "status": "completed",
+        "deliveries_budget": 32,
+        "dimension_shape": "4 × 4 × 4",
+        "disjoint_globs_verified": True,
+        "slots": [
+            {"dimension": "C", "slot_id": "C_compute", "option_count": 2, "options": ["c-gemv-v2", "stock"]},
+            {"dimension": "D", "slot_id": "D_data", "option_count": 2, "options": ["Q4_K_M", "Q2_K"]},
+            {"dimension": "R", "slot_id": "R_runtime", "option_count": 2, "options": ["cuda_graph", "eager"]},
+        ],
+        "funnel": {
+            "raw_total": 64,
+            "rejected_traits": 16,
+            "after_traits": 48,
+            "rejected_ledger": 8,
+            "rejected_memory": 4,
+            "after_ledger": 36,
+            "rejected_scorer": 4,
+            "selected_top_k": 32,
+            "unique_source_builds": 4,
+            "rejection_samples": [
+                {"combo_id": "cdr-rej-1", "stage": "trait_admissibility", "reason": "sm89_conflict", "choices": {"C_compute": "c-warp-v3", "D_data": "Q4_K_M", "R_runtime": "eager"}},
+            ],
+        },
+        "heatmap": {
+            "schema": "cdr_predicted_heatmap.v1",
+            "wave_id": wave_id,
+            "cells": [
+                {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q4_K_M", "R_runtime": "cuda_graph"}, "predicted_tok_s": 485.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+                {"combo_id": "cdr-02", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q2_K", "R_runtime": "cuda_graph"}, "predicted_tok_s": 470.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+                {"combo_id": "cdr-03", "choices": {"C_compute": "stock", "D_data": "Q4_K_M", "R_runtime": "eager"}, "predicted_tok_s": 310.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+            ],
+        },
+        "matrix": [
+            {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q4_K_M", "R_runtime": "cuda_graph"}, "predicted_tok_s": 485.0, "actual_tok_s": 496.8, "speedup_x": 1.664, "parity": True, "status": "measured"},
+            {"combo_id": "cdr-02", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q2_K", "R_runtime": "cuda_graph"}, "predicted_tok_s": 470.0, "actual_tok_s": 462.1, "speedup_x": 1.548, "parity": True, "status": "measured"},
+            {"combo_id": "cdr-03", "choices": {"C_compute": "stock", "D_data": "Q4_K_M", "R_runtime": "eager"}, "predicted_tok_s": 310.0, "actual_tok_s": 304.2, "speedup_x": 1.019, "parity": True, "status": "measured"},
+        ],
+        "effectiveness": {
+            "measured_count": 3,
+            "spearman_rho": 0.985,
+            "mae_tok_s": 8.5,
+            "top_3_hit": True,
+            "unique_builds": 4,
+            "delivered_combos": 32,
+            "compile_dedup_ratio": 8.0,
+            "filtered_out_combos": 32,
+            "winner_combo_id": "cdr-01",
+            "winner_actual_tok_s": 496.8,
+        },
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == f"/api/factory/cockpit/waves/{wave_id}/cdr":
+            route.fulfill(json=cdr_report)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=benchmark", wait_until="domcontentloaded")
+        # 1) 3-stage pre-compile filter funnel counts
+        expect(page.get_by_test_id("cdr-funnel-raw-count")).to_have_text("64")
+        expect(page.get_by_test_id("cdr-funnel-traits-count")).to_have_text("48")
+        expect(page.get_by_test_id("cdr-funnel-ledger-count")).to_have_text("36")
+        expect(page.get_by_test_id("cdr-funnel-topk-count")).to_contain_text("32 / 32")
+
+        # 2) Predicted vs Actual 2D heatmap grid & #1 verified winner highlight
+        grid = page.get_by_test_id("cdr-heatmap-grid")
+        expect(grid).to_be_visible()
+        expect(grid).to_contain_text("C: c-gemv-v2")
+        expect(grid).to_contain_text("D: Q4_K_M")
+        winner_cell = page.get_by_test_id("cdr-heatmap-winner-cell")
+        expect(winner_cell).to_be_visible()
+        expect(winner_cell).to_contain_text("#1 WINNER")
+        expect(winner_cell).to_contain_text("496.8")
+        expect(winner_cell).to_contain_text("Pred: 485.0")
+
+        # 3) Round N+1 baseline promotion indicator
+        promo = page.get_by_test_id("cdr-round-promotion-badge")
+        expect(promo).to_be_visible()
+        expect(promo).to_contain_text("#1 VERIFIED WINNER")
+        expect(promo).to_contain_text("cdr-01")
+        expect(promo).to_contain_text("Promoted to Round 3 Baseline")
+
+        # 4) Mode toggle works cleanly (Predicted -> Actual -> Split)
+        page.get_by_test_id("cdr-heatmap-mode-predicted").click()
+        expect(winner_cell).to_contain_text("485.0")
+        page.get_by_test_id("cdr-heatmap-mode-actual").click()
+        expect(winner_cell).to_contain_text("496.8")
+        page.get_by_test_id("cdr-heatmap-mode-split").click()
+
+        assert not page_errors, page_errors
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_442_dynamic_model_catalog_and_registration(browser, cockpit_client, width, height):
+    """Issue #442: dynamic model & target discovery, UI GGUF registration, and zero-hardcode launch."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    posted_runs: list[dict] = []
+    registered_payloads: list[dict] = []
+
+    catalog_state = {
+        "schema": "factory.model-catalog/1",
+        "generated_at_iso": "2026-12-16T18:00:00Z",
+        "targets": [
+            {"target_profile": "bluezone-sm89", "label": "Bluezone sm_89 (2x RTX 4080 SUPER · 16 GiB/card)", "short_name": "BLUEZONE sm_89"},
+            {"target_profile": "spark-gb10", "label": "DGX Spark GB10 (Blackwell · 108 GiB unified)", "short_name": "SPARK GB10"},
+        ],
+        "models": [
+            {
+                "model_id": "model/granite-4.0-h-tiny",
+                "label": "IBM Granite-4.0-H-Tiny",
+                "architecture": "hybrid-moe",
+                "source": "pack_catalog",
+                "vram_gb": 4.2,
+                "compatible_targets": ["bluezone-sm89"],
+                "packs": [
+                    {"pack_id": "granite-q4-k-m", "label": "Granite Q4_K_M", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "vram_gb": 4.2, "verification_status": "local_gguf_verified", "staged_locally": True, "source": "local_gguf"},
+                ],
+            },
+        ],
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == "/api/factory/cockpit/models":
+            route.fulfill(json=catalog_state)
+        elif path == "/api/factory/cockpit/models/register" and route.request.method == "POST":
+            body = json.loads(route.request.post_data or "{}")
+            registered_payloads.append(body)
+            new_entry = {
+                "model_id": "model/lfm2.5-24b-a2b",
+                "pack_id": "lfm2.5-24b-a2b-q4_k_m",
+                "label": body.get("label") or "LiquidAI LFM2.5-24B-A2B",
+                "architecture": "hybrid-moe",
+                "quant": body.get("quant") or "Q4_K_M",
+                "vram_gb": 14.2,
+                "gguf_inspection": {"is_moe": True, "architecture": "hybrid-moe", "size_gb": 12.6, "groups": {"routed_moe_experts": 64, "dense_ffn": 0, "sensitive_core": 28, "other": 2}},
+            }
+            catalog_state["models"].insert(0, {
+                "model_id": new_entry["model_id"],
+                "label": new_entry["label"],
+                "architecture": "hybrid-moe",
+                "source": "registered_gguf",
+                "vram_gb": 14.2,
+                "compatible_targets": ["bluezone-sm89"],
+                "packs": [
+                    {"pack_id": new_entry["pack_id"], "label": new_entry["label"], "quant": new_entry["quant"], "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "vram_gb": 14.2, "verification_status": "local_gguf_verified", "staged_locally": True, "source": "registered_gguf"},
+                ],
+            })
+            route.fulfill(json={"ok": True, "entry": new_entry, "catalog": catalog_state})
+        elif path == RUNS and route.request.method == "POST":
+            body = json.loads(route.request.post_data or "{}")
+            posted_runs.append(body)
+            route.fulfill(json={
+                "schema": "factory.continuous-run/1", "campaign_id": "crun-442000abcdef",
+                "prompt": body.get("prompt", ""), "target_profile": body.get("target_profile", "bluezone-sm89"),
+                "model_id": body.get("model_id"), "pack_id": body.get("pack_id"),
+                "dimension_shape": body.get("dimension_shape", "4x2x4"), "iterations_k": 4,
+                "deliveries_per_run": 16, "total_deliveries_budget": 64, "carry_over_best": True,
+                "initial_parent_winner": None, "status": "running", "current_iteration": 1,
+                "completed_iterations": 0, "stop_after_current": False, "created_at": 100,
+                "created_at_iso": "2026-12-16T18:00:00Z", "updated_at": 120,
+                "updated_at_iso": "2026-12-16T18:00:05Z", "iterations": [{"iteration": 1, "status": "running", "note": ""}],
+            })
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        model_select = page.get_by_test_id("cdr-model-select")
+        expect(model_select).to_be_visible()
+        expect(model_select).to_contain_text("IBM Granite-4.0-H-Tiny")
+
+        # Register a new GGUF model via UI without code changes
+        page.get_by_test_id("cdr-register-model-toggle").click()
+        page.get_by_test_id("cdr-register-local-path-input").fill("/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf")
+        page.get_by_test_id("cdr-register-label-input").fill("LiquidAI LFM2.5-24B-A2B")
+        page.get_by_test_id("cdr-register-quant-input").fill("Q4_K_M")
+        page.get_by_test_id("cdr-register-model-submit").click()
+
+        status = page.get_by_test_id("cdr-register-model-status")
+        expect(status).to_be_visible()
+        expect(status).to_contain_text("LiquidAI LFM2.5-24B-A2B")
+        expect(status).to_contain_text("hybrid-moe")
+        expect(model_select).to_have_value("model/lfm2.5-24b-a2b")
+
+        # Start continuous run and confirm model_id + pack_id propagated dynamically
+        page.get_by_role("button", name=re.compile(r"Start Continuous Run", re.I)).first.click()
+        assert registered_payloads and registered_payloads[-1]["local_path"].endswith("LFM2.5-24B-A2B-Q4_K_M.gguf")
+        assert posted_runs and posted_runs[-1]["model_id"] == "model/lfm2.5-24b-a2b"
+        assert posted_runs[-1]["pack_id"] == "lfm2.5-24b-a2b-q4_k_m"
+        assert not page_errors, page_errors
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_448_cdr_truthfulness_funnel_and_launcher_ux(browser, cockpit_client, width, height):
+    """Issue #448: #Patches, 1st/2nd/3rd Filter, Live vs Historical separation, and Delivery Size (N) UX."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    hist_id = "run5-49-evolver"
+    live_id = "cdr-wave2-lfm25-closedloop"
+
+    def _cand(cid, c, d, r, tok, sx):
+        return {
+            "id": cid, "quant": d, "source": "lab_report", "gpu": None,
+            "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+            "stack": {"C": c, "D": d, "R": r},
+            "decode_tok_s": tok, "ttft_ms": 60.0, "vram_peak_mib": 3200.0, "speedup_x": sx,
+            "ci95": None, "comparison_baseline": "stock-q4km", "comparison_text": f"{sx:.2f}x",
+            "control": False, "evaluated": True, "parity": True, "stage1": True,
+            "eligible": True, "is_pareto": True,
+        }
+
+    upstream["cdr_waves"] = {
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "source": "wave_receipt"},
+        "waves": [
+            {
+                "wave_id": hist_id, "status": "completed", "label": "run5-49-evolver (Historical)",
+                "objective": "Historical Granite run", "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+                "dimension_shape": "4 × 2 × 2", "parent_winner": None, "disjoint": True, "tlc_passed": True,
+                "updated_at": 1796800000, "updated_at_iso": "2026-12-14T12:00:00Z", "files": [],
+                "stock_baseline_decode": 298.6, "best_candidate_id": "hist-01", "best_quant": "Q4_K_M",
+                "best_decode_tok_s": 440.0, "best_speedup_x": 1.47, "best_vram_mib": 3200.0,
+                "evaluated_count": 1, "total_candidates": 1, "pruned_count": 0, "pruned_decisions": [],
+                "candidates": [_cand("hist-01", "c-old", "Q4_K_M", "eager", 440.0, 1.47)],
+            },
+            {
+                "wave_id": live_id, "status": "running", "label": "cdr-wave2-lfm25-closedloop",
+                "objective": "Live LFM2.5 closed-loop CDR wave", "target_profile": "bluezone-sm89", "model": "LFM2.5-24B-A2B",
+                "dimension_shape": "4 × 4 × 4", "parent_winner": None, "disjoint": True, "tlc_passed": True,
+                "updated_at": 1796950000, "updated_at_iso": "2026-12-16T18:00:00Z", "files": ["cdr-filter-report.json"],
+                "stock_baseline_decode": 298.6, "best_candidate_id": "cdr-01", "best_quant": "Q4_K_M",
+                "best_decode_tok_s": 512.4, "best_speedup_x": 1.716, "best_vram_mib": 14100.0,
+                "evaluated_count": 2, "total_candidates": 2, "pruned_count": 12, "pruned_decisions": [],
+                "candidates": [_cand("cdr-01", "c-gemv-v2", "Q4_K_M", "cuda_graph", 512.4, 1.716)],
+            },
+        ],
+        "carryover_progression": [],
+    }
+
+    def _cdr_payload(wid, status):
+        return {
+            "schema": "cdr_filter_report.v1", "source": "cdr_report", "wave_id": wid,
+            "target_profile": "bluezone-sm89", "status": status, "deliveries_budget": 16,
+            "dimension_shape": "4 × 4 × 4", "disjoint_globs_verified": True,
+            "slots": [
+                {"dimension": "C", "slot_id": "C_compute", "option_count": 4, "options": ["stock", "c-gemv-v2", "c-mmq-v1", "c-fused"]},
+                {"dimension": "D", "slot_id": "D_data", "option_count": 2, "options": ["stock", "q3k-hybrid"]},
+                {"dimension": "R", "slot_id": "R_runtime", "option_count": 2, "options": ["stock", "cuda_graph"]},
+            ],
+            "funnel": {
+                "patch_count": 5, "raw_total": 64, "rejected_traits": 16, "after_traits": 48,
+                "rejected_ledger": 12, "rejected_memory": 4, "after_ledger": 32,
+                "rejected_scorer": 16, "selected_top_k": 16, "unique_source_builds": 4, "rejection_samples": [],
+            },
+            "matrix": [
+                {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "q3k-hybrid", "R_runtime": "cuda_graph"}, "predicted_tok_s": 502.0, "actual_tok_s": 512.4, "parity": True, "status": "measured"},
+            ],
+            "effectiveness": {
+                "measured_count": 1, "spearman_rho": 0.99, "mae_tok_s": 10.4, "top_3_hit": True,
+                "unique_builds": 4, "delivered_combos": 16, "compile_dedup_ratio": 4.0, "filtered_out_combos": 48,
+                "winner_combo_id": "cdr-01", "winner_actual_tok_s": 512.4,
+            },
+        }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == f"/api/factory/cockpit/waves/{live_id}/cdr":
+            route.fulfill(json=_cdr_payload(live_id, "running"))
+        elif path == f"/api/factory/cockpit/waves/{hist_id}/cdr":
+            route.fulfill(json=_cdr_payload(hist_id, "completed"))
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=benchmark", wait_until="domcontentloaded")
+        # 1) Live wave selected by default & clearly badged as LIVE WAVE
+        expect(page.get_by_test_id("cdr-wave-freshness-badge")).to_contain_text("LIVE WAVE")
+        expect(page.get_by_test_id("cdr-funnel-patches-count")).to_have_text("5")
+        expect(page.get_by_test_id("cdr-funnel-raw-count")).to_have_text("64")
+        expect(page.get_by_test_id("cdr-funnel-traits-count")).to_have_text("48")
+        expect(page.get_by_test_id("cdr-funnel-ledger-count")).to_have_text("32")
+        expect(page.get_by_test_id("cdr-funnel-topk-count")).to_contain_text("16 / 16")
+        expect(page.get_by_test_id("cdr-inspector-explainer")).to_contain_text("1st Filter")
+
+        # 2) Switching to historical wave unmistakably surfaces HISTORICAL WAVE badge & separation banner
+        page.get_by_test_id("cdr-inspector-wave-select").select_option(hist_id)
+        expect(page.get_by_test_id("cdr-wave-freshness-badge")).to_contain_text("HISTORICAL WAVE")
+        expect(page.get_by_test_id("cdr-historical-separation-banner")).to_contain_text(hist_id)
+
+        # 3) Launcher Delivery Size (N) explainer visible & Advanced Overrides collapsed by default
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_be_visible()
+        expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_contain_text("1st Filter")
+        expect(page.get_by_test_id("cdr-pack-select")).to_have_count(0)
+        expect(page.get_by_test_id("cdr-weight-quant-select")).not_to_be_visible()
+        expect(page.get_by_test_id("cdr-prompt-scope-hint")).to_be_visible()
+        # Expand Advanced Overrides -> Starting point populated with Bluezone winners & conflict warning works
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
+        expect(page.get_by_test_id("cdr-weight-quant-select")).to_be_visible()
+        expect(page.get_by_test_id("factory-runs-wave-intake-starting-point")).to_contain_text(hist_id)
+        page.get_by_test_id("factory-runs-wave-intake-prompt").fill("Keep weights at Q4_K_M and exact greedy parity.")
+        page.get_by_test_id("cdr-weight-quant-select").select_option("Q2_K")
+        expect(page.get_by_test_id("cdr-override-conflict-warning")).to_be_visible()
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_453_truthful_taskgraph_contract_and_human_labels(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    upstream["loops"]["factory"]["active_graph"] = {
+        "source": "planner_handoff",
+        "plan_id": "gui-wave-crun-04db60dd2349-iter1-batch2-plan-20261216T102416Z-ea5af8",
+        "task_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "intent_run_id": "intent-20261216T102000Z-abc123",
+        "schema": "factory.taskgraph/1",
+        "tlc_verified": True,
+        "node_count": 3,
+        "nodes": [
+            {"node_id": "inspect_engine", "kind": "inspect", "title": "Inventory llama.cpp checkout", "state": "done", "depends_on": []},
+            {"node_id": "integrate_moe", "kind": "integrate", "title": "Fuse MoE expert GEMV", "state": "proposed", "depends_on": ["inspect_engine"]},
+            {"node_id": "deliver_1", "kind": "deliver", "title": "Deliver sealed candidate", "state": "proposed", "depends_on": ["integrate_moe"]},
+        ],
+    }
+    upstream["loops"]["factory"]["active_contract"] = {
+        "source": "planner_handoff",
+        "intent_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "task_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "wave_id": None,
+        "filename": "task_input.yaml",
+        "schema": "intent.contract/2",
+        "content": "schema: intent.contract/2\ncontract: {id: gui-wave-crun-04db60dd2349-iter1-batch2, state: accepted}\n",
+        "files": [
+            {"name": "task_input.yaml", "role": "intent.contract/2", "size_bytes": 2048},
+            {"name": "graph.json", "role": "factory.taskgraph/1", "size_bytes": 4096},
+        ],
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=summary", wait_until="domcontentloaded")
+        expect(page.get_by_test_id("factory-runs-compiled-taskgraph-svg")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-inspect_engine")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-integrate_moe")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-deliver_1")).to_be_visible()
+        expect(page.get_by_test_id("summary-planner-play-btn")).to_have_count(0)
+        expect(page.locator("body")).not_to_contain_text(re.compile("prepare_env|pack_weights|Play Orchestration|PlannerDemoPlayer"))
+
+        page.get_by_role("button", name="2. Planner (TaskGraph)").click()
+        expect(page.get_by_test_id("planner-orchestration-play-btn")).to_have_count(0)
+        expect(page.get_by_test_id("factory-runs-planner-topology-live")).to_contain_text("3 nodes")
+        page.get_by_test_id("taskgraph-node-integrate_moe").click()
+        expect(page.get_by_test_id("taskgraph-node-inspector")).to_contain_text("Fuse MoE expert GEMV")
+        expect(page.get_by_test_id("cockpit-factory-planner")).to_contain_text("Iter 1 · Batch 2")
+
+        page.get_by_role("button", name="1. Intent (Contract)").click()
+        expect(page.get_by_test_id("factory-intent-contract-preview")).to_contain_text("gui-wave-crun-04db60dd2349-iter1-batch2")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).to_contain_text("task_input.yaml")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).not_to_contain_text("spark-target-spec.md")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).not_to_contain_text("bluezone-sm89-target-spec.md")
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_459_clean_checkout_all_tabs_zero_errors(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors, bad_responses, track_b_hits = [], [], [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    empty_snap = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    empty_snap["cdr_waves"] = {"waves": [], "carryover_progression": [], "active_profile": None}
+    empty_snap["live_benchmark"]["series"] = []
+    empty_snap["deliveries"] = []
+    empty_snap["loops"]["factory"]["intents"] = []
+    empty_snap["loops"]["factory"]["plans"] = []
+    empty_snap["loops"]["factory"]["scheduler_runs"] = []
+    empty_snap["loops"]["factory"]["active_graph"] = None
+    empty_snap["loops"]["factory"]["active_contract"] = None
+    empty_snap["continuous_runs"] = {
+        "active_campaign_id": None,
+        "blocker": {"code": "reviewer_model_missing", "message": "Set FACTORY_REVIEW_MODEL (gpt-6.2-sol on Bluezone)."},
+        "campaigns": [],
+    }
+
+    def serve(route):
+        url = route.request.url
+        path = urlsplit(url).path
+        if url.startswith(OFFLINE_TRACK_B):
+            track_b_hits.append(url)
+            route.abort("connectionrefused")
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=empty_snap)
+            return
+        response = cockpit_client.get(path)
+        if response.status_code >= 400:
+            bad_responses.append((response.status_code, path))
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit", wait_until="domcontentloaded")
+        for nav_id in ("cockpit-nav-overview", "cockpit-nav-benchmark", "cockpit-nav-factory", "cockpit-nav-lab", "cockpit-nav-cc_factory"):
+            page.get_by_test_id(nav_id).click()
+            assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), nav_id
+
+        page.get_by_test_id("cockpit-nav-factory").click()
+        expect(page.get_by_test_id("factory-runs-planner-topology-empty")).to_be_visible()
+        page.get_by_role("button", name="1. Intent (Contract)").click()
+        expect(page.get_by_role("combobox", name="Target Profile", exact=True)).to_have_value("bluezone-sm89")
+        expect(page.get_by_test_id("factory-runs-launch-blocker")).to_contain_text("FACTORY_REVIEW_MODEL")
+        expect(page.get_by_test_id("factory-runs-continuous-run-submit")).to_be_disabled()
+        expect(page.get_by_test_id("factory-intent-contract-empty")).to_be_visible()
+        expect(page.get_by_test_id("factory-intent-files-empty")).to_be_visible()
+        page.get_by_role("button", name="2. Planner (TaskGraph)").click()
+        expect(page.get_by_test_id("factory-runs-planner-topology-empty")).to_be_visible()
+        page.get_by_role("button", name="3. Scheduler (Build & Seal)").click()
+        expect(page.get_by_test_id("cockpit-factory-scheduler")).to_be_visible()
+
+        assert not track_b_hits, f"Unexpected Track B polling outside track_b tab: {track_b_hits}"
+        assert not bad_responses, bad_responses
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    saved_calls = []
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/models":
+            # Deliberately put 350m BEFORE Granite-4.0-H-Tiny to prove UI + sorting fixes default selection
+            route.fulfill(json={
+                "schema": "factory.model-catalog/1",
+                "targets": [{"target_profile": "bluezone-sm89", "label": "Bluezone sm_89"}],
+                "models": [
+                    {
+                        "model_id": "model/granite-4.0-h-350m",
+                        "label": "Granite 4.0 H 350m",
+                        "architecture": "hybrid",
+                        "source": "local_gguf",
+                        "compatible_targets": ["bluezone-sm89"],
+                        "packs": [{"pack_id": "granite-350m", "label": "granite-350m.gguf", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "size_gb": 0.21, "vram_gb": 0.23, "staged_locally": True, "source": "local_gguf"}],
+                    },
+                    {
+                        "model_id": "model/granite-4.0-h-tiny",
+                        "label": "IBM Granite-4.0-H-Tiny",
+                        "architecture": "hybrid-moe",
+                        "source": "pack_catalog",
+                        "compatible_targets": ["bluezone-sm89"],
+                        "packs": [{"pack_id": "granite-tiny-q4", "label": "granite-tiny.gguf", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "size_gb": 4.05, "vram_gb": 4.53, "staged_locally": True, "source": "local_gguf"}],
+                    },
+                ],
+            })
+            return
+        if path == "/api/factory/cockpit/remote-lab/config" and req.method == "GET":
+            route.fulfill(json={"lab_url": "http://100.95.174.50:19225", "has_token": False, "model_endpoint": "", "review_model": ""})
+            return
+        if path == "/api/factory/cockpit/remote-lab/test" and req.method == "POST":
+            body = req.post_data_json or {}
+            url_val = str(body.get("lab_url") or "")
+            tok_val = str(body.get("token") or "")
+            if "19999" in url_val:
+                route.fulfill(json={"ok": False, "reachable": False, "auth_ok": False, "status": "unreachable", "error": "Connection refused by 127.0.0.1:19999. Verify Lab Manager / Mailbox is running on that port."})
+            elif tok_val == "bad-token":
+                route.fulfill(json={"ok": False, "reachable": True, "auth_ok": False, "status": "auth_failed", "http_status": 401, "error": "Authentication rejected (HTTP 401). Verify your Lab Bearer token and try again."})
+            else:
+                route.fulfill(json={"ok": True, "reachable": True, "auth_ok": True, "status": "connected", "summary": "Connected · 2x RTX 4080 SUPER (sm_89)", "targets_count": 1, "latency_ms": 14.2})
+            return
+        if path == "/api/factory/cockpit/remote-lab/config" and req.method == "POST":
+            saved_calls.append(req.post_data_json)
+            route.fulfill(json={"ok": True, "config": {"lab_url": (req.post_data_json or {}).get("lab_url", ""), "has_token": True, "model_endpoint": "", "review_model": ""}})
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Default model dropdown selects IBM Granite-4.0-H-Tiny (never 350m draft)
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        model_select = page.get_by_test_id("cdr-model-select")
+        expect(model_select).to_have_value("model/granite-4.0-h-tiny")
+
+        # 2) Connect Lab modal: unreachable Lab failure-bait -> human-readable error, 0 console errors
+        page.get_by_test_id("cockpit-connect-lab-btn").click()
+        expect(page.get_by_test_id("connect-lab-modal")).to_be_visible()
+        page.get_by_test_id("connect-lab-url-input").fill("http://127.0.0.1:19999")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        banner = page.get_by_test_id("connect-lab-status-banner")
+        expect(banner).to_contain_text("Connection refused")
+        expect(banner).not_to_contain_text("Unclassified")
+
+        # 3) Bad token failure-bait -> clear HTTP 401 auth error, 0 console errors
+        page.get_by_test_id("connect-lab-url-input").fill("http://100.95.174.50:19225")
+        page.get_by_test_id("connect-lab-token-input").fill("bad-token")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        expect(banner).to_contain_text("Authentication rejected")
+
+        # 4) Healthy connection -> Connected · 2x RTX 4080 SUPER + Save & Connect succeeds
+        page.get_by_test_id("connect-lab-token-input").fill("valid-token")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        expect(banner).to_contain_text("Connected · 2x RTX 4080 SUPER")
+        page.get_by_test_id("connect-lab-save-btn").click()
+        expect(page.get_by_test_id("connect-lab-modal")).to_have_count(0)
+        assert len(saved_calls) == 1
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    upstream["cdr_waves"] = {
+        "waves": [
+            {
+                "wave_id": "wave-simple-1",
+                "label": "Granite Verified",
+                "objective": "Speed up Granite",
+                "dimension_shape": "4x1x2",
+                "target_profile": "bluezone-sm89",
+                "model": "IBM Granite-4.0-H-Tiny",
+                "parent_winner": None,
+                "disjoint": True,
+                "tlc_passed": True,
+                "updated_at": 1797450000,
+                "updated_at_iso": "2026-12-16T12:00:00Z",
+                "files": [],
+                "stock_baseline_decode": 298.6,
+                "best_candidate_id": "cand-win",
+                "best_quant": "Q2_K",
+                "best_decode_tok_s": 586.0,
+                "best_speedup_x": 1.96,
+                "best_vram_mib": 3200,
+                "evaluated_count": 8,
+                "total_candidates": 8,
+                "pruned_count": 0,
+                "candidates": [{"id": "cand-win", "quant": "Q2_K", "control": False, "evaluated": True, "decode_tok_s": 586.0, "ttft_ms": 42.0, "vram_peak_mib": 3200, "speedup_x": 1.96, "ci95": None, "comparison_baseline": None, "comparison_text": "", "parity": True, "stage1": True, "eligible": True, "is_pareto": True, "stack": {"C": "", "D": "", "R": ""}, "source": "lab"}],
+                "pruned_decisions": [],
+            }
+        ],
+        "carryover_progression": [],
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "IBM Granite-4.0-H-Tiny", "source": "cdr_waves"},
+    }
+    upstream["continuous_runs"] = {"active_campaign_id": None, "campaigns": []}
+    submissions = []
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+            return
+        if path == "/api/factory/cockpit/models":
+            route.fulfill(json={
+                "schema": "factory.model-catalog/1",
+                "targets": [{"target_profile": "bluezone-sm89", "label": "Bluezone sm_89"}],
+                "models": [
+                    {"model_id": "model/granite-4.0-h-tiny", "label": "IBM Granite-4.0-H-Tiny", "architecture": "hybrid-moe", "source": "pack_catalog", "compatible_targets": ["bluezone-sm89"], "packs": []},
+                    {"model_id": "model/lfm2.5-24b-a2b", "label": "LFM2.5-24B-A2B", "architecture": "hybrid-moe", "source": "pack_catalog", "compatible_targets": ["bluezone-sm89"], "packs": []},
+                ],
+            })
+            return
+        if path == "/api/factory/cockpit/continuous-runs" and req.method == "POST":
+            body = req.post_data_json or {}
+            submissions.append(body)
+            camp = {
+                "schema": "factory.continuous-run/1",
+                "campaign_id": "crun-simple-477",
+                "prompt": body.get("prompt", ""),
+                "target_profile": body.get("target_profile", "bluezone-sm89"),
+                "dimension_shape": body.get("dimension_shape", {"C": 4, "D": 1, "R": 2}),
+                "iterations_k": body.get("iterations_k", 1),
+                "deliveries_per_run": body.get("deliveries_per_run", 8),
+                "total_deliveries_budget": 8,
+                "carry_over_best": True,
+                "initial_parent_winner": None,
+                "status": "running",
+                "phase": "Planner",
+                "current_iteration": 1,
+                "completed_iterations": 0,
+                "stop_after_current": False,
+                "created_at": 1797450000,
+                "created_at_iso": "2026-12-16T12:00:00Z",
+                "updated_at": 1797450001,
+                "updated_at_iso": "2026-12-16T12:00:01Z",
+                "iterations": [],
+            }
+            upstream["continuous_runs"] = {"active_campaign_id": camp["campaign_id"], "campaigns": [camp]}
+            route.fulfill(json=camp)
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Default landing route '/' opens Simple Mode (Optimize My Model) directly (#478)
+        page.goto(OFFLINE_ORIGIN, wait_until="domcontentloaded")
+        expect(page.get_by_test_id("optimize-my-model-view")).to_be_visible()
+        # Verify 1-click round-trip to Dev Cockpit and back to Simple Mode
+        page.get_by_test_id("optimize-open-dev-cockpit").click()
+        expect(page.get_by_test_id("unified-cockpit-shell")).to_be_visible()
+        page.get_by_test_id("cockpit-simple-mode-btn").click()
+        expect(page.get_by_test_id("optimize-my-model-view")).to_be_visible()
+        expect(page.get_by_test_id("optimize-model-select")).to_have_value("model/granite-4.0-h-tiny")
+        expect(page.get_by_test_id("optimize-target-select")).to_have_value("bluezone-sm89")
+        # Zero C/D/R jargon or mock SVGs
+        body_text = page.locator("body").inner_text()
+        assert "prepare_env" not in body_text and "C × D × R" not in body_text
+
+        # 2) Chat-driven Intent Compiler clarification on conflicting quants -> 1-click resolve
+        page.get_by_test_id("optimize-chat-input").fill("Speed up Granite with Q4_K_M and Q2_K on Bluezone")
+        page.get_by_test_id("optimize-chat-send-btn").click()
+        expect(page.get_by_test_id("optimize-clarification-choices")).to_be_visible()
+        page.get_by_test_id("optimize-clarification-choices").locator("button").first.click()
+
+        # 3) Verified Before vs After results card (Step 3)
+        expect(page.get_by_test_id("optimize-before-toks")).to_contain_text("298.6")
+        expect(page.get_by_test_id("optimize-after-toks")).to_contain_text("586.0")
+        expect(page.get_by_test_id("optimize-speedup-x")).to_contain_text("1.96×")
+        expect(page.get_by_test_id("optimize-parity-badge")).to_contain_text("Parity Verified")
+
+        # 4) Start Optimization button has visible non-transparent background (--ck-l2 theme token resolved) & submits run
+        start_btn = page.get_by_test_id("optimize-start-btn")
+        start_bg = start_btn.evaluate("el => getComputedStyle(el).backgroundColor")
+        assert start_bg not in ("rgba(0, 0, 0, 0)", "transparent", "rgb(255, 255, 255)"), f"Start Optimization button invisible: {start_bg}"
+        start_btn.click()
+        expect(page.get_by_test_id("optimize-launch-status")).to_be_visible()
+        expect(page.get_by_test_id("optimize-progress-badge")).to_contain_text("Designing Optimizations")
+        assert len(submissions) == 1 and submissions[0]["model_id"] == "model/granite-4.0-h-tiny"
+
+        # 5) Open Developer Cockpit link navigates cleanly back to Dev Cockpit
+        page.get_by_test_id("optimize-open-dev-cockpit").click()
+        expect(page.get_by_test_id("cockpit-nav-overview")).to_be_visible()
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
         context.close()

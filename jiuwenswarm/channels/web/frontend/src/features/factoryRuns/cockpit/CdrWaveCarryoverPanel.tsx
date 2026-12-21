@@ -1,6 +1,17 @@
 import { useMemo, useState } from 'react';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
-import { clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+import { candidateDecodeLabel, clientTtftValue, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+
+const screenLabels: Record<string, string> = {
+  duplicate_runtime: 'Duplicate configuration',
+  screen_failed: 'Screen mismatch',
+  screen_error: 'Screen incomplete',
+  screened_out: 'Outside shortlist',
+  tier1_only: 'Tier 1 passed · outside Top 4',
+  quality_pending: 'Quality check pending',
+  certified: 'Screen passed',
+  validation_failed: 'Screen passed',
+};
 
 interface CdrWaveCarryoverPanelProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -100,11 +111,12 @@ export function CdrWaveCarryoverPanel({
                 type="button"
                 className={`ck-sub-btn ${activeWave?.wave_id === w.wave_id ? 'on-l1' : ''}`}
                 style={{ fontSize: 10.5, padding: '3px 9px' }}
+                title={`Wave ID: ${w.wave_id}`}
                 onClick={() => setSelectedWaveId(w.wave_id)}
                 data-testid="factory-runs-carryover-select-wave"
                 data-variant={w.wave_id}
               >
-                {w.label}
+                {formatHumanWaveLabel(w)}
               </button>
             ))}
             {onJumpToIntake && activeWave?.best_candidate_id && (
@@ -264,6 +276,13 @@ export function CdrWaveCarryoverPanel({
               <span>
                 Wave Detail: <strong>{activeWave.label}</strong>
               </span>
+              <span
+                className={`ck-pill ${activeWave.status === 'running' ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
+                style={{ fontSize: 9.8, fontWeight: 700 }}
+                data-testid="wave-freshness-badge"
+              >
+                {activeWave.status === 'running' ? '● LIVE RUN' : 'HISTORICAL'}
+              </span>
               {activeWave.status === 'failed' && (
                 <span className="ck-pill ck-pill-danger" data-testid="factory-runs-wave-status" data-variant="failed">
                   Failed · retained evidence
@@ -370,11 +389,7 @@ export function CdrWaveCarryoverPanel({
                         <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
-                        {c.decode_tok_s !== null
-                          ? `${c.decode_tok_s.toFixed(1)} tok/s`
-                          : c.tier1_decode_tok_s !== undefined
-                            ? `${c.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`
-                            : c.evaluated ? 'Unavailable' : 'Planned'}
+                        {candidateDecodeLabel(c)}
                       </td>
                       <td style={{ minWidth: 210 }}>
                         {c.stock_comparison && c.speedup_x !== null ? (
@@ -432,6 +447,14 @@ export function CdrWaveCarryoverPanel({
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {c.screen_status && screenLabels[c.screen_status] && (
+                            <span
+                              className={`ck-pill ${c.screen_ok === false || c.screen_status === 'screen_error' ? 'ck-pill-danger' : 'ck-pill-muted'}`}
+                              style={{ fontSize: 9.2 }}
+                            >
+                              {screenLabels[c.screen_status]}
+                            </span>
+                          )}
                           <span
                             className={`ck-pill ${
                               c.stage1 === true ? 'ck-pill-l2' : c.stage1 === false ? 'ck-pill-danger' : 'ck-pill-muted'

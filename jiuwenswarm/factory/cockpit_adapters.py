@@ -40,13 +40,15 @@ from .cockpit_schema import (
     parse_timestamp,
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
-from .lab_manager import LabManager, package_run_id
+from .lab_manager import PAIRED_VERIFICATION_EXTENSION, LabManager, package_run_id, paired_stock_arm
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
 
 SAFE_REF_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$')
 SAFE_EXPORT_ID = re.compile(r'^custody-[a-f0-9]{16,32}$')
+RSI_READ_HOP_HEADER = 'X-Factory-RSI-Read'
+RSI_STATUS_PATH = '/api/factory/cockpit/rsi/status'
 RSI_RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 SAFE_WAVE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|html|txt)$', re.IGNORECASE)
@@ -105,6 +107,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
     body: dict[str, Any] | None = None,
     timeout: float = 4.0,
+    max_bytes: int | None = None,
 ) -> tuple[int, Any]:
     """Minimal stdlib HTTP(S) JSON client with strict timeout and zero shell calls."""
     parsed = urlsplit(base_url.rstrip('/'))
@@ -125,7 +128,9 @@ def _http_json(
     try:
         conn.request(method, full_path, body=payload_bytes, headers=req_headers)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ValueError('HTTP JSON response exceeds the size limit')
         status = int(resp.status)
     finally:
         conn.close()
@@ -136,6 +141,41 @@ def _http_json(
         return status, json.loads(raw.decode('utf-8', errors='replace'))
     except ValueError:
         return status, {'raw': raw.decode('utf-8', errors='replace')[:1000]}
+
+
+def _managed_engine(package, report):
+    """Bind managed engine identity to the measured contract in Factory custody."""
+    contract = package.get('contract') or {}
+    doc = contract.get('document') or {}
+    experiment = (doc.get('extensions') or {}).get('factory.engine-experiment')
+    if (not isinstance(experiment, dict) or not report.get('contract_sha256')
+            or report['contract_sha256'] != contract.get('sha256')
+            or report.get('package_id') != package.get('package_id')
+            or report.get('release_digest') != (package.get('release') or {}).get('digest')):
+        return None
+    sha = experiment.get('executable_sha256')
+    if isinstance(sha, str) and len(sha) == 64 and all(ch in '0123456789abcdef' for ch in sha):
+        return sha
+    return None
+
+
+def _cockpit_report(store, task_id, rid, observation, package):
+    """Bind the list and detail views to the same Manager receipt and sealed package."""
+    report = observation['values']
+    if (observation['obs_id'] != rid + ':report' or package.get('package_id') != report['package_id']
+            or (package.get('origin') or {}).get('task_id') != task_id):
+        raise ValueError('Stored report does not belong to this delivery')
+    received, envelope = lab_report_custody.read_received_report(
+        store, task_id, rid, observation, pin_envelope=bool(_managed_engine(package, report)),
+    )
+    body = envelope['body']
+    # Legacy packages may predate the task ID recorded by Lab. Always check
+    # request and package IDs, and compare the task ID whenever it was sealed.
+    if ('lab_task_id' in body and not report.get('v2_request_id')
+            and 'lab_task_id' not in (package.get('lab_task') or {})):
+        body = {k: v for k, v in body.items() if k != 'lab_task_id'}
+    lab_mailbox.check_report_destination(rid, package, body)
+    return received, envelope
 
 
 def _source_candidate(package):
@@ -149,6 +189,31 @@ def _source_candidate(package):
             if isinstance(identity, dict) and isinstance(identity.get('head_tree'), str) and identity['head_tree']:
                 trees.add(identity['head_tree'])
     return trees.pop() if len(trees) == 1 else None
+
+
+def _paired_benchmark_scope(package, report):
+    """Bind the paired runner's warm request and candidate to the sealed delivery."""
+    wrapper = engineering_report._object(package.get('contract'))
+    contract = engineering_report._object(wrapper.get('document'))
+    extension = engineering_report._object(contract.get('extensions')).get(PAIRED_VERIFICATION_EXTENSION)
+    if not report or not isinstance(extension, dict) or 'baseline_image_id' not in extension:
+        return {}
+    try:
+        task, subjects = package['lab_task'], package['subjects']
+        candidate, = (arm['id'] for arm in contract['arms'] if arm['role'] == 'candidate')
+        subject = subjects[task['arms'][candidate]['subject']]
+        engine = package['release']['document']['engine']
+        workload = contract['workload']
+        fresh, warm = workload['requests']
+        if (report['contract']['sha256'] == wrapper['sha256'] and candidate
+                and paired_stock_arm(contract, task, subjects)
+                and subject['kind'] == 'container_image' and subject['identity']['id']
+                and subject['identity']['id'] in (engine['config']['digest'], engine.get('manifest', {}).get('digest'))
+                and workload['tool'] == 'llama-server' and fresh['id'] != warm['id']):
+            return {'paired_candidate_arm': candidate, 'benchmark_workload': 'llama-server:' + warm['id']}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {'measurement_status': 'unavailable'}
 
 
 def _bound_terminal_state(request_id, receipt, terminal):
@@ -310,6 +375,11 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         unified = str(row.get('unified_metric') or '').strip()
         if unified in safe_unified_terms and (arm_l in candidate_arms or not arm_l or unified not in metrics):
             metrics[unified] = val
+    # Workload rows are evidence for an aggregate, not replacements for it.
+    for item in observations:
+        if (item.get('test_id') == 'aggregate' and item.get('arm') in candidate_arms
+                and item.get('measurement_status') == 'measured' and item.get('value') is not None):
+            metrics[item['metric']] = metrics[f"{item['arm']}:{item['metric']}"] = item['value']
     if observations:
         metrics['benchmark_observations'] = observations
         metrics['benchmark_legacy_metrics'] = legacy_metrics
@@ -396,6 +466,10 @@ def _last_evidence_rejection(store: Store, task_id: str) -> dict[str, Any] | Non
     return dict(observed_at=observed_at, node_id=node, output=output, unlinked_ids=visible, stale_ids=expired,
                 parent_observations={ref: parents[ref] for ref in visible if safe_id(parents.get(ref))},
                 omitted_count=len(unlinked) + len(stale) - len(visible) - len(expired))
+
+
+def _is_cc_factory_run(run_id: str, task_id: str) -> bool:
+    return run_id.partition(':')[0] == '.cc-factory' or task_id.startswith('ccingest-')
 
 
 class FactoryLoopAdapter:
@@ -494,17 +568,31 @@ class FactoryLoopAdapter:
             if not tid:
                 continue
             run_id = f'{folder.name}:{tid}'
-            is_active = bool(recently_active and idx == 0)
+            is_active = recently_active and idx == 0 and not _is_cc_factory_run(run_id, tid)
             if is_active:
                 active_count += 1
             created_ts = parse_timestamp(row['created'])
+            raw_target = row['target']
+            parsed_target: Any = raw_target
+            if isinstance(raw_target, str):
+                stripped = raw_target.strip()
+                if stripped:
+                    try:
+                        parsed_target = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed_target = stripped.strip('"')
+                else:
+                    parsed_target = None
+            resolved_target = target_name(parsed_target)
+            if resolved_target == '{}':
+                resolved_target = None
             runs.append({
                 'run_id': run_id,
                 'task_id': tid,
                 'state': 'running' if is_active else 'completed',
                 'created_at': created_ts,
                 'created_at_iso': iso_utc(created_ts),
-                'target': str(row['target'] or '').strip('"'),
+                'target': resolved_target,
                 'objective': str(row['objective'] or '')[:180],
                 'revision': row['revision'],
                 'evidence_cursor': row['evidence_cursor'],
@@ -551,6 +639,12 @@ class FactoryLoopAdapter:
                 for node in (graph_doc or {}).get('nodes') or []:
                     if node.get('kind') == 'deliver' or str(node.get('node_id') or '').startswith('deliver'):
                         deliver_nodes.append(node)
+                if scheduler_run is not None and isinstance(graph_doc, dict):
+                    compact = self._compact_graph_nodes(graph_doc)
+                    if compact:
+                        scheduler_run['graph_nodes'] = compact
+                        scheduler_run['graph_schema'] = str(graph_doc.get('schema') or 'factory.taskgraph/1')
+                        scheduler_run['graph_node_count'] = len(graph_doc.get('nodes') or [])
             except Exception:  # noqa: BLE001
                 pass
 
@@ -600,7 +694,11 @@ class FactoryLoopAdapter:
                 candidate_id = None
                 delivery_run_id = run_id
                 terminal_state = None
+                sealed_engine = None
+                managed_engine = None
+                sealed_profile = None
                 terminal_entry = terminal_obs.get(rid)
+                sealed = {}
                 if package_id:
                     # The sealed package identifies the source patch even for a publication-only receipt.
                     try:
@@ -616,10 +714,25 @@ class FactoryLoopAdapter:
                         node_id = node_id or origin.get('node_id')
                         rel_digest = rel_digest or (sealed.get('release') or {}).get('digest')
                         candidate_id = _source_candidate(sealed)
+                        managed_engine = _managed_engine(sealed, rp)
+                        sealed_engine = managed_engine
+                        lab_task = sealed.get('lab_task') or {}
+                        v2 = (lab_task.get('extensions') or {}).get('factory.lab-package-v2') or {}
+                        if v2.get('engine_id') and v2['engine_id'] == rp.get('engine_id'):
+                            sealed_engine = v2['engine_id']
+                            sealed_profile = (lab_task.get('constraints') or {}).get('lab_profile') or v2.get('lab_profile')
                         terminal_state = _bound_terminal_state(rid, req_obs.get(rid), terminal_entry)
                 report_sha256 = rp.get('report_sha256')
                 stored_body: dict[str, Any] = {}
-                if rp:
+                if managed_engine or rp.get('v2_request_id'):
+                    try:
+                        received, env = _cockpit_report(store, task_id, rid, rp_entry, sealed)
+                    except (FactoryError, KeyError, OSError, TypeError, ValueError):
+                        continue
+                    rp = received['report']
+                    report_sha256 = received['report_sha256']
+                    stored_body = env['body']
+                elif rp:
                     try:
                         env_bytes = store.artifact_bytes(task_id, f'{rid}:report.json')
                         env = json.loads(env_bytes.decode('utf-8'))
@@ -638,6 +751,7 @@ class FactoryLoopAdapter:
                 rp_lab = merged_rp_doc.get('lab') if isinstance(merged_rp_doc.get('lab'), dict) else {}
                 rp_hw = merged_rp_doc.get('hardware')
                 rp_profile = rp_hw.get('profile') if isinstance(rp_hw, dict) else ((merged_rp_doc.get('setup') or {}).get('profile') if isinstance(merged_rp_doc.get('setup'), dict) else None)
+                rp_profile = rp_profile or sealed_profile
                 rp_target = merged_rp_doc.get('target_id') or rp_lab.get('name') or merged_rp_doc.get('accepted_by')
                 rp_hw_label = (
                     rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
@@ -660,6 +774,7 @@ class FactoryLoopAdapter:
                 stored_lab.append({
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'request_id': rid,
+                    'engine_id': sealed_engine,
                     'task_id': task_id,
                     'run_id': delivery_run_id,
                     'source_plan_id': meta.get('source_plan_id'),
@@ -742,27 +857,288 @@ class FactoryLoopAdapter:
 
     def find_store_for_request(self, request_id: str) -> tuple[Path, str] | None:
         """Locate the Factory home directory and task_id that owns a stored lab request/report."""
+        homes: dict[Path, set[str] | None] = {}
+        for _, folder, task_id, _ in self._iter_scheduler_homes():
+            homes.setdefault(folder.resolve(), set()).add(task_id)
+        for folder in self._resolved_extra_store_dirs():
+            homes[folder] = None  # All tasks in an explicitly configured external store.
         owner = None
-        for _rid, folder, task_id, _meta in self._iter_scheduler_homes():
-            if not (folder / 'factory.sqlite').is_file():
+        for folder, task_ids in homes.items():
+            database = folder / 'factory.sqlite'
+            if not database.is_file():
                 continue
-            store = Store(folder)
             try:
-                hit = store._db.execute(
-                    "SELECT 1 FROM observations WHERE task_id=? AND kind IN ('lab_request', 'lab_report') "
-                    """AND (json_extract("values", '$.request_id') = ? OR
-                            (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?))) LIMIT 1""",
-                    (task_id, request_id, f'{request_id}:report', f'{request_id}:request'),
-                ).fetchone()
-                if hit is not None:
-                    if owner is not None and owner != (folder, task_id):
-                        return None
-                    owner = folder, task_id
-            except Exception:  # noqa: BLE001
+                con = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
+                try:
+                    matches = con.execute(
+                        "SELECT DISTINCT task_id FROM observations WHERE kind IN ('lab_request', 'lab_report') "
+                        """AND (json_extract("values", '$.request_id') = ? OR
+                            (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?)))""",
+                        (request_id, f'{request_id}:report', f'{request_id}:request'),
+                    ).fetchall()
+                finally:
+                    con.close()
+            except sqlite3.Error:
                 continue
-            finally:
-                store.close()
+            for (task_id,) in matches:
+                if task_ids is not None and task_id not in task_ids:
+                    continue
+                if owner is not None:
+                    return None
+                owner = folder, task_id
         return owner
+
+    @staticmethod
+    def _compact_graph_nodes(graph_doc: Any, *, limit: int = 24) -> list[dict[str, Any]]:
+        if not isinstance(graph_doc, dict):
+            return []
+        raw_nodes = graph_doc.get('nodes')
+        if not isinstance(raw_nodes, list):
+            return []
+        nodes: list[dict[str, Any]] = []
+        for raw in raw_nodes[:limit]:
+            if not isinstance(raw, dict):
+                continue
+            node_id = str(raw.get('node_id') or raw.get('id') or '').strip()
+            if not node_id:
+                continue
+            deps = [
+                str(dep).strip()
+                for dep in (raw.get('depends_on') or [])
+                if str(dep).strip()
+            ][:12]
+            nodes.append({
+                'node_id': node_id,
+                'kind': str(raw.get('kind') or 'task').strip(),
+                'title': str(raw.get('title') or raw.get('node_contract') or node_id).strip()[:140],
+                'state': str(raw.get('state') or 'proposed').strip(),
+                'depends_on': deps,
+                'node_contract': str(raw.get('node_contract') or '').strip() or None,
+            })
+        return nodes
+
+    @staticmethod
+    def _classify_workspace_file_role(name: str) -> str:
+        low = name.lower()
+        if low.endswith(('contract.yaml', 'contract.json', 'task_input.yaml')):
+            return 'intent.contract/2'
+        if low.endswith('graph.json'):
+            return 'factory.taskgraph/1'
+        if low.endswith(('plan.json', 'selection.json', 'handoff.json')):
+            return 'planner_handoff'
+        if low.endswith('intent.json'):
+            return 'intent_envelope'
+        if low.endswith('leaderboard.json') or low.endswith('lab-report.json'):
+            return 'lab_evidence'
+        if low.endswith(('.html', '.md')):
+            return 'engineering_report'
+        if low.endswith('verification.json'):
+            return 'tlc_verification'
+        return 'workspace_artifact'
+
+    @classmethod
+    def _list_dir_files(cls, directory: Path, *, limit: int = 12, wave_id: str | None = None) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        try:
+            for item in sorted(directory.iterdir(), key=lambda p: p.name):
+                if item.name.startswith('.') or item.is_symlink() or not item.is_file():
+                    continue
+                try:
+                    size_bytes = item.stat().st_size
+                except OSError:
+                    size_bytes = None
+                entry: dict[str, Any] = {
+                    'name': item.name,
+                    'role': cls._classify_workspace_file_role(item.name),
+                    'size_bytes': size_bytes,
+                }
+                if wave_id:
+                    entry['wave_id'] = wave_id
+                entries.append(entry)
+                if len(entries) >= limit:
+                    break
+        except OSError:
+            return []
+        return entries
+
+    @staticmethod
+    def _read_bounded_text(path: Path, *, max_chars: int = 6000) -> str | None:
+        try:
+            if not path.is_file() or path.is_symlink():
+                return None
+            raw = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        if len(raw) > max_chars:
+            return raw[:max_chars].rstrip() + '\n# ... (truncated for preview)'
+        return raw
+
+    def _scan_latest_planner_handoff(self, store_dirs: list[Path]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Inspect newest real planner_handoff/<plan>/ directory across discovered stores."""
+        candidates: list[tuple[float, Path]] = []
+        for folder in store_dirs:
+            handoff_root = folder / 'planner_handoff'
+            if not handoff_root.is_dir() or handoff_root.is_symlink():
+                continue
+            try:
+                for child in handoff_root.iterdir():
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    graph_file = child / 'graph.json'
+                    if not graph_file.is_file() or graph_file.is_symlink():
+                        continue
+                    try:
+                        mtime = graph_file.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, child))
+            except OSError:
+                continue
+        if not candidates:
+            return None, None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for mtime, handoff_dir in candidates[:6]:
+            graph_doc = _read_json_file(handoff_dir / 'graph.json')
+            nodes = self._compact_graph_nodes(graph_doc)
+            if not nodes:
+                continue
+            verif = graph_doc.get('verification') if isinstance(graph_doc, dict) else None
+            tlc_verified = verif.get('passed') if isinstance(verif, dict) and isinstance(verif.get('passed'), bool) else None
+            plan_id = str((graph_doc or {}).get('planner_run_id') or (graph_doc or {}).get('graph_id') or handoff_dir.name)
+            task_id = str((graph_doc or {}).get('task_id') or handoff_dir.name)
+            intent_run_id = str((graph_doc or {}).get('intent_run_id') or '').strip() or None
+            active_graph: dict[str, Any] = {
+                'source': 'planner_handoff',
+                'plan_id': plan_id,
+                'task_id': task_id,
+                'intent_run_id': intent_run_id,
+                'schema': str((graph_doc or {}).get('schema') or 'factory.taskgraph/1'),
+                'tlc_verified': tlc_verified,
+                'node_count': len((graph_doc or {}).get('nodes') or []),
+                'nodes': nodes,
+                'updated_at': mtime or None,
+                'updated_at_iso': iso_utc(mtime) if mtime else None,
+            }
+            active_contract: dict[str, Any] | None = None
+            task_yaml = self._read_bounded_text(handoff_dir / 'task_input.yaml')
+            if task_yaml:
+                active_contract = {
+                    'source': 'planner_handoff',
+                    'intent_id': intent_run_id or task_id,
+                    'task_id': task_id,
+                    'wave_id': None,
+                    'filename': 'task_input.yaml',
+                    'schema': str((graph_doc or {}).get('contract_schema') or 'intent.contract/2'),
+                    'content': task_yaml,
+                    'files': self._list_dir_files(handoff_dir),
+                }
+            else:
+                contract_json = _read_json_file(handoff_dir / 'contract.json')
+                if isinstance(contract_json, dict):
+                    formatted = json.dumps(contract_json, indent=2)
+                    if len(formatted) > 6000:
+                        formatted = formatted[:6000].rstrip() + '\n... (truncated for preview)'
+                    active_contract = {
+                        'source': 'planner_handoff',
+                        'intent_id': intent_run_id or task_id,
+                        'task_id': task_id,
+                        'wave_id': None,
+                        'filename': 'contract.json',
+                        'schema': str(contract_json.get('schema') or 'intent.contract/2'),
+                        'content': formatted,
+                        'files': self._list_dir_files(handoff_dir),
+                    }
+            return active_graph, active_contract
+        return None, None
+
+    def _enrich_studio_runs(self, intents: list[dict[str, Any]], plans: list[dict[str, Any]]) -> None:
+        intent_root = getattr(self.intent_service, 'root', None) if self.intent_service is not None else None
+        if isinstance(intent_root, Path) and intent_root.is_dir():
+            for row in intents[:5]:
+                iid = str(row.get('id') or '').strip()
+                if not iid or '/' in iid or '\\' in iid:
+                    continue
+                folder = intent_root / iid
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                yaml_text = self._read_bounded_text(folder / 'contract.yaml')
+                if yaml_text:
+                    row['contract_yaml'] = yaml_text
+                files = self._list_dir_files(folder)
+                if files:
+                    row['workspace_files'] = files
+
+        planner_root = getattr(self.planner_service, 'root', None) if self.planner_service is not None else None
+        if isinstance(planner_root, Path) and planner_root.is_dir():
+            for row in plans[:5]:
+                pid = str(row.get('id') or '').strip()
+                if not pid or '/' in pid or '\\' in pid:
+                    continue
+                folder = planner_root / pid
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                graph_doc = _read_json_file(folder / 'graph.json')
+                nodes = self._compact_graph_nodes(graph_doc)
+                if nodes:
+                    row['graph_nodes'] = nodes
+                    row['graph_schema'] = str((graph_doc or {}).get('schema') or 'factory.taskgraph/1')
+                    row['graph_node_count'] = len((graph_doc or {}).get('nodes') or [])
+                verif = _read_json_file(folder / 'verification.json')
+                if isinstance(verif, dict) and isinstance(verif.get('passed'), bool):
+                    row['tlc_verified'] = verif['passed']
+
+    def _extract_wave_contract(self, cdr_waves: dict[str, Any]) -> dict[str, Any] | None:
+        waves = cdr_waves.get('waves') if isinstance(cdr_waves, dict) else None
+        if not isinstance(waves, list) or not waves:
+            return None
+        for wave in reversed(waves):
+            wid = str(wave.get('wave_id') or '').strip()
+            wave_dir = self._wave_dir_index.get(wid)
+            if not wid or wave_dir is None or not wave_dir.is_dir() or wave_dir.is_symlink():
+                continue
+            contract_content: str | None = None
+            contract_filename: str | None = None
+            contract_schema = 'intent.contract/2'
+            try:
+                intent_yamls = sorted(wave_dir.glob('intent-*/contract.yaml'), reverse=True)
+            except OSError:
+                intent_yamls = []
+            for yaml_path in intent_yamls[:2]:
+                text = self._read_bounded_text(yaml_path)
+                if text:
+                    contract_content = text
+                    contract_filename = f'{yaml_path.parent.name}/contract.yaml'
+                    break
+            if not contract_content:
+                intent_doc = _read_json_file(wave_dir / 'intent.json')
+                if isinstance(intent_doc, dict):
+                    formatted = json.dumps(intent_doc, indent=2)
+                    if len(formatted) > 6000:
+                        formatted = formatted[:6000].rstrip() + '\n... (truncated for preview)'
+                    contract_content = formatted
+                    contract_filename = 'intent.json'
+                    contract_schema = str(intent_doc.get('schema') or 'factory.wave-intent/1')
+            wave_files = [
+                {
+                    'name': str(fname),
+                    'role': self._classify_workspace_file_role(str(fname)),
+                    'wave_id': wid,
+                }
+                for fname in (wave.get('files') or [])[:12]
+                if str(fname).strip()
+            ]
+            if contract_content or wave_files:
+                return {
+                    'source': 'cdr_wave',
+                    'intent_id': wid,
+                    'task_id': wid,
+                    'wave_id': wid,
+                    'filename': contract_filename or 'intent.json',
+                    'schema': contract_schema,
+                    'content': contract_content,
+                    'files': wave_files,
+                }
+        return None
 
     def collect(self) -> dict[str, Any]:
         intents: list[dict[str, Any]] = []
@@ -781,7 +1157,7 @@ class FactoryLoopAdapter:
         if self.intent_service is not None:
             try:
                 res = self.intent_service.listing()
-                intents = list(res.get('runs') or [])
+                intents = [dict(r) for r in (res.get('runs') or []) if isinstance(r, dict)]
                 active_intents = len(res.get('busy') or [])
             except Exception:  # noqa: BLE001
                 intents = []
@@ -789,10 +1165,12 @@ class FactoryLoopAdapter:
         if self.planner_service is not None:
             try:
                 res = self.planner_service.listing()
-                plans = list(res.get('runs') or [])
+                plans = [dict(r) for r in (res.get('runs') or []) if isinstance(r, dict)]
                 active_plans = len(res.get('busy') or [])
             except Exception:  # noqa: BLE001
                 plans = []
+
+        self._enrich_studio_runs(intents, plans)
 
         seen_folders: set[Path] = set()
         if self.scheduler_service is not None:
@@ -815,8 +1193,8 @@ class FactoryLoopAdapter:
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
 
-        # Also read-only scan any active external CLI Factory stores (e.g., ~/studio-runs, ~/lab-loop-m2/factory-home)
-        for ext_folder in self._resolved_extra_store_dirs():
+        extra_store_dirs = self._resolved_extra_store_dirs()
+        for ext_folder in extra_store_dirs:
             if ext_folder in seen_folders:
                 continue
             seen_folders.add(ext_folder)
@@ -832,7 +1210,78 @@ class FactoryLoopAdapter:
         if cdr_waves.get('waves'):
             has_any_service = True
 
-        scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
+        handoff_graph, handoff_contract = self._scan_latest_planner_handoff(extra_store_dirs)
+
+        def maintenance_run(run):
+            return _is_cc_factory_run(str(run.get('run_id') or ''), str(run.get('task_id') or ''))
+
+        def scheduler_run_order(run):
+            active = run.get('controller_running') or run.get('state') == 'running'
+            return bool(active), not maintenance_run(run), parse_timestamp(run.get('created_at')) or 0.0
+
+        scheduler_runs.sort(key=scheduler_run_order, reverse=True)
+        for run in scheduler_runs:
+            if maintenance_run(run):
+                run['target'] = 'cc-factory'
+            elif run.get('target') in ({}, '{}', None, ''):
+                profile = target_name(run.get('target_profile'))
+                run['target'] = None if profile == '{}' else profile
+
+        active_graph: dict[str, Any] | None = handoff_graph
+        if active_graph is None:
+            plan_with_graph = next((p for p in plans if p.get('graph_nodes')), None)
+            if plan_with_graph is not None:
+                active_graph = {
+                    'source': 'planner_service',
+                    'plan_id': str(plan_with_graph.get('id') or ''),
+                    'task_id': str(plan_with_graph.get('requirements_id') or plan_with_graph.get('id') or ''),
+                    'intent_run_id': str(plan_with_graph.get('intent_run_id') or '').strip() or None,
+                    'schema': str(plan_with_graph.get('graph_schema') or 'factory.taskgraph/1'),
+                    'tlc_verified': plan_with_graph.get('tlc_verified'),
+                    'node_count': int(plan_with_graph.get('graph_node_count') or len(plan_with_graph.get('graph_nodes') or [])),
+                    'nodes': plan_with_graph['graph_nodes'],
+                    'updated_at': parse_timestamp(plan_with_graph.get('finished') or plan_with_graph.get('updated')),
+                    'updated_at_iso': iso_utc(parse_timestamp(plan_with_graph.get('finished') or plan_with_graph.get('updated'))),
+                }
+        if active_graph is None:
+            non_cc_sched = next(
+                (
+                    sr for sr in scheduler_runs
+                    if sr.get('graph_nodes') and not str(sr.get('task_id') or '').startswith('ccingest-')
+                ),
+                None,
+            )
+            sched_with_graph = non_cc_sched or next((sr for sr in scheduler_runs if sr.get('graph_nodes')), None)
+            if sched_with_graph is not None:
+                active_graph = {
+                    'source': 'scheduler_store',
+                    'plan_id': str(sched_with_graph.get('run_id') or ''),
+                    'task_id': str(sched_with_graph.get('task_id') or ''),
+                    'intent_run_id': str(sched_with_graph.get('contract_id') or '').strip() or None,
+                    'schema': str(sched_with_graph.get('graph_schema') or 'factory.taskgraph/1'),
+                    'tlc_verified': None,
+                    'node_count': int(sched_with_graph.get('graph_node_count') or len(sched_with_graph.get('graph_nodes') or [])),
+                    'nodes': sched_with_graph['graph_nodes'],
+                    'updated_at': parse_timestamp(sched_with_graph.get('created_at')),
+                    'updated_at_iso': sched_with_graph.get('created_at_iso'),
+                }
+
+        active_contract: dict[str, Any] | None = handoff_contract
+        if active_contract is None:
+            intent_with_yaml = next((it for it in intents if it.get('contract_yaml')), None)
+            if intent_with_yaml is not None:
+                active_contract = {
+                    'source': 'intent_service',
+                    'intent_id': str(intent_with_yaml.get('id') or ''),
+                    'task_id': str(intent_with_yaml.get('contract_id') or intent_with_yaml.get('id') or ''),
+                    'wave_id': None,
+                    'filename': 'contract.yaml',
+                    'schema': 'intent.contract/2',
+                    'content': intent_with_yaml['contract_yaml'],
+                    'files': list(intent_with_yaml.get('workspace_files') or []),
+                }
+            else:
+                active_contract = self._extract_wave_contract(cdr_waves)
 
         finished_plans = [p for p in plans if p.get('state') in {'succeeded', 'failed', 'rejected', 'awaiting_cc'}]
         succeeded_plans = [p for p in finished_plans if p.get('state') == 'succeeded']
@@ -857,6 +1306,8 @@ class FactoryLoopAdapter:
             'intents': intents[:30],
             'plans': plans[:30],
             'scheduler_runs': scheduler_runs[:30],
+            'active_graph': active_graph,
+            'active_contract': active_contract,
             'deliveries': deliveries,
             'stored_lab_requests': stored_lab_requests,
             'cdr_waves': cdr_waves,
@@ -1253,7 +1704,14 @@ class FactoryLoopAdapter:
                 children = sorted(root.iterdir(), key=lambda p: p.name)
             except OSError:
                 return
-            managed = [child for child in children[80:] if child.name.startswith('gui-wave-')]
+            managed = [
+                child for child in children[80:]
+                if child.name.startswith(('gui-wave-', 'wave-', 'cdr-'))
+                or (child.is_dir() and any(
+                    (child / marker).is_file()
+                    for marker in ('cdr-filter-report.json', 'wave-handoff.json', 'predicted-heatmap.json', 'lab-report.json')
+                ))
+            ]
             for child in [*children[:80], *managed]:
                 if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
                     continue
@@ -1478,6 +1936,10 @@ class FactoryLoopAdapter:
                     'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
+                    **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
+                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
+                       or cand.data.get('status') == 'tier1_only'
+                       else {}),
                     'eligible': cand.eligible and not partial,
                     'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
@@ -1859,6 +2321,57 @@ class FactoryLoopAdapter:
                     hm = _read_json_file(heatmap_path)
                     if isinstance(hm, dict):
                         payload['heatmap'] = hm
+                # Hydrate Lab measured results from lab-report.json when cdr-filter-report.json
+                # has not yet merged measured actuals (Issue #430).
+                eff_block = payload.get('effectiveness') if isinstance(payload.get('effectiveness'), dict) else {}
+                if not eff_block.get('measured_count'):
+                    lab_report_path = resolved_wave / 'lab-report.json'
+                    if lab_report_path.is_file():
+                        lab_doc = _read_json_file(lab_report_path)
+                        lab_rows: list[dict[str, Any]] = []
+                        if isinstance(lab_doc, dict):
+                            raw_candidates = (
+                                lab_doc.get('candidates')
+                                or lab_doc.get('results')
+                                or lab_doc.get('deliveries')
+                                or []
+                            )
+                            if isinstance(raw_candidates, list):
+                                for item in raw_candidates:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    cid = item.get('id') or item.get('combo_id') or item.get('candidate_id')
+                                    tok = item.get('decode_tok_s')
+                                    if tok is None and isinstance(item.get('metrics'), dict):
+                                        tok = item['metrics'].get('decode_tok_s')
+                                    if cid is None:
+                                        continue
+                                    lab_rows.append({
+                                        'id': str(cid),
+                                        'role': item.get('role'),
+                                        'decode_tok_s': tok,
+                                        'parity': item.get('parity', item.get('eligible')),
+                                        'status': item.get('status'),
+                                    })
+                        if lab_rows:
+                            from . import cdr_pipeline
+                            hydrated = cdr_pipeline.attach_lab_effectiveness(payload, lab_rows)
+                            if 'heatmap' in payload:
+                                hydrated['heatmap'] = payload['heatmap']
+                            hydrated['source'] = 'cdr_report'
+                            payload = hydrated
+                if 'funnel' in payload and isinstance(payload['funnel'], dict) and payload['funnel'].get('patch_count') is None:
+                    slots_list = payload.get('slots') if isinstance(payload.get('slots'), list) else []
+                    inferred_patches = 0
+                    for sl in slots_list:
+                        if not isinstance(sl, dict):
+                            continue
+                        opts = sl.get('options') if isinstance(sl.get('options'), list) else []
+                        for opt in opts:
+                            name = opt if isinstance(opt, str) else (opt.get('name') if isinstance(opt, dict) else '')
+                            if str(name).strip().lower() not in {'', 'stock', 'base', 'default'}:
+                                inferred_patches += 1
+                    payload['funnel']['patch_count'] = inferred_patches or int(payload['funnel'].get('unique_source_builds') or 0)
                 return payload
 
         # Fallback for historical waves recorded prior to cdr-filter-report.json
@@ -1876,9 +2389,14 @@ class FactoryLoopAdapter:
         best_tok: float | None = None
         for idx, cand in enumerate(candidates):
             cid = str(cand.get('candidate_id') or cand.get('id') or f'candidate-{idx + 1}')
-            c_val = str(cand.get('compute_cc') or cand.get('compute') or 'base')
-            d_val = str(cand.get('data_cc') or cand.get('quant') or 'default')
-            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or 'default')
+            stack = cand.get('stack') if isinstance(cand.get('stack'), dict) else {}
+            choices = cand.get('choices') if isinstance(cand.get('choices'), dict) else {}
+            c_raw = cand.get('compute_cc') or cand.get('compute') or choices.get('C_compute') or stack.get('C')
+            c_val = str(c_raw) if c_raw and str(c_raw) != '—' else cid
+            d_raw = cand.get('data_cc') or choices.get('D_data') or stack.get('D') or cand.get('quant')
+            d_val = str(d_raw) if d_raw and str(d_raw) != '—' else 'default'
+            r_raw = cand.get('runtime_cc') or cand.get('runtime') or choices.get('R_runtime') or stack.get('R')
+            r_val = str(r_raw) if r_raw and str(r_raw) != '—' else 'default'
             if c_val not in c_opts:
                 c_opts.append(c_val)
             if d_val not in d_opts:
@@ -1899,8 +2417,9 @@ class FactoryLoopAdapter:
                 'predicted_tok_s': None,
                 'actual_tok_s': round(float(actual), 4) if isinstance(actual, (int, float)) else None,
                 'speedup_x': cand.get('speedup_x'),
-                'parity': eligible,
-                'status': 'measured' if isinstance(actual, (int, float)) else 'unmeasured',
+                'parity': cand.get('parity') if 'screen_status' in cand else eligible,
+                'status': cand.get('screen_status') or (
+                    'measured' if isinstance(actual, (int, float)) else 'unmeasured'),
             })
         raw_total = max(len(candidates), len(c_opts) * len(d_opts) * len(r_opts))
         return {
@@ -1918,6 +2437,13 @@ class FactoryLoopAdapter:
                 {'dimension': 'runtime', 'slot_id': 'R_runtime', 'option_count': len(r_opts), 'options': r_opts},
             ],
             'funnel': {
+                'patch_count': max(
+                    len(c_opts),
+                    sum(
+                        sum(1 for opt in opts if str(opt).strip().lower() not in {'', 'stock', 'base', 'default'})
+                        for opts in (c_opts, d_opts, r_opts)
+                    ),
+                ),
                 'raw_total': raw_total,
                 'rejected_traits': None,
                 'after_traits': None,
@@ -2172,6 +2698,7 @@ class LabBridgeAdapter:
             'report_sha256': report_sha256,
             'reported_at_iso': iso_utc(parse_timestamp(report_msg.get('at'))) if report_msg else None,
             'metrics': _extract_metrics_from_report(report_body),
+            **_paired_benchmark_scope(pkg, report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
             'source': source,
@@ -2639,7 +3166,7 @@ class LabBridgeAdapter:
                     existing.clear()
                     existing.update(item)
                     continue
-                for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'package_id', 'release_digest'):
+                for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'engine_id', 'package_id', 'release_digest'):
                     if item.get(key) is not None:
                         existing[key] = item[key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
@@ -2772,20 +3299,16 @@ class LabBridgeAdapter:
                 with Store(folder) as store:
                     try:
                         observation = store.read(task_id, req_id + ':report')
-                        received, env = lab_report_custody.read_received_report(store, task_id, req_id, observation)
-                        package_id = received['report']['package_id']
+                        package_id = observation['values']['package_id']
                         try:
                             sent = store.read(task_id, req_id + ':request')['values']
                         except NotFound:
                             sent = {}  # Historical stores can contain just the verified report.
                         sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
-                        if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
-                                and sent.get('request_id', req_id) == req_id
+                        if (sent.get('request_id', req_id) == req_id
                                 and sent.get('package_id', package_id) == package_id
-                                and (not sent or sent.get('run_id') == package_run_id(sealed))
-                                and env['body'].get('request_id', req_id) == req_id
-                                and env['body'].get('package_id', package_id) == package_id):
-                            receipt = received
+                                and (not sent or sent.get('run_id') == package_run_id(sealed))):
+                            receipt, env = _cockpit_report(store, task_id, req_id, observation, sealed)
                             stored_report = env['body']
                             if not messages or (package and package.get('package_id') != package_id):
                                 messages = [env]
@@ -2943,6 +3466,8 @@ class LabBridgeAdapter:
         )
         report_body = stored_report
         if receipt is not None:
+            if engine_id := _managed_engine(package, receipt['report']):
+                summary['engine_id'] = engine_id
             summary.update(state='reported', valid=receipt['valid'], verdict=receipt['report']['verdict'],
                            report_sha256=receipt['report_sha256'], metrics=_extract_metrics_from_report(receipt['report']))
         elif terminal_state is not None:
@@ -3147,6 +3672,7 @@ class RsiBridgeAdapter:
         timeout: float = 4.0,
         control_timeout: float = 18.0,
     ):
+        self.read_url = (os.environ.get('RSI_COCKPIT_READ_URL') or '').strip()
         self._explicit_url = cockpit_url
         self._explicit_token = operator_token
         self._explicit_token_file = Path(operator_token_file).expanduser() if operator_token_file else None
@@ -3188,6 +3714,41 @@ class RsiBridgeAdapter:
     def secrets(self) -> tuple[str, ...]:
         tok = self._resolved_token()
         return (tok,) if tok else ()
+
+    @staticmethod
+    def _handoff_item(details: dict[str, Any], *, changed: Any = None) -> dict[str, Any]:
+        """Use the same receipt fields for the RSI HTTP and SQLite projections."""
+        def field(name: str, http_name: str) -> Any:
+            return details.get(name, details.get(http_name))
+
+        status = details.get('status') or details.get('state') or details.get('decision')
+        timestamp = parse_timestamp(changed if changed is not None else field('updated_at', 'updatedAt'))
+        if timestamp is not None and timestamp > 1e11:
+            timestamp /= 1000.0
+        return {
+            'id': details.get('id'),
+            'state': status,
+            'status': status,
+            'decision': status,
+            'reason': details.get('reason'),
+            'updated_at': timestamp,
+            'updated_at_iso': iso_utc(timestamp),
+            'run_id': field('run_id', 'runId'),
+            'request_id': field('request_id', 'requestId'),
+            'task_id': field('task_id', 'taskId'),
+            'package_id': field('package_id', 'packageId'),
+            'receipt_id': field('receipt_id', 'receiptId'),
+            'receipt_sha256': field('receipt_sha256', 'receiptSha256'),
+            'release_digest': field('release_digest', 'releaseDigest'),
+            'report_sha256': field('report_sha256', 'reportSha256'),
+            'comparison_refs': field('comparison_refs', 'comparisonRefs') or [],
+            'case_id': field('case_id', 'caseId'),
+            'engine_id': field('engine_id', 'engineId'),
+            'improvement_status': field('improvement_status', 'improvementStatus'),
+            'improvement_ref': field('improvement_ref', 'improvementRef'),
+            'improvement_proposal': field('improvement_proposal', 'improvementProposal'),
+            'evidence_request': field('evidence_request', 'evidenceRequest'),
+        }
 
     def _summarize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
@@ -3293,7 +3854,8 @@ class RsiBridgeAdapter:
             'total_observers': int(sources.get('observers') or 0),
             'monitored_runs': int(sources.get('monitoredRuns') or 0),
             'map_files': map_info.get('files'),
-            'report_handoffs': handoffs if isinstance(handoffs, list) else [],
+            'report_handoffs': [{**h, **self._handoff_item(h)} for h in handoffs if isinstance(h, dict)]
+            if isinstance(handoffs, list) else [],
             'diagnoses': diagnoses if isinstance(diagnoses, list) else [],
         }
 
@@ -3352,26 +3914,14 @@ class RsiBridgeAdapter:
                         details = parsed
                 except ValueError:
                     pass
-            changed_ts: float | None = None
-            if isinstance(changed_val, (int, float)):
-                changed_ts = float(changed_val) / 1000.0 if float(changed_val) > 1e11 else float(changed_val)
-            else:
-                changed_ts = parse_timestamp(changed_val)
-            items.append({
-                'id': str(item_id),
-                'receipt_sha256': str(item_id).split('/', 1)[-1] if '/' in str(item_id) else str(item_id),
-                'state': str(state_val or 'observed'),
-                'decision': str(state_val or 'observed'),
-                'reason': details.get('reason'),
-                'updated_at': changed_ts,
-                'updated_at_iso': iso_utc(changed_ts),
-                'request_id': details.get('request_id'),
-                'run_id': details.get('run_id'),
-                'task_id': details.get('task_id'),
-                'package_id': details.get('package_id'),
-                'release_digest': details.get('release_digest'),
-                'report_sha256': details.get('report_sha256'),
-            })
+            details.update(id=str(item_id), status=state_val)
+            item = self._handoff_item(details, changed=changed_val)
+            # Older report rows carried only the receipt digest in their key.
+            if not item['receipt_sha256']:
+                digest = item['id'].removeprefix('report/')
+                if lab_mailbox.SHA256.fullmatch(digest):
+                    item['receipt_sha256'] = digest
+            items.append(item)
         return items
 
     def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -3481,7 +4031,49 @@ class RsiBridgeAdapter:
             })
         return entries
 
+    def _published_status(self) -> dict[str, Any]:
+        """Read the Loop 3 projection from a Factory Cockpit without operator credentials."""
+        parsed = urlsplit(self.read_url)
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment or parsed.port == 0):
+            raise ValueError('Invalid RSI_COCKPIT_READ_URL')
+        code, body = _http_json(self.read_url, 'GET', RSI_STATUS_PATH, headers={RSI_READ_HOP_HEADER: '1'},
+                                timeout=self.timeout, max_bytes=4 * 1024 * 1024)
+        if code != 200:
+            raise BridgeHttpError(code, f'Upstream Factory Cockpit returned HTTP {code} for RSI status.')
+
+        # The published representation is already a Loop 3 envelope, not a native /status.json.
+        invalid = BridgeHttpError(502, 'Upstream Factory Cockpit returned an invalid RSI status.')
+        if not isinstance(body, dict) or not isinstance(body.get('summary'), dict):
+            raise invalid
+        status = body.get('status')
+        if status not in ('live', 'degraded_file_fallback', 'degraded_offline') or not isinstance(body.get('source'), str):
+            raise invalid
+        for records in (body.get('diagnoses'), body.get('report_handoffs'), body.get('admissions', [])):
+            if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+                raise invalid
+        for key in ('handoff_count', 'diagnosis_count', 'pending_approvals'):
+            count = body['summary'].get(key)
+            if count is not None and (type(count) is not int or count < 0):
+                raise invalid
+        if body.get('raw_status') is not None and not isinstance(body['raw_status'], dict):
+            raise invalid
+        if body.get('degraded_reason') is not None and not isinstance(body['degraded_reason'], str):
+            raise invalid
+        fields = ('status', 'source', 'degraded_reason', 'summary', 'report_handoffs', 'diagnoses',
+                  'admissions', 'raw_status')
+        published = {key: body[key] for key in fields if key in body}
+        return public_cockpit_value({**published, 'operator_configured': False}, extra_secrets=self.secrets())
+
     def get_status(self) -> dict[str, Any]:
+        if self.read_url:
+            try:
+                return self._published_status()
+            except BridgeHttpError as exc:
+                return self._offline_status(exc.message)
+            except (ValueError, OSError, http.client.HTTPException):
+                return self._offline_status('Cannot read upstream RSI status. Check RSI_COCKPIT_READ_URL and the connection.')
+
         url = self._resolved_url()
         token = self._resolved_token()
         ops_dir = self._resolved_ops_dir()
@@ -3557,12 +4149,18 @@ class RsiBridgeAdapter:
                     extra_secrets=self.secrets(),
                 )
 
+        return self._offline_status(
+            degraded_reason or 'RSI cockpit service is offline and RSI_OPERATIONS_DIR is not available.',
+            operator_configured=bool(token),
+        )
+
+    def _offline_status(self, reason: str, *, operator_configured: bool = False) -> dict[str, Any]:
         return public_cockpit_value(
             {
                 'status': CapabilityStatus.DEGRADED_OFFLINE.value,
                 'source': 'none',
-                'degraded_reason': degraded_reason or 'RSI cockpit service is offline and RSI_OPERATIONS_DIR is not available.',
-                'operator_configured': bool(token),
+                'degraded_reason': reason,
+                'operator_configured': operator_configured,
                 'summary': {
                     'autonomy_level': 'A0',
                     'mode': 'Manual',
@@ -3581,6 +4179,8 @@ class RsiBridgeAdapter:
         )
 
     def get_run_evidence(self, run_id: str) -> dict[str, Any]:
+        if self.read_url:
+            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
         if not RSI_RUN_ID.fullmatch(run_id or '') or '..' in run_id or '/' in run_id or '\\' in run_id:
             raise BridgeHttpError(400, 'Invalid RSI run_id')
 
@@ -3639,6 +4239,8 @@ class RsiBridgeAdapter:
         raise BridgeHttpError(404, f'No RSI run evidence found for {run_id}')
 
     def post_orchestration(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.read_url:
+            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
         if not isinstance(payload, dict):
             raise BridgeHttpError(400, 'Expected a JSON object for RSI orchestration')
         action = payload.get('action')
@@ -3815,6 +4417,19 @@ class ContinuousRunController:
             if kv_cache not in {'f16', 'q8_0', 'q4_0'}:
                 raise ValueError(f'Unsupported kv_cache: {kv_cache}')
 
+        raw_model_id = str(payload.get('model_id') or '').strip()
+        model_id: str | None = raw_model_id or None
+        raw_pack_id = str(payload.get('pack_id') or '').strip()
+        pack_id: str | None = raw_pack_id or None
+        raw_model_path = str(payload.get('model_path') or '').strip()
+        model_path: str | None = raw_model_path or None
+        if model_id and len(model_id) > 160:
+            raise ValueError('model_id is too long')
+        if pack_id and len(pack_id) > 160:
+            raise ValueError('pack_id is too long')
+        if model_path and len(model_path) > 512:
+            raise ValueError('model_path is too long')
+
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         if release_gate:
@@ -3853,6 +4468,9 @@ class ContinuousRunController:
             'total_deliveries_budget': iterations_k * deliveries_per_run,
             **({'weight_quant': weight_quant} if weight_quant else {}),
             **({'kv_cache': kv_cache} if kv_cache else {}),
+            **({'model_id': model_id} if model_id else {}),
+            **({'pack_id': pack_id} if pack_id else {}),
+            **({'model_path': model_path} if model_path else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
@@ -4027,6 +4645,9 @@ class ContinuousRunController:
                     'deliveries_per_run': camp['deliveries_per_run'],
                     **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
                     **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
+                    **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
+                    **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
+                    **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,

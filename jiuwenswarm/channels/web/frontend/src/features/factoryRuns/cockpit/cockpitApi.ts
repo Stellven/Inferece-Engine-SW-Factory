@@ -372,6 +372,8 @@ export interface CdrWaveCandidate {
   comparison_text: string;
   parity: boolean | null;
   stage1: boolean | null;
+  screen_status?: string;
+  screen_ok?: boolean | null;
   eligible: boolean;
   is_pareto: boolean;
   stack: { C: string; D: string; R: string };
@@ -496,7 +498,7 @@ const attemptStatuses = [
 ] as const;
 const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker'] as const;
 
-const stageStatuses = ['running', 'succeeded', 'failed', 'rejected'] as const;
+const stageStatuses = ['running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'] as const;
 
 export interface WaveAttempt {
   attempt_id: string;
@@ -550,6 +552,9 @@ export interface ContinuousRunCampaign {
   total_deliveries_budget: number;
   weight_quant?: string | null;
   kv_cache?: string | null;
+  model_id?: string | null;
+  pack_id?: string | null;
+  model_path?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
@@ -587,6 +592,72 @@ export interface KernelProfile {
   recorded_at?: string | null;
 }
 
+export interface CompiledTaskGraphNode {
+  node_id: string;
+  kind: string;
+  title: string;
+  state: string;
+  depends_on: string[];
+  node_contract?: string | null;
+}
+
+export interface ActiveTaskGraphPayload {
+  source: 'planner_handoff' | 'planner_service' | 'scheduler_store' | string;
+  plan_id: string;
+  task_id: string;
+  intent_run_id?: string | null;
+  schema: string;
+  tlc_verified?: boolean | null;
+  node_count: number;
+  nodes: CompiledTaskGraphNode[];
+  updated_at?: number | null;
+  updated_at_iso?: string | null;
+}
+
+export interface ActiveContractFileRef {
+  name: string;
+  role: string;
+  size_bytes?: number | null;
+  wave_id?: string | null;
+}
+
+export interface ActiveContractPayload {
+  source: 'intent_service' | 'planner_handoff' | 'cdr_wave' | string;
+  intent_id: string;
+  task_id: string;
+  wave_id?: string | null;
+  filename: string;
+  schema: string;
+  content?: string | null;
+  files: ActiveContractFileRef[];
+}
+
+export interface RemoteLabConfig {
+  lab_url: string;
+  has_token: boolean;
+  model_endpoint: string;
+  review_model: string;
+}
+
+export interface RemoteLabTestResult {
+  ok: boolean;
+  reachable?: boolean;
+  auth_ok?: boolean;
+  status: 'connected' | 'auth_failed' | 'unreachable' | 'invalid_url' | 'read_only' | string;
+  summary?: string;
+  error?: string;
+  http_status?: number | null;
+  targets_count?: number;
+  hardware?: string[];
+  latency_ms?: number;
+  model_endpoint_status?: {
+    ok: boolean;
+    status: string;
+    summary?: string;
+    error?: string;
+  } | null;
+}
+
 interface CockpitSchedulerRun extends Record<string, unknown> {
   last_evidence_rejection?: {
     observed_at: string;
@@ -597,6 +668,9 @@ interface CockpitSchedulerRun extends Record<string, unknown> {
     parent_observations: Record<string, string>;
     omitted_count: number;
   };
+  graph_nodes?: CompiledTaskGraphNode[];
+  graph_schema?: string;
+  graph_node_count?: number;
 }
 
 export interface CockpitSnapshot {
@@ -652,6 +726,8 @@ export interface CockpitSnapshot {
       intents: Record<string, unknown>[];
       plans: Record<string, unknown>[];
       scheduler_runs: CockpitSchedulerRun[];
+      active_graph?: ActiveTaskGraphPayload | null;
+      active_contract?: ActiveContractPayload | null;
     };
     lab: {
       status: CapabilityStatus;
@@ -795,6 +871,7 @@ const candidate = fields({
   ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
   comparison_baseline: nullable(string), comparison_text: string,
   control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),
+  screen_status: optional(string), screen_ok: optional(nullable(boolean)),
   eligible: boolean, is_pareto: boolean,
   benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
   stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),
@@ -1013,6 +1090,7 @@ export interface CdrFunnelRejectionSample {
 }
 
 export interface CdrFunnelSummary {
+  patch_count?: number | null;
   raw_total: number;
   rejected_traits: number | null;
   after_traits: number | null;
@@ -1127,6 +1205,87 @@ export interface CcFactoryCatalogPayload {
   presets: CcExternalRepoPreset[];
 }
 
+export interface GgufInspectionSummary {
+  path?: string;
+  size_bytes?: number;
+  size_gb?: number;
+  gguf_version?: number | null;
+  tensor_count?: number;
+  gguf_architecture?: string | null;
+  gguf_name?: string | null;
+  expert_count?: number | null;
+  is_moe: boolean;
+  is_hybrid?: boolean;
+  architecture?: string;
+  expert_patterns?: string[];
+  groups?: {
+    routed_moe_experts: number;
+    dense_ffn: number;
+    sensitive_core: number;
+    other: number;
+  };
+  detected_quant?: string;
+  estimated_vram_gb?: number | null;
+  inspector?: string;
+}
+
+export interface CockpitModelPack {
+  pack_id: string;
+  label: string;
+  quant: string;
+  target_profile: string;
+  compatible_targets: string[];
+  size_gb?: number | null;
+  vram_gb?: number | null;
+  verification_status: string;
+  staged_locally?: boolean;
+  filename?: string | null;
+  hf_repo?: string | null;
+  gguf_inspection?: GgufInspectionSummary | null;
+  source: string;
+}
+
+export interface CockpitModelEntry {
+  model_id: string;
+  label: string;
+  architecture: 'dense' | 'moe' | 'hybrid' | 'hybrid-moe' | string;
+  source: string;
+  hf_repo?: string | null;
+  vram_gb?: number | null;
+  compatible_targets: string[];
+  packs: CockpitModelPack[];
+}
+
+export interface CockpitTargetCatalogEntry {
+  target_profile: string;
+  label: string;
+  short_name?: string;
+  hardware_id?: string | null;
+  physical_target?: string;
+  vram_cap_gb?: number | null;
+  peak_bandwidth_gbs?: number | null;
+  aliases?: string[];
+}
+
+export interface CockpitModelCatalogPayload {
+  schema: string;
+  generated_at_iso: string;
+  targets: CockpitTargetCatalogEntry[];
+  models: CockpitModelEntry[];
+}
+
+export interface RegisterModelPayload {
+  local_path?: string;
+  hf_repo?: string;
+  label?: string;
+  model_id?: string;
+  pack_id?: string;
+  quant?: string;
+  architecture?: string;
+  vram_gb?: number;
+  compatible_targets?: string[];
+}
+
 export const cockpitApi = {
   getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
     return fetchJson<unknown>('/api/factory/cockpit/snapshot', { signal }).then(validateSnapshot);
@@ -1213,6 +1372,9 @@ export const cockpitApi = {
     finalists?: 1 | 3;
     weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
     kv_cache?: 'f16' | 'q8_0' | 'q4_0';
+    model_id?: string;
+    pack_id?: string;
+    model_path?: string;
   }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
@@ -1283,6 +1445,44 @@ export const cockpitApi = {
     return fetchJson<CcFactoryCatalogPayload>('/api/factory/cockpit/cc-factory/catalog', { signal });
   },
 
+  async getModels(signal?: AbortSignal): Promise<CockpitModelCatalogPayload> {
+    return fetchJson<CockpitModelCatalogPayload>('/api/factory/cockpit/models', { signal });
+  },
+
+  async registerModel(
+    payload: RegisterModelPayload,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    entry?: Record<string, unknown> & { model_id?: string; pack_id?: string; label?: string; architecture?: string; gguf_inspection?: GgufInspectionSummary | null };
+    catalog?: CockpitModelCatalogPayload;
+    detail?: string;
+  }> {
+    const resp = await fetch(apiUrl('/api/factory/cockpit/models/register'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      entry?: Record<string, unknown> & { model_id?: string; pack_id?: string; label?: string; architecture?: string; gguf_inspection?: GgufInspectionSummary | null };
+      catalog?: CockpitModelCatalogPayload;
+      detail?: string;
+      error?: string;
+    };
+    if (resp.ok) {
+      return { ok: true, status: resp.status, entry: body.entry, catalog: body.catalog };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      detail: body.detail || body.error || `HTTP ${resp.status}`,
+    };
+  },
+
   async ingestExternalCcRecipe(
     payload: Record<string, unknown>,
   ): Promise<{ ok: boolean; status: number; preview?: CcIngestPreviewPayload; detail?: string }> {
@@ -1303,5 +1503,88 @@ export const cockpitApi = {
       status: resp.status,
       detail: body.detail || body.error || `HTTP ${resp.status}`,
     };
+  },
+
+  async getRemoteLabConfig(): Promise<RemoteLabConfig> {
+    return fetchJson<RemoteLabConfig>('/api/factory/cockpit/remote-lab/config');
+  },
+
+  async testRemoteLabConnection(payload: {
+    lab_url: string;
+    token?: string;
+    model_endpoint?: string;
+  }): Promise<RemoteLabTestResult> {
+    try {
+      const resp = await fetch(apiUrl('/api/factory/cockpit/remote-lab/test'), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as RemoteLabTestResult & { detail?: string };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          reachable: false,
+          auth_ok: false,
+          status: 'read_only',
+          error:
+            body.detail ||
+            'Connection testing is disabled on read-only preview ports. Open the operator Cockpit (--allow-writes) to connect a remote Lab.',
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          reachable: false,
+          auth_ok: false,
+          status: 'unreachable',
+          error: body.error || body.detail || `Connection test failed (HTTP ${resp.status}).`,
+        };
+      }
+      return body;
+    } catch {
+      return {
+        ok: false,
+        reachable: false,
+        auth_ok: false,
+        status: 'unreachable',
+        error: 'Could not reach the local Cockpit server to run the connection test.',
+      };
+    }
+  },
+
+  async saveRemoteLabConfig(payload: {
+    lab_url: string;
+    token?: string;
+    model_endpoint?: string;
+  }): Promise<{ ok: boolean; status: number; config?: RemoteLabConfig; detail?: string }> {
+    try {
+      const resp = await fetch(apiUrl('/api/factory/cockpit/remote-lab/config'), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; config?: RemoteLabConfig; detail?: string };
+      if (resp.ok) {
+        return { ok: true, status: resp.status, config: body.config };
+      }
+      return {
+        ok: false,
+        status: resp.status,
+        detail: body.detail || `Could not save Lab connection (HTTP ${resp.status}).`,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        detail: 'Could not reach the local Cockpit server to save settings.',
+      };
+    }
   },
 };

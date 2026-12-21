@@ -1,7 +1,6 @@
 """Host isolation and exclusive device leases for Bluezone lab processes."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,11 @@ import stat
 import subprocess
 import sys
 import sysconfig
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -25,6 +29,8 @@ class GpuLeaseBusy(RuntimeError):
 
 @contextmanager
 def gpu_locks(gpus, *, lock_dir=None):
+    if fcntl is None:
+        raise RuntimeError('Bluezone GPU leases require a POSIX lab host')
     root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
@@ -106,17 +112,26 @@ def check_isolation():
         raise RuntimeError('Bluezone lab could not start the required isolated process')
 
 
-def lab_python(module, arguments, *, readonly=(), writable=(), devices=(), timeout):
+def lab_command(module, arguments, *, readonly=(), writable=(), devices=()):
     package = Path(__file__).resolve().parents[1]
     runtime = {Path(sys.base_prefix), Path(sys.prefix)}
     mounts = [package, *sorted(path for path in runtime if not path.is_relative_to('/usr')), *readonly]
     args = sandbox(readonly=mounts, writable=writable, devices=devices)
-    result = subprocess.run(
-        [*args, '--setenv', 'PYTHONPATH', os.pathsep.join((str(package.parent), sysconfig.get_path('purelib'))),
-         '--', str(Path(sys.executable).resolve()),
-         '-m', module, *map(str, arguments)],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
-    )
-    if result.returncode:
-        raise RuntimeError(f'Isolated lab process failed: {result.stderr[-600:].strip()}')
+    return [*args, '--setenv', 'PYTHONPATH', os.pathsep.join((str(package.parent), sysconfig.get_path('purelib'))),
+            '--', str(Path(sys.executable).resolve()), '-m', module, *map(str, arguments)]
+
+
+def lab_python(module, arguments, *, readonly=(), writable=(), devices=(), timeout, stderr_path=None):
+    # Give the process a log descriptor without mounting the host evidence directory.
+    with stderr_path.open('x+b') if stderr_path else nullcontext(subprocess.PIPE) as stderr:
+        result = subprocess.run(
+            lab_command(module, arguments, readonly=readonly, writable=writable, devices=devices),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=timeout,
+        )
+        if result.returncode:
+            detail = result.stderr
+            if stderr_path:
+                stderr.seek(max(0, stderr.tell() - 600))
+                detail = stderr.read(600).decode(errors='replace')
+            raise RuntimeError(f'Isolated lab process failed: {detail[-600:].strip()}')
     return json.loads(result.stdout)

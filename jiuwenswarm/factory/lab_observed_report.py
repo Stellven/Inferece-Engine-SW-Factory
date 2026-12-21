@@ -5,6 +5,7 @@ Inputs are captured runner evidence, never commands. See LAB-MANAGER.md.
 import base64
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -351,25 +352,167 @@ def build_observed_report(package, request_id, lab, admission, files):
     return result
 
 
+_VARIANCE_SERIES = {
+    'decode_rate_cv_pct': ('decode_tokens_per_second', 'decode_tps'),
+    'client_ttft_cv_pct': ('client_ttft_ms', 'client_ttft_ms'),
+    'server_prompt_eval_cv_pct': ('server_prompt_eval_ms', 'server_prompt_eval_ms'),
+    'total_request_duration_cv_pct': ('total_request_duration_ms', 'total_request_duration_ms'),
+}
+
+
+def _check_probe(test, result, loop):
+    """Check the worker's effective settings and the samples behind each claimed metric."""
+    probe, params = test['id'], test.get('params', {})
+    status, metrics = result['status'], result['metrics']
+    if not isinstance(metrics, dict) or status not in ('completed', 'unavailable', 'failed', 'not_run'):
+        raise ValueError('invalid probe status or metrics')
+    if status != 'completed' and not isinstance(result.get('reason'), str):
+        raise ValueError('missing reason for incomplete probe')
+    if status in ('failed', 'not_run') and metrics:
+        raise ValueError('unexecuted or failed probe claims measurements')
+    if status != 'completed' and not metrics and 'params' not in result:
+        return
+    if probe == 'streaming_latency':
+        expected = dict(n_predict=params.get('n_predict', 12), stream=True)
+        names = {'client_ttft_ms', 'total_request_duration_ms', 'server_prompt_eval_ms'}
+        if set(metrics) - names or (status == 'completed' and set(metrics) != names):
+            raise ValueError('unexpected or incomplete streaming timings')
+    elif probe == 'repeat_variance':
+        expected = dict(n_predict=params.get('n_predict', 32), repeats=params.get('repeats', 5),
+                        warmup_repeats=1, seed=42, cache_prompt=False, stream=bool(loop.get('stream')))
+        if metrics or status == 'completed':
+            runs = result['runs']
+            if (not isinstance(runs, list) or len(runs) != expected['repeats'] or not metrics
+                    or any(not _same(run['repeat'], i) for i, run in enumerate(runs))):
+                raise ValueError('repeat count or order differs from the sealed request')
+    elif probe in ('long_context_probe', 'prefill_sweep', 'nsys_profile'):
+        if status != 'completed' and not metrics:
+            return
+        settings = result['params']
+        if type(settings['n_predict']) is not int or settings['n_predict'] < 1 or type(settings['stream']) is not bool:
+            raise ValueError('invalid probe settings')
+        if probe == 'prefill_sweep':
+            # Server timings may be absent, but every attempted length has a wall-clock observation.
+            points = result['points']
+            if (not isinstance(points, list) or not points
+                    or not _same([point['prompt_words'] for point in points], settings['prompt_word_lengths'])
+                    or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                           for t in (point['total_request_duration_ms'] for point in points))):
+                raise ValueError('missing or invalid prefill sweep points')
+            return
+        if probe == 'nsys_profile':
+            captures = result['report_files']
+            if (not isinstance(captures, list) or not captures
+                    or any(not isinstance(name, str) or not name.strip() for name in captures)):
+                raise ValueError('missing profile capture')
+            observation, metric = result['probe'], metrics['nsys_profile_duration_ms']
+        else:
+            observation, metric = result['result'], metrics['long_context_total_request_duration_ms']
+        duration = observation['total_request_duration_ms']
+        if (metric['aggregation'] != 'single' or not _same(metric['value'], duration)
+                or not _same(metric['samples'], [duration])):
+            raise ValueError('probe duration differs from its observation')
+        return
+    else:
+        return
+    if not _same(result.get('params'), expected):
+        raise ValueError('probe settings differ from the sealed request')
+    for name, metric in metrics.items():
+        if probe == 'streaming_latency':
+            if metric['aggregation'] != 'single' or not _same(metric['samples'], [metric['value']]):
+                raise ValueError('streaming timing differs from its sample')
+        else:
+            series, key = _VARIANCE_SERIES[name]
+            stats = result['stats'][series]
+            samples = [round(run[key], 4) for run in runs if run[key] is not None]
+            if (metric['aggregation'] != 'cv_pct' or len(samples) < 2
+                    or not _same(samples, metric['samples']) or not _same(samples, stats['samples'])
+                    or not _same(stats['count'], len(samples)) or not _same(stats['cv_pct'], metric['value'])):
+                raise ValueError('variance metric differs from its measured repeats')
+
+
+def _diagnostic_rows(record):
+    if record.get('schema') != 'factory.lab-measurement-record/1' or not isinstance(record.get('measurements'), list):
+        raise ValueError('invalid measurement record')
+    for row in record['measurements']:
+        if (str(row.get('workload')).startswith('diagnostic:') or str(row.get('test_id')).startswith('diagnostic:')
+                or str(row.get('report_pointer')).startswith('/files/diagnostics.json')):
+            yield row
+
+
+def _check_diagnostic_rows(rows, tests, results, loop):
+    # Build pointers from the sealed IDs, never follow a worker-supplied path.
+    expected, markers = {}, {}
+    fields = ('value', 'samples', 'sample_count', 'unit', 'timing_source', 'boundary', 'aggregation', 'unified_metric')
+    for test in tests:
+        probe = test['id']
+        result = results[probe]
+        _check_probe(test, result, loop)
+        workload = 'diagnostic:' + probe
+        root = f'/files/diagnostics.json#/diagnostics/{probe}'
+        if result['status'] != 'completed':
+            markers[root] = dict(workload=workload, test_id=workload, original_metric=probe, boundary=result['status'],
+                                 value=None, samples=None, sample_count=0)
+        for name, metric in result.get('metrics', {}).items():
+            samples = metric['samples']
+            if (not isinstance(samples, list) or not samples or not _same(metric['sample_count'], len(samples))
+                    or any(type(n) not in (int, float) or not math.isfinite(n) or n < 0
+                           for n in [metric['value'], *samples])):
+                raise ValueError('invalid diagnostic value or samples')
+            expected[f'{root}/metrics/{name}'] = {
+                **{key: metric[key] for key in fields}, 'original_metric': name,
+                'workload': workload, 'test_id': workload, 'measurement_status': 'measured',
+            }
+    for row in rows:
+        # A status marker must never overwrite a measured row with the same index key.
+        claims = markers if row.get('measurement_status') in ('missing', 'simulated') else expected
+        claim = claims.pop(row['report_pointer'], None)
+        if claim is None or not _same({key: row[key] for key in claim}, claim):
+            raise ValueError('measurement-record.json row differs from the referenced diagnostic metric')
+    if expected:
+        raise ValueError('measurement-record.json is missing diagnostic measurements')
+
+
+def validate_linked_diagnostics(report, package, read_file):
+    """Bind every indexed diagnostic to a sealed probe and its exact attachment, even on partial runs."""
+    document = _object(package.get('contract', {}).get('document'))
+    loop = _object(_object(document.get('extensions')).get('factory.lab-loop'))
+    if 'diagnostic_source' not in loop:
+        return []
+    present = {ref['name'] for ref in report['files']}
+    record, attachment = 'measurement-record.json', 'diagnostics.json'
+    try:
+        rows = list(_diagnostic_rows(_load(read_file(record, MAX_OBSERVATION), record))) if record in present else []
+        if attachment not in present:
+            # A failure before the probes ran has no timing evidence to attach.
+            if report['outcome'] == 'completed' or any(
+                    row.get('measurement_status') not in ('missing', 'simulated') or row.get('value') is not None
+                    or row.get('samples') or row.get('sample_count') for row in rows):
+                return ['files/diagnostics.json: missing linked diagnostic evidence']
+            return []
+        evidence = _load(read_file(attachment, MAX_OBSERVATION), attachment)
+        requested = [test['id'] for test in loop['diagnostic_tests']]
+        results = evidence.get('diagnostics')
+        if (evidence.get('schema') != 'factory.lab-diagnostics/1'
+                or not _same(evidence.get('source'), loop['diagnostic_source'])
+                or evidence.get('requested') != requested or not isinstance(results, dict)
+                or set(results) != set(requested)
+                or any(_object(results[test]).get('id') != test for test in requested)):
+            return ['files/diagnostics.json: source or probes differ from the sealed request']
+
+        _check_diagnostic_rows(rows, loop['diagnostic_tests'], results, loop)
+    except ValueError as exc:
+        return [f'files/diagnostics.json: {exc}']
+    except (KeyError, OSError, TypeError, AttributeError, RecursionError, OverflowError):
+        return ['files/diagnostics.json: missing or invalid linked diagnostic evidence']
+    return []
+
+
 def validate_observed_report(report, package, read_file):
     """Re-check observed values and verdicts on both ends, using locally verified bytes."""
     from .lab_screening import decode_screen_enabled
-    document = _object(package.get('contract', {}).get('document'))
-    loop = _object(_object(document.get('extensions')).get('factory.lab-loop'))
-    if 'diagnostic_source' in loop and (report.get('outcome') == 'completed'
-                                        or any(f['name'] == 'diagnostics.json' for f in report['files'])):
-        try:
-            evidence = _load(read_file('diagnostics.json', MAX_OBSERVATION), 'diagnostics.json')
-            requested = [test['id'] for test in loop['diagnostic_tests']]
-            results = evidence.get('diagnostics')
-            if (evidence.get('schema') != 'factory.lab-diagnostics/1'
-                    or not _same(evidence.get('source'), loop['diagnostic_source'])
-                    or evidence.get('requested') != requested or not isinstance(results, dict)
-                    or set(results) != set(requested)
-                    or any(_object(results[test]).get('id') != test for test in requested)):
-                return ['files/diagnostics.json: source or probes differ from the sealed request']
-        except (KeyError, ValueError, OSError, TypeError, RecursionError):
-            return ['files/diagnostics.json: missing or invalid linked diagnostic evidence']
+    if problems := validate_linked_diagnostics(report, package, read_file):
+        return problems
     if report.get('outcome') == 'completed' and decode_screen_enabled(package.get('contract', {}).get('document', {})):
         from .lab_control.decode_evidence import ARTIFACT, validate_attachment
         try:

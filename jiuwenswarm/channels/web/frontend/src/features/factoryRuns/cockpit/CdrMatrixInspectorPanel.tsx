@@ -5,6 +5,7 @@ import {
   type WaveCdrReportPayload,
 } from './cockpitApi';
 import { matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
+import { CdrHeatmapReveal } from './CdrHeatmapReveal';
 
 interface CdrMatrixInspectorPanelProps {
   waves?: CdrWaveSummary[] | null;
@@ -20,23 +21,45 @@ export function CdrMatrixInspectorPanel({
   waves,
   activeProfile,
 }: CdrMatrixInspectorPanelProps) {
-  const scopedWaves = useMemo(
-    () => (waves ?? []).filter((w) => matchesBenchmarkScope(w, activeProfile)),
-    [waves, activeProfile],
-  );
+  const scopedWaves = useMemo(() => {
+    const all = waves ?? [];
+    const matching = all.filter((w) => matchesBenchmarkScope(w, activeProfile));
+    const others = all.filter((w) => !matchesBenchmarkScope(w, activeProfile));
+    return [...matching, ...others];
+  }, [waves, activeProfile]);
   const [selectedWaveId, setSelectedWaveId] = useState<string>('');
   const [report, setReport] = useState<WaveCdrReportPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [showRejections, setShowRejections] = useState<boolean>(false);
 
+  const liveWaves = useMemo(
+    () => scopedWaves.filter((w) => w.status === 'running'),
+    [scopedWaves],
+  );
+  const historicalWaves = useMemo(
+    () => scopedWaves.filter((w) => w.status !== 'running'),
+    [scopedWaves],
+  );
+
   const effectiveWaveId = useMemo(() => {
     if (scopedWaves.length === 0) return '';
     if (selectedWaveId && scopedWaves.some((w) => w.wave_id === selectedWaveId)) {
       return selectedWaveId;
     }
-    return scopedWaves[scopedWaves.length - 1].wave_id;
-  }, [scopedWaves, selectedWaveId]);
+    if (liveWaves.length > 0) {
+      return liveWaves[liveWaves.length - 1].wave_id;
+    }
+    const matching = scopedWaves.filter((w) => matchesBenchmarkScope(w, activeProfile));
+    const pool = matching.length > 0 ? matching : scopedWaves;
+    return pool[pool.length - 1].wave_id;
+  }, [activeProfile, liveWaves, scopedWaves, selectedWaveId]);
+
+  const activeWaveIndex = useMemo(
+    () => scopedWaves.findIndex((w) => w.wave_id === effectiveWaveId),
+    [scopedWaves, effectiveWaveId],
+  );
+  const activeWave = activeWaveIndex >= 0 ? scopedWaves[activeWaveIndex] : null;
 
   useEffect(() => {
     if (!effectiveWaveId) {
@@ -72,10 +95,29 @@ export function CdrMatrixInspectorPanel({
   const funnel = report?.funnel;
   const eff = report?.effectiveness;
   const isNative = report?.source === 'cdr_report';
+  const isLiveWave = activeWave?.status === 'running' || report?.status === 'running';
+  const patchCount = useMemo(() => {
+    if (funnel?.patch_count != null) return funnel.patch_count;
+    if (!report?.slots?.length) return funnel?.unique_source_builds ?? null;
+    let count = 0;
+    for (const slot of report.slots) {
+      for (const opt of slot.options ?? []) {
+        const name = typeof opt === 'string' ? opt : opt.name;
+        if (!['', 'stock', 'base', 'default'].includes((name || '').trim().toLowerCase())) {
+          count += 1;
+        }
+      }
+    }
+    return count || funnel?.unique_source_builds || null;
+  }, [funnel?.patch_count, funnel?.unique_source_builds, report?.slots]);
   const ledgerAndMemRejected =
     funnel && (funnel.rejected_ledger != null || funnel.rejected_memory != null)
       ? (funnel.rejected_ledger ?? 0) + (funnel.rejected_memory ?? 0)
       : null;
+  const funnelBarPct = (count: number | null | undefined): number => {
+    if (!funnel || !funnel.raw_total || count == null) return 0;
+    return Math.max(8, Math.min(100, Math.round((count / funnel.raw_total) * 100)));
+  };
 
   return (
     <div
@@ -86,6 +128,17 @@ export function CdrMatrixInspectorPanel({
       <div className="ck-card-title" style={{ flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span>CDR Pre-Compile Filter Funnel &amp; Predicted-vs-Actual Reveal</span>
+          <span
+            className={`ck-pill ${isLiveWave ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              ...(isLiveWave ? { background: '#dcfce7', color: '#166534', border: '1px solid #86efac' } : {}),
+            }}
+            data-testid="cdr-wave-freshness-badge"
+          >
+            {isLiveWave ? '● LIVE WAVE' : 'HISTORICAL WAVE'}
+          </span>
           {report && (
             <span
               className={`ck-pill ${isNative ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
@@ -122,11 +175,24 @@ export function CdrMatrixInspectorPanel({
             onChange={(e) => setSelectedWaveId(e.target.value)}
             data-testid="cdr-inspector-wave-select"
           >
-            {[...scopedWaves].reverse().map((w) => (
-              <option key={w.wave_id} value={w.wave_id}>
-                {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
-              </option>
-            ))}
+            {liveWaves.length > 0 && (
+              <optgroup label="● Active / Live Waves">
+                {[...liveWaves].reverse().map((w) => (
+                  <option key={w.wave_id} value={w.wave_id}>
+                    [LIVE] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {historicalWaves.length > 0 && (
+              <optgroup label="Historical Waves (Archived)">
+                {[...historicalWaves].reverse().map((w) => (
+                  <option key={w.wave_id} value={w.wave_id}>
+                    [HIST] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
           {isNative && (
             <a
@@ -154,57 +220,140 @@ export function CdrMatrixInspectorPanel({
 
       {report && funnel && eff && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {/* 1. 3-Stage Pre-Compile Filter Funnel */}
+          {!isLiveWave && activeWave && (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 6,
+                padding: '6px 10px',
+                borderRadius: 7,
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+                fontSize: 10.8,
+                color: '#475569',
+              }}
+              data-testid="cdr-historical-separation-banner"
+            >
+              <span>
+                <strong>Historical Wave View:</strong> Inspecting archived wave{' '}
+                <code className="ck-mono">{activeWave.wave_id}</code>
+                {activeWave.updated_at_iso ? ` (${activeWave.updated_at_iso.slice(0, 16).replace('T', ' ')} UTC)` : ''}{' '}
+                — metrics below are historical, not a currently running wave.
+              </span>
+              {liveWaves.length > 0 && (
+                <button
+                  type="button"
+                  className="ck-sub-btn on-l2"
+                  style={{ fontSize: 10.2, padding: '2px 8px' }}
+                  onClick={() => setSelectedWaveId(liveWaves[liveWaves.length - 1].wave_id)}
+                >
+                  Jump to Live Wave →
+                </button>
+              )}
+            </div>
+          )}
+
+          <div
+            style={{
+              fontSize: 11,
+              color: '#475569',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: 7,
+              padding: '6px 10px',
+              lineHeight: 1.4,
+            }}
+            data-testid="cdr-inspector-explainer"
+          >
+            <strong>Combinatorial Scheduler Flow:</strong> Sealed CC <strong># Patches</strong> multiply across{' '}
+            <code>C × D × R</code> slots into <strong># Combinations</strong>, then pass through{' '}
+            <strong>1st Filter (Traits)</strong> → <strong>2nd Filter (Ledger &amp; VRAM)</strong> →{' '}
+            <strong>3rd Filter (Roofline + RSI Top-K)</strong> to deliver the top{' '}
+            <strong>{report.deliveries_budget}</strong> candidates to Lab for real GPU{' '}
+            <strong>Predicted vs Actual</strong> verification.
+          </div>
+
+          {/* 1. #Patches -> #Combinations -> 1st / 2nd / 3rd Filter -> Compile-Once Dedup */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
               gap: 8,
             }}
             data-testid="cdr-filter-funnel"
           >
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
-              <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Raw Cartesian Pool
+            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-patches">
+              <div style={{ fontSize: 10, color: '#1d4ed8', textTransform: 'uppercase', fontWeight: 700 }}>
+                # Patches (CC)
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#1e3a8a' }} data-testid="cdr-funnel-patches-count">
+                {patchCount ?? '—'}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#bfdbfe', margin: '4px 0' }}>
+                <div style={{ width: '100%', height: '100%', borderRadius: 999, background: '#2563eb' }} />
+              </div>
+              <div className="ck-mono" style={{ fontSize: 10, color: '#1d4ed8' }}>
+                Across {report.slots.length} CDR slots
+              </div>
+            </div>
+
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-combinations">
+              <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
+                # Combinations
+              </div>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-raw-count">
                 {funnel.raw_total}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: '100%', height: '100%', borderRadius: 999, background: '#64748b' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
                 Shape: {report.dimension_shape || 'C × D × R'}
               </div>
             </div>
 
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-1">
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 1 · Trait Rules
+                1st Filter · Trait Admissibility
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-traits-count">
                 {funnel.after_traits ?? '—'}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.after_traits)}%`, height: '100%', borderRadius: 999, background: '#d97706' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: funnel.rejected_traits ? '#b45309' : '#64748b' }}>
                 {funnel.rejected_traits != null ? `-${funnel.rejected_traits} incompatible` : 'Pre-CDR wave'}
               </div>
             </div>
 
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-2">
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 2 · Ledger &amp; Mem
+                2nd Filter · Tactics Ledger
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-ledger-count">
                 {funnel.after_ledger ?? '—'}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.after_ledger)}%`, height: '100%', borderRadius: 999, background: '#ea580c' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: ledgerAndMemRejected ? '#b45309' : '#64748b' }}>
                 {ledgerAndMemRejected != null ? `-${ledgerAndMemRejected} pruned` : 'Pre-CDR wave'}
               </div>
             </div>
 
-            <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-3">
               <div style={{ fontSize: 10, color: '#6d28d9', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 3 · Top-K Budget
+                3rd Filter · Roofline + RSI Top-K
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#5b21b6' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#5b21b6' }} data-testid="cdr-funnel-topk-count">
                 {funnel.selected_top_k} / {report.deliveries_budget}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#ddd6fe', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.selected_top_k)}%`, height: '100%', borderRadius: 999, background: '#7c3aed' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#6d28d9' }}>
                 {eff.filtered_out_combos} filtered before Lab
@@ -217,6 +366,9 @@ export function CdrMatrixInspectorPanel({
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#065f46' }}>
                 {funnel.unique_source_builds} builds
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#a7f3d0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.unique_source_builds)}%`, height: '100%', borderRadius: 999, background: '#059669' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#047857' }}>
                 {fmtNum(eff.compile_dedup_ratio, 2, '×')} combos per build
@@ -341,6 +493,13 @@ export function CdrMatrixInspectorPanel({
               })}
             </div>
           )}
+
+          {/* 3.5. Scene 5: Predicted vs Actual C x (D x R) 2D Heatmap Reveal & Round N+1 Promotion */}
+          <CdrHeatmapReveal
+            report={report}
+            activeWave={activeWave}
+            roundIndex={activeWaveIndex >= 0 ? activeWaveIndex + 1 : 1}
+          />
 
           {/* 4. Predicted vs. Actual Matrix Table */}
           {report.matrix.length > 0 && (

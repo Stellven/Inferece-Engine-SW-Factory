@@ -820,7 +820,7 @@ class CommandAdapter:
         if not owned(agent, thread):
             return None
         if status == 'requested':
-            problem = dispatch_problem(agent.profile, thread) or self._preflight_problem(package, agent.profile)
+            problem = dispatch_problem(agent.profile, thread, package) or self._preflight_problem(package, agent.profile)
             if problem is GPU_BUSY:
                 # A transient physical lease keeps its FIFO position for the next poll.
                 return None
@@ -913,7 +913,7 @@ class CommandAdapter:
                 agent.progress(request_id, 'release admitted', dict(admission_id=receipt['admission_id'],
                                                                     transfer=receipt.get('transfer')))
         # Admission can span a restart or a device reassignment.
-        problem = dispatch_problem(agent.profile, thread)
+        problem = dispatch_problem(agent.profile, thread, package)
         if problem:
             if problem is GPU_BUSY:
                 return None
@@ -931,7 +931,7 @@ class CommandAdapter:
             except ValueError as exc:
                 return self._fail_command(agent, request_id, package, work, f'Invalid decode screen: {exc}')
             limit = min(limit, plan['decode_screen']['time_budget_s'])
-        with command_lease(agent.profile, thread) as (problem, launch):
+        with command_lease(agent.profile, thread, package) as (problem, launch):
             if problem is GPU_BUSY:
                 return None  # Remain prepared on this worker until the next poll.
             if problem:
@@ -960,6 +960,13 @@ class CommandAdapter:
         (work / 'stdout.txt').write_text(process.stdout)
         (work / 'stderr.txt').write_text(process.stderr)
         report_path = output / 'report.json'
+        from .engine_experiment_delivery import EXTENSION
+
+        if (process.returncode == getattr(os, 'EX_TEMPFAIL', 75) and not report_path.is_file()
+                and EXTENSION in (_contract_doc(package).get('extensions') or {})):
+            # The native worker keeps its admitted request and build while waiting for the GPU lease.
+            self._checkpoint(work, package, 'prepared')
+            return None
         if process.returncode != 0 or not report_path.is_file():
             tail = ' | '.join(process.stderr.strip().splitlines()[-3:])[-400:]
             return self._fail_command(agent, request_id, package, work,

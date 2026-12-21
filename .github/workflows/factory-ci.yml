@@ -34,12 +34,20 @@ jobs:
             tests/factory/test_lab_quality_run.py \
             tests/unit/test_ifbench_held_out_quality.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
+            tests/factory/test_bluezone_fast_screen.py \
             tests/factory/test_spark_command_adapter.py \
             tests/factory/test_engineering_report.py \
             tests/factory/test_bigjump_ccs.py \
             tests/factory/test_cc_roster_bluezone.py \
             tests/factory/test_post_cartesian_predictor.py \
-            tests/factory/test_scheduler_ccs_and_ir_recorder.py
+            tests/factory/test_scheduler_ccs_and_ir_recorder.py \
+            tests/factory/test_combinatorial_cdr_node.py \
+            tests/factory/test_cdr_matrix_pipeline.py \
+            tests/factory/test_cockpit_launch_unblock.py \
+            tests/factory/test_cockpit_issue_448.py \
+            tests/factory/test_cockpit_model_catalog.py \
+            tests/factory/test_gui_wave_objective_model_binding.py \
+            tests/factory/test_openjiuwen_deep_agent_architecture_guard.py
 
   deterministic-agent-replay:
     runs-on: ubuntu-latest
@@ -61,6 +69,7 @@ jobs:
         working-directory: jiuwenswarm/channels/web/frontend
         run: |
           npm ci
+          npm run test:cockpit-day5
           ./node_modules/.bin/vite build
       - name: Install replay and browser dependencies
         run: |

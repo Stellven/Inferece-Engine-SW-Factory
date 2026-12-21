@@ -96,6 +96,10 @@ def _derive_request_id(task_id: str, package_id: str, idem_key: str, run_id: str
     return request_id_for(task_id, package_id, idem_key)
 
 
+def _report_attachment_id(request_id: str, ref: dict) -> str:
+    return f"{request_id}:file:{ref['sha256'][:16]}:{ref['name']}"
+
+
 def _package_contract_document(package: dict) -> dict:
     document = (package.get("contract") or {}).get("document")
     if isinstance(document, str):
@@ -776,30 +780,86 @@ class MeasurementIndex:
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_task_role ON measurements(task_id, role, engine_id)")
 
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
+        # A failed recheck must also evict any rows from an earlier, successful indexing.
+        db.execute("DELETE FROM measurements WHERE task_id=? AND request_id=?", (task_id, request_id))
         report_aid = f"{request_id}:report.json"
         try:
-            # Invalid receipts can still have stored attachments. Keep them out of rebuilds too.
             receipt = store.read(task_id, f"{request_id}:report")
-            if receipt["kind"] != "lab_report" or receipt["values"].get("valid") is not True:
+            values = receipt["values"]
+            if (receipt["kind"] != "lab_report" or values.get("valid") is not True
+                    or values["request_id"] != request_id or report_aid not in receipt["source_artifacts"]):
                 return 0
-            rep_art = store.read_artifact(task_id, report_aid)
-            envelope = json.loads((self.factory_home / rep_art["location"]).read_bytes().decode("utf-8"))
-        except Exception:
-            return 0
-        body = envelope.get("body")
-        if not isinstance(body, dict) or body.get("schema") != "factory.lab-report/1":
+            report_bytes = store.artifact_bytes(task_id, report_aid)
+            envelope = json.loads(report_bytes)
+            body = envelope["body"]
+            if (envelope["request_id"] != request_id or body["schema"] != "factory.lab-report/1"
+                    or body["request_id"] != request_id
+                    or body["package_id"] != values["package_id"]):
+                return 0
+            pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + body["package_id"]))
+            contract_doc = _package_contract_document(pkg)
+            if pkg["package_id"] != body["package_id"] or not contract_doc:
+                return 0
+            loop_ext = (contract_doc.get("extensions") or {}).get("factory.lab-loop") or {}
+
+            # Answers on the same thread can carry files with the same names as the report.
+            attached = {ref["name"]: ref for ref in envelope["files"]}
+            report_sha = hashlib.sha256(report_bytes).hexdigest()
+            if "v2_request_id" in values:
+                # V2 receipts pin the envelope and list artifact IDs without duplicating file metadata.
+                if values["report_sha256"] != report_sha:
+                    return 0
+                files = {name: dict(ref, artifact_id=_report_attachment_id(request_id, ref))
+                         for name, ref in attached.items()}
+            else:
+                files = {ref["name"]: ref for ref in values["files"]}
+                if len(files) != len(values["files"]):
+                    return 0
+            if len(attached) != len(envelope["files"]) or files.keys() != attached.keys():
+                return 0
+            for name, ref in files.items():
+                if (ref["artifact_id"] not in receipt["source_artifacts"]
+                        or ref["sha256"] != attached[name]["sha256"] or ref["size"] != attached[name]["size"]):
+                    return 0
+
+            verified = {}
+
+            def read_file(name, limit=None):
+                ref = files[name]
+                if limit is not None and ref["size"] > limit:
+                    raise ValueError("Report attachment exceeds evidence limit")
+                if name not in verified:
+                    data = store.artifact_bytes(task_id, ref["artifact_id"])
+                    if len(data) != ref["size"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+                        raise ValueError("Stored attachment differs from the report")
+                    verified[name] = data
+                return verified[name]
+
+            # Older receipts may predate the linked-evidence checks. Index the exact bytes checked here.
+            if "diagnostic_source" in loop_ext:
+                from jiuwenswarm.factory.lab_observed_report import validate_linked_diagnostics
+                if validate_linked_diagnostics(body, pkg, read_file):
+                    return 0
+            telemetry = {}
+            measurement_record = {}
+            for name in files:
+                if name not in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json", "measurement-record.json"):
+                    continue
+                data = read_file(name)
+                try:
+                    doc = json.loads(data)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                if name != "measurement-record.json":
+                    telemetry = doc
+                elif doc.get("schema") == "factory.lab-measurement-record/1":
+                    measurement_record = doc
+        except (FactoryError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return 0
 
-        report_sha = rep_art["sha256"]
         f_run_id = factory_run_id(str(self.factory_home), task_id)
-        pkg_id = body.get("package_id")
-        pkg = {}
-        if pkg_id:
-            try:
-                pkg = json.loads(store.artifact_bytes(task_id, f"lab-package:{pkg_id}").decode("utf-8"))
-            except Exception:
-                pkg = {}
-        contract_doc = _package_contract_document(pkg)
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
         protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
@@ -820,29 +880,11 @@ class MeasurementIndex:
             or ((admission.get("pack") or {}).get("manifest_sha256"))
         )
 
-        supporting_files = []
-        telemetry = {}
-        measurement_record = {}
-        with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
-            frows = fdb.execute(
-                "SELECT artifact_id, sha256, size, media_type, location FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
-                (task_id, f"{request_id}:file:%"),
-            ).fetchall()
-        for aid, sha, sz, mtype, loc in frows:
-            fname = aid.split(":")[-1]
-            supporting_files.append({"name": fname, "artifact_id": aid, "sha256": sha, "size": sz, "media_type": mtype})
-            if fname in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json"):
-                try:
-                    telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                except Exception:
-                    telemetry = {}
-            elif fname == "measurement-record.json":
-                try:
-                    rec_doc = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                    if isinstance(rec_doc, dict) and rec_doc.get("schema") == "factory.lab-measurement-record/1":
-                        measurement_record = rec_doc
-                except Exception:
-                    measurement_record = {}
+        supporting_files = [
+            dict(name=ref["name"], artifact_id=ref["artifact_id"], sha256=ref["sha256"], size=ref["size"],
+                 media_type=ref.get("media_type") or "application/octet-stream")
+            for ref in files.values()
+        ]
 
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
@@ -944,7 +986,6 @@ class MeasurementIndex:
                 count += 1
             return count
 
-        loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
         deviations_text = str((body.get("sections") or {}).get("deviations") or "").lower()
         is_legacy_sim = (
             exec_info.get("execution_mode") == "simulated_failure"
@@ -1899,7 +1940,8 @@ class NSparkLabManager:
             result["completed_experiments"] = completed_runs[:50]
         return result
 
-    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict, sol_execbench=None) -> tuple[Path, str]:
+    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict,
+                        sol_execbench=None, managed_experiment=None) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
         stream_enabled = bool(lab_loop_ext.get("stream", False))
@@ -1967,6 +2009,10 @@ class NSparkLabManager:
         if sol_execbench is not None:
             from deploy.lab_agent.sol_lab import add_contract_tests
             add_contract_tests(contract_doc, sol_execbench)
+        if managed_experiment is not None:
+            from jiuwenswarm.factory.managed_engine_experiment import pin_contract
+
+            pin_contract(contract_doc, *managed_experiment)
         cpath = self.contracts_dir / f"{contract_id}.json"
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
@@ -2033,6 +2079,30 @@ class NSparkLabManager:
             raise ValueError("Experiment and lab_loop_ext must be JSON objects")
         if "diagnostic_source" in payload or "diagnostic_source" in payload.get("lab_loop_ext", {}):
             raise ValueError("Use the source report fields to link a diagnostic")
+        engine_id = None
+        if "engine_experiment" in payload:
+            from jiuwenswarm.factory.managed_engine_experiment import PROFILE, enrollment
+
+            if payload.keys() - {"engine_experiment", "wait", "timeout_s"}:
+                raise ValueError("Managed experiments take only the enrolled request and wait options")
+            request = payload["engine_experiment"]
+            if not isinstance(request, dict):
+                raise ValueError("Managed experiment request must be an object")
+            settings = self.config.get("engine_experiment")
+            config, engine_id = enrollment(settings, request)
+            if not self.factory_home.is_relative_to(Path(config["root"])):
+                raise ValueError("Managed Factory custody must live inside the private experiment root")
+            target_id = settings["target_id"]
+            target = self.targets_cfg.get(target_id, {})
+            endpoint = urllib.parse.urlsplit(target.get("mailbox_url", ""))
+            if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                    or endpoint.username or endpoint.password or target.get("profile") != PROFILE):
+                raise ValueError("Managed experiments require a private loopback Bluezone mailbox")
+            job = request["job_id"]
+            payload = {**payload, "idem_key": job, "task_id": f"engine-wave-{job}",
+                       "target_profile": PROFILE, "target_affinity": target_id, "team_id": target["team_id"],
+                       "proposal_id": request["proposal_sha256"], "hypothesis_id": request["case_id"],
+                       "auto_request_diagnosis": False}
         if "sol_execbench" in payload:
             from deploy.lab_agent.sol_lab import normalize_submission
             payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
@@ -2088,13 +2158,17 @@ class NSparkLabManager:
         if payload.get("pack_files"):
             selection_pkg["release"] = {"document": {"pack": {"files": payload["pack_files"]}}}
         # An explicit supported profile can be sealed before a device is idle.
-        queued = (self.dispatcher and isinstance(payload.get("target_profile"), str)
+        queued = (not engine_id and self.dispatcher and isinstance(payload.get("target_profile"), str)
                   and self.dispatcher.supports({"profile": payload["target_profile"]}))
         if queued:
             doc_hint["extensions"]["factory.lab-control"]["min_free_vram_bytes"] = payload.get("min_free_vram_bytes", 0)
             requirements = _extract_package_requirements(selection_pkg)
             self.dispatcher.require_match(requirements)
             target_id = None
+        # Probe target readiness outside the state lock so slow targets cannot stall concurrent API reads.
+        elif engine_id:
+            target_id = payload["target_affinity"]
+            self._require_eligible_target(target_id, _extract_package_requirements(selection_pkg))
         else:
             target_id = self._select_target_for_package(selection_pkg)
 
@@ -2125,11 +2199,13 @@ class NSparkLabManager:
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
-                    _notification_authorized=True)
+                    _notification_authorized=engine_id is None)
                 if source:
                     self.runs[run_id].update(source_request_id=source["request_id"],
                                              source_report_sha256=source["report_sha256"],
                                              _diagnostic_source=source)
+                if engine_id:
+                    self.runs[run_id]["engine_id"] = engine_id
                 if queued:
                     self.runs[run_id]["_device_requirements"] = requirements
                 self._save_state()
@@ -2161,7 +2237,16 @@ class NSparkLabManager:
             if source := record.get("_diagnostic_source"):
                 lab_loop_ext["diagnostic_source"] = source
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
-        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
+        managed = None
+        if request := payload.get("engine_experiment"):
+            from jiuwenswarm.factory import managed_engine_experiment as experiments
+
+            config, executable = experiments.enrollment(self.config.get("engine_experiment"), request)
+            if self.config["engine_experiment"]["target_id"] != target_id or executable != record["engine_id"]:
+                raise ValueError("The Manager enrollment changed before package preparation")
+            managed = request, executable, config
+        contract_path, contract_sha = self._build_contract(
+            contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"), managed)
         try:
             task = store.get_task(task_id)
         except NotFound:
@@ -2173,7 +2258,10 @@ class NSparkLabManager:
                 raise ValueError("The experiment task already owns another contract")
         release_digest = None
         engine_oci_layout = payload.get("engine_oci_layout")
-        if engine_oci_layout:
+        if managed:
+            subject, release_digest = experiments.seal_subject(mgr, task_id, config, executable, contract_id)
+            subjects = {"engine_candidate": subject}
+        elif engine_oci_layout:
             engine_spec = {
                 "oci_layout": str(Path(engine_oci_layout).expanduser().resolve()),
                 "platform": payload.get("engine_platform", "linux/arm64"),
@@ -2219,6 +2307,8 @@ class NSparkLabManager:
         if payload.get("sol_execbench") is not None:
             from deploy.lab_agent.sol_lab import add_lab_tests
             add_lab_tests(draft["lab_task"], payload["sol_execbench"])
+        if managed:
+            experiments.pin_task(draft["lab_task"], config, request)
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
         composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))
@@ -3318,7 +3408,7 @@ class NSparkLabManager:
             file_art_ids = [report_art_id]
             for ref in attached:
                 fpath = mb.file_path(agent_req_id, ref)
-                aid = f"{agent_req_id}:file:{ref['sha256'][:16]}:{ref['name']}"
+                aid = _report_attachment_id(agent_req_id, ref)
                 store.put_artifact(task_id, aid, fpath, ref.get("media_type") or "application/octet-stream", None)
                 file_art_ids.append(aid)
             obs_id = f"{agent_req_id}:report"

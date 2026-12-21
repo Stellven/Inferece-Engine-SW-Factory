@@ -748,6 +748,19 @@ The existing limit of four probes applies. Runs with purpose
 `diagnostic_profiling` record evidence without advancing a decision or
 automatically requesting another diagnosis.
 
+For linked reports, include `diagnostics.json` whenever a probe reports
+measurements, even if a missing baseline reading makes the report partial.
+The Agent and Manager compare the returned latency and variance settings
+with the sealed request and match each measured row in `measurement-record.json`
+to its diagnostic metric, including the pointer, value, count and samples.
+Each result includes the probe `id`, a `status` and a `metrics` object.
+Completed probes must include the corresponding observations. For
+`unavailable`, `failed` and `not_run`, include a `reason`. An unavailable
+probe can retain partial timings. Set `metrics` to `{}`
+for a failed or skipped probe and omit measured rows for it.
+Rebuilding the index rechecks the original report attachments and excludes
+inconsistent reports, including those accepted by earlier versions.
+
 Pass optional overrides in `diagnostic_params`, keyed by probe ID.
 
 | Probe | Request | Returned evidence |

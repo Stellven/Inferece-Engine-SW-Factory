@@ -10,12 +10,88 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from statistics import mean
 from typing import Any, Callable, Mapping, Sequence
 
-from . import variant_matrix
+from . import perf_predictor, variant_matrix
+from .contract import atomic_json
 
 CDR_REPORT_SCHEMA = 'factory.cdr-filter-report/1'
 CDR_HEATMAP_SCHEMA = 'factory.cdr-heatmap/1'
+FUNNEL_COUNTS = (
+    'patch_count', 'raw_total', 'rejected_traits', 'after_traits', 'rejected_ledger',
+    'rejected_memory', 'after_ledger', 'rejected_scorer', 'selected_top_k', 'unique_source_builds',
+)
+
+
+def run_cdr_filter_pipeline(deliveries, *, wave_id, target_profile, deliveries_budget, dimension_shape, pack):
+    """Score an already-admitted wave using its exact candidate pool.
+
+    Live Scheduler deliveries can be precomposed and lack upstream filter receipts.
+    In that case the funnel starts at admission, with zero observed upstream rejections.
+    """
+    matrix = []
+    trees = set()
+    patches = set()
+    for delivery in deliveries:
+        source = delivery['source']
+        tree = source['head_tree']
+        patch = source.get('patch') or {}
+        if patch.get('size', 0) and patch.get('sha256'):
+            patches.add(patch['sha256'])
+        runtime = delivery.get('runtime') or {}
+        speculation = runtime.get('speculation') or {}
+        spec_k = int(speculation.get('batch') or 1) if speculation.get('mode') else 1
+        spec_al = (
+            float(speculation.get('acceptance_length') or speculation.get('speculative_al') or 1.55)
+            if spec_k > 1
+            else 1.0
+        )
+        quant = delivery.get('quant') or pack.get('quant_family')
+        prediction = perf_predictor.predict_candidate(
+            dict(pack, quant_family=quant),
+            target_profile=target_profile,
+            speculative_k=spec_k,
+            speculative_al=spec_al,
+        )
+        runtime_choice = delivery.get('cell') or speculation.get('mode') or delivery.get('arm') or 'stock'
+        if runtime and not delivery.get('cell'):
+            settings = json.dumps(runtime, sort_keys=True).encode('utf-8')
+            runtime_choice = f'{runtime_choice} ({hashlib.sha256(settings).hexdigest()[:8]})'
+        matrix.append({
+            'combo_id': delivery['id'],
+            'choices': delivery.get('choices') or {
+                'compute': tree[:12],
+                'data': quant or 'stock',
+                'runtime': runtime_choice,
+            },
+            'source_key': tree,
+            'build_reused': tree in trees,
+            'predicted_tok_s': prediction['predicted_decode_tok_s'],
+            'prediction_source': 'roofline',
+            'actual_tok_s': None,
+            'parity': None,
+            'status': 'planned',
+            'gate_policy': delivery.get('gate_policy', 'bit_exact'),
+        })
+        trees.add(tree)
+    count = len(matrix)
+    return {
+        'schema': CDR_REPORT_SCHEMA, 'wave_id': wave_id, 'target_profile': target_profile,
+        'status': 'filtered', 'deliveries_budget': deliveries_budget, 'dimension_shape': dimension_shape,
+        'slots': [], 'matrix': matrix, 'funnel_scope': 'admitted_deliveries',
+        'funnel': {
+            'patch_count': len(patches), 'raw_total': count, 'rejected_traits': 0,
+            'after_traits': count, 'rejected_ledger': 0, 'rejected_memory': 0, 'after_ledger': count,
+            'rejected_scorer': 0, 'selected_top_k': count, 'unique_source_builds': len(trees),
+            'rejection_samples': [],
+        },
+        'effectiveness': {
+            'unique_builds': len(trees), 'delivered_combos': count,
+            'compile_dedup_ratio': round(count / len(trees), 2) if trees else 1.0,
+            'filtered_out_combos': 0,
+        },
+    }
 
 
 def _source_signature(combo: variant_matrix.VariantCombo) -> tuple[tuple[str, str], ...]:
@@ -80,6 +156,7 @@ def run_cdr_selection(
     kernel_profile: Any = None,
     model_fully_resident: bool | None = None,
     base_commit: str | None = None,
+    matrix_prediction=None,
 ) -> tuple[list[variant_matrix.VariantCombo], dict[str, Any], dict[str, Any]]:
     """Run disjointness check + 3-stage pre-compile filter over arbitrary raw C x D x R pools.
 
@@ -102,6 +179,7 @@ def run_cdr_selection(
         target_profile=target_profile,
         base_commit=base_commit,
         telemetry_out=telemetry,
+        matrix_prediction=matrix_prediction,
     )
 
     score_lookup: dict[tuple[tuple[str, str], ...], float | None] = {}
@@ -109,6 +187,11 @@ def run_cdr_selection(
         key = tuple(sorted((row.get('choices') or {}).items()))
         score_lookup[key] = row.get('score')
 
+    prediction = telemetry.get('prediction')
+    scored = {
+        tuple(sorted(row['choices'].items())): row
+        for row in prediction['boundary']['menu']
+    } if prediction else {}
     unique_source_keys: dict[str, int] = {}
     matrix_rows: list[dict[str, Any]] = []
     for idx, combo in enumerate(selected, 1):
@@ -123,7 +206,13 @@ def run_cdr_selection(
                 pred = round(val, 4) if math.isfinite(val) else None
             except Exception:
                 pred = None
+        choice = scored.get(tuple(sorted(combo.choices.items())))
+        learned = prediction['scores'].get(choice['candidate']['id']) if choice and prediction else None
+        if learned is not None:
+            pred = learned['forecast_tok_s']
         matrix_rows.append({
+            **({'prediction_candidate': choice['candidate'], 'acquisition_score': learned['acquisition'] if learned else None}
+               if choice else {}),
             'combo_id': combo_id,
             'choices': dict(combo.choices),
             'source_key': src_key,
@@ -144,6 +233,7 @@ def run_cdr_selection(
     selected_count = len(selected)
     scorer_pruned = max(0, after_ledger - selected_count)
     unique_builds = len(unique_source_keys)
+    patch_count = sum(1 for s in slots for o in s.options if o.patch or o.name != 'stock')
 
     slot_summary = [
         {
@@ -176,6 +266,7 @@ def run_cdr_selection(
         'disjoint_globs_verified': True,
         'slots': slot_summary,
         'funnel': {
+            'patch_count': patch_count,
             'raw_total': raw_total,
             'rejected_traits': trait_rej,
             'after_traits': after_traits,
@@ -188,6 +279,7 @@ def run_cdr_selection(
             'rejection_samples': list(telemetry.get('rejection_samples') or ()),
         },
         'matrix': matrix_rows,
+        **({'prediction': prediction} if prediction else {}),
         'effectiveness': {
             'measured_count': 0,
             'spearman_rho': None,
@@ -268,9 +360,21 @@ def attach_lab_effectiveness(
         if not lab:
             continue
         row['parity'] = lab.get('parity')
-        row['status'] = lab.get('status') or ('measured' if lab.get('decode_tok_s') is not None else 'failed')
         actual = lab.get('decode_tok_s')
-        if isinstance(actual, (int, float)) and math.isfinite(actual):
+        row['actual_tok_s'] = None
+        row.pop('actual_tier', None)
+        if type(actual) not in (int, float) or not math.isfinite(actual) or actual <= 0:
+            actual = None
+            for tier in ('tier2', 'tier1', 'screen'):
+                samples = (lab.get('gpu_results') or {}).get(tier) or ()
+                rates = [sample.get('decode_tok_s') for sample in samples]
+                if rates and all(type(rate) in (int, float) and math.isfinite(rate) and rate > 0
+                                 for rate in rates):
+                    actual = mean(rates)
+                    row['actual_tier'] = tier
+                    break
+        row['status'] = lab.get('status') or ('measured' if actual is not None else 'failed')
+        if actual is not None:
             row['actual_tok_s'] = round(float(actual), 4)
             if lab.get('parity') is True and float(actual) > best_actual_tok:
                 best_actual_tok = float(actual)
@@ -303,10 +407,11 @@ def attach_lab_effectiveness(
 
 
 def write_cdr_artifacts(directory: str | Path, cdr_report: Mapping[str, Any], heatmap: Mapping[str, Any] | None = None) -> tuple[Path, Path]:
-    """Persist ``cdr-filter-report.json`` and ``predicted-heatmap.json`` into a wave directory."""
+    """Persist the CDR report, its compatibility filename, and the heatmap."""
     dest = Path(directory)
     report_path = dest / 'cdr-filter-report.json'
-    report_path.write_text(json.dumps(cdr_report, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    atomic_json(report_path, cdr_report)
+    atomic_json(dest / 'cdr_report.json', cdr_report)
     hm = heatmap if heatmap is not None else {
         'schema': CDR_HEATMAP_SCHEMA,
         'wave_id': cdr_report.get('wave_id'),
@@ -317,6 +422,7 @@ def write_cdr_artifacts(directory: str | Path, cdr_report: Mapping[str, Any], he
                 'choices': r['choices'],
                 'predicted_tok_s': r['predicted_tok_s'],
                 'actual_tok_s': r['actual_tok_s'],
+                **({'actual_tier': r['actual_tier']} if 'actual_tier' in r else {}),
                 'parity': r['parity'],
                 'status': r['status'],
             }
@@ -324,5 +430,5 @@ def write_cdr_artifacts(directory: str | Path, cdr_report: Mapping[str, Any], he
         ],
     }
     heatmap_path = dest / 'predicted-heatmap.json'
-    heatmap_path.write_text(json.dumps(hm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    atomic_json(heatmap_path, hm)
     return report_path, heatmap_path

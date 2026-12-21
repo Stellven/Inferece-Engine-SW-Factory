@@ -23,11 +23,12 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 import json
 import os
+import re
 import time
 
 from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 from .transport import TRANSIENT_TRANSPORT
-from .variant_matrix import parse_dimension_shape
+from .variant_matrix import infer_dimension_shape, parse_dimension_shape, parse_dimension_spec
 
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
@@ -57,13 +58,137 @@ class ContractUnavailable(ValueError):
     """A task with node contracts whose contracts cannot be read or are invalid: nothing dispatches."""
 
 
-def matrix_wave_options(constraints):
+def select_prediction(snapshot, registry, *, timeout_s=None):
+    """Select one untested eligible configuration without dispatching it."""
+    from .prediction import choose
+
+    return choose(snapshot, registry, timeout_s=timeout_s)
+
+
+def open_prediction_campaign(database, snapshot, registry, *, admissions, scope, boundary_number, timeout_s):
+    """Freeze the approved policy at a planning boundary and open sequential Scheduler reservations."""
+    from .prediction_campaign import PredictionCampaign
+
+    return PredictionCampaign(
+        database, snapshot, registry, admissions=admissions, scope=scope, boundary_number=boundary_number,
+        timeout_s=timeout_s, selector=select_prediction,
+    )
+
+
+_DATA_AXIS_PARTS = frozenset({
+    'weight-pack-compiler', 'prefix-reuse', 'residency-policy', 'expert-cache',
+    'positional-state-store', 'placement', 'kv-cache', 'quantization', 'memory-planning',
+})
+
+
+def _fixed_axes_from_contract(task_input) -> dict[str, int] | None:
+    """Derive locked wave axes (such as D=1 when weights/KV stay fixed) from an intent.contract/2."""
+    if not isinstance(task_input, Mapping):
+        return None
+    from . import requirements as req
+
+    ec = task_input.get('execution_constraints') if isinstance(task_input.get('execution_constraints'), Mapping) else {}
+    raw_fixed = ec.get('fixed_axes')
+    fixed: dict[str, int] = {}
+    if isinstance(raw_fixed, Mapping):
+        for k, v in raw_fixed.items():
+            if type(v) is int and v >= 1:
+                fixed[str(k)] = v
+    elif isinstance(raw_fixed, (list, tuple)):
+        for k in raw_fixed:
+            if isinstance(k, str) and k.strip():
+                fixed[k.strip()] = 1
+
+    if not any(k.lower() in {'d', 'data'} for k in fixed):
+        pinfo = req.pack_info(task_input)
+        changed_parts, _, _ = req.scope_parts(task_input)
+        changed_names = {str(p.get('node_type') or '').strip().lower() for p in changed_parts}
+        obj_text = req.objective_text(task_input).lower()
+        allows_data_change = bool(
+            pinfo.get('staged_packs')
+            or (changed_names & _DATA_AXIS_PARTS)
+            or re.search(r'\b(?:convert|requantiz\w*|quantized\s+kv|kv\s+quant\w*)\b', obj_text)
+        )
+        if not allows_data_change:
+            regimes = req.correctness_regimes(task_input)
+            stays = req.stays_info(task_input)
+            stays_blob = ' '.join(f"{s.get('part', '')} {s.get('summary', '')}" for s in stays).lower()
+            weights_fixed = bool(
+                re.search(r'\b(?:keep|keeping|fix|fixed|preserve|preserving|unchanged|lock|locked)\b[^.\n]{0,60}\b(?:weight|weights|quant|q[2-8]_[0km](?:_[sml])?|checkpoint|pack)\b', obj_text)
+                or re.search(r'\b(?:weight|weights|quant|q[2-8]_[0km](?:_[sml])?)\b[^.\n]{0,40}\b(?:fixed|unchanged|locked)\b', obj_text)
+                or any(tok in stays_blob for tok in ('weight', 'quant', 'checkpoint', 'pack'))
+            )
+            kv_fixed = bool(
+                re.search(r'\b(?:keep|keeping|fix|fixed|preserve|preserving|unchanged|lock|locked)\b[^.\n]{0,60}\b(?:f16|fp16|lossless)\s+kv\b', obj_text)
+                or re.search(r'\b(?:f16|fp16)\s+kv\b[^.\n]{0,40}\b(?:fixed|unchanged|locked)\b', obj_text)
+                or ('kv' in stays_blob and any(tok in stays_blob for tok in ('f16', 'fp16', 'lossless', 'fixed', 'unchanged')))
+            )
+            pure_bit_exact = (
+                bool(regimes.get('regimes'))
+                and not regimes.get('mixed_regimes')
+                and regimes.get('equivalence') in {'bit_exact_tokens', 'byte_identical_output'}
+            )
+            if (weights_fixed and kv_fixed) or pure_bit_exact:
+                fixed['D'] = 1
+    return fixed or None
+
+
+def _infer_auto_deliveries(constraints, *, task_input=None, deliveries=None) -> int:
+    if type(deliveries) is int and 1 <= deliveries <= 4096:
+        return deliveries
+    if isinstance(constraints, Mapping):
+        for key in ('deliveries_per_run', 'deliveries'):
+            val = constraints.get(key)
+            if type(val) is int and 1 <= val <= 4096:
+                return val
+        deliv = constraints.get('delivery')
+        if isinstance(deliv, Mapping):
+            for key in ('max_deliveries', 'min_deliveries'):
+                val = deliv.get(key)
+                if type(val) is int and 1 <= val <= 4096:
+                    return val
+    if isinstance(task_input, Mapping):
+        from . import requirements as req
+
+        dinfo = req.delivery_info(task_input)
+        if dinfo.get('declared'):
+            val = dinfo.get('max_deliveries') or dinfo.get('min_deliveries')
+            if type(val) is int and 1 <= val <= 4096:
+                return val
+    return 16
+
+
+def matrix_wave_options(
+    constraints,
+    *,
+    deliveries: int | None = None,
+    fixed_axes=None,
+    available_slot_counts=None,
+    task_input=None,
+):
     """Read optional wave settings from intent or task execution constraints."""
     options = {}
     if not isinstance(constraints, Mapping):
         return options
     if 'dimension_shape' in constraints:
-        options['dimension_shape'] = parse_dimension_shape(constraints['dimension_shape'])
+        raw_shape = constraints['dimension_shape']
+        if raw_shape is None:
+            raise ValueError('dimension_shape must be "auto", an N-axis string, or a mapping; got NoneType')
+        spec = parse_dimension_spec(raw_shape)
+        if spec.is_auto:
+            eff_deliveries = _infer_auto_deliveries(constraints, task_input=task_input, deliveries=deliveries)
+            eff_fixed = fixed_axes
+            if eff_fixed is None:
+                eff_fixed = constraints.get('fixed_axes')
+            if eff_fixed is None and task_input is not None:
+                eff_fixed = _fixed_axes_from_contract(task_input)
+            options['dimension_shape'] = infer_dimension_shape(
+                eff_deliveries,
+                fixed_axes=eff_fixed,
+                available_slot_counts=available_slot_counts,
+            )
+        else:
+            options['dimension_shape'] = dict(spec.axes)
     if 'parent_winner' in constraints:
         parent = constraints['parent_winner']
         if not isinstance(parent, Mapping) or any(
@@ -82,7 +207,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       target_profile=None, telemetry_out=None, ir_recorder=None,
                       kernel_profile=None, kernel_profile_path=None,
                       cc_scorecard=None, active_lane_cap=None,
-                      model_fully_resident=None, screened_out=None, screening_context=None):
+                      model_fully_resident=None, screened_out=None, screening_context=None,
+                      additional_negative_rules=(), matrix_prediction=None):
     """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
 
     The host supplies the campaign's screened_out rows and the source base,
@@ -90,9 +216,26 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     """
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
+    if matrix_prediction is not None:
+        ranking_mode = 'post_cartesian'
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
-    wave = matrix_wave_options(constraints)
+    wave = matrix_wave_options(constraints, deliveries=max_combos)
+    if (
+        dimension_shape is None
+        and isinstance(constraints, Mapping)
+        and 'dimension_shape' in constraints
+        and constraints['dimension_shape'] is not None
+        and parse_dimension_spec(constraints['dimension_shape']).is_auto
+        and not constraints.get('fixed_axes')
+    ):
+        wave['dimension_shape'] = 'auto'
+        if max_combos is None:
+            deliv = constraints.get('delivery')
+            if isinstance(deliv, Mapping):
+                val = deliv.get('max_deliveries') or deliv.get('min_deliveries')
+                if type(val) is int and 1 <= val <= 4096:
+                    max_combos = val
     if model_fully_resident is None and isinstance(constraints, Mapping):
         model_fully_resident = constraints.get('model_fully_resident')
     if dimension_shape is not None:
@@ -200,7 +343,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         telem = telemetry_out if telemetry_out is not None else {}
         selected = variant_matrix.plan_dimensional_wave(
             slots, **wave, max_combos=max_combos, predictor=predictor,
-            tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store) if tactic_history is None else (),
+            tactics_ledger=(*(tactics_ledger.matrix_negative_rules(tactics_store) if tactic_history is None else ()),
+                            *additional_negative_rules),
             tactic_history=tactic_history,
             ranking_mode=ranking_mode, include_stock_control=inc_stock, fixed_controls=fixed_controls,
             telemetry_out=telem, kernel_profile=kernel_profile, profile_bindings=bindings, release_store=tactics_store,
@@ -208,6 +352,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             screening_context=screening_context, target_profile=resolved_target,
             quality_authority=(tactics_store, quality_parent_identity, model_id),
             base_commit=(task.get('source') or {}).get('pre_integration_commit'),
+            matrix_prediction=matrix_prediction,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(
@@ -231,6 +376,114 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         kernel_profile=kernel_profile, profile_bindings=bindings,
         model_fully_resident=model_fully_resident, screened_out=screened_out, screening_context=screening_context,
     )
+
+
+def engine_recipe_choices(recipe):
+    """Translate an executable engine recipe into its stable C/R slot choices."""
+    from .release import digest_of
+
+    if (not isinstance(recipe, dict) or recipe.keys() != {'flash_attention', 'speculation'}
+            or type(recipe['flash_attention']) is not bool):
+        raise ValueError('Invalid engine recipe')
+    speculation = recipe['speculation']
+    if speculation is not None and (
+        not isinstance(speculation, dict) or speculation.keys() - {'tuning'} != {'mode', 'batch', 'lookup', 'exact'}
+        or not isinstance(speculation['mode'], str)
+        or speculation['mode'] not in {'ngram-mod', 'ngram-simple', 'ngram-map-k'}
+        or type(speculation['batch']) is not int or not 2 <= speculation['batch'] <= 8
+        or type(speculation['lookup']) is not int or not 1 <= speculation['lookup'] <= 32
+        or type(speculation['exact']) is not bool
+    ):
+        raise ValueError('Invalid speculative decoding recipe')
+    if speculation is not None and 'tuning' in speculation:
+        from .engine_generation import check
+        check(speculation)
+    return {'flash_attention': 'on' if recipe['flash_attention'] else 'off',
+            'speculation': 'disabled' if speculation is None else digest_of(speculation)}
+
+
+def engine_experiment_admission_binding(request):
+    """Return the immutable inputs a Scheduler admission must acknowledge."""
+    from .release import digest_of
+
+    decision = request.get('cross_run_decision')
+    required = {
+        'wave', 'parent_recipe', 'parent_report_sha256', 'execution_constraints', 'excluded_recipes', 'strategy',
+    }
+    if (not isinstance(decision, dict) or decision.keys() not in (required, required | {'source'}, required | {'prediction'})
+            or type(decision['wave']) is not int or not 1 <= decision['wave'] <= 2**53 - 1
+            or not isinstance(decision['strategy'], str) or not decision['strategy'].strip()
+            or not isinstance(decision['excluded_recipes'], list)
+            or not isinstance(decision['parent_report_sha256'], str)
+            or not re.fullmatch(r'[a-f0-9]{64}', decision['parent_report_sha256'])):
+        raise ValueError('Invalid engine cross-run decision or parent report')
+    parent = engine_recipe_choices(decision['parent_recipe'])
+    candidate = engine_recipe_choices(request['recipe'])
+    if 'prediction' in decision:
+        prediction = decision['prediction']
+        if (not isinstance(prediction, dict)
+                or prediction.keys() != {'request_id', 'decision_digest', 'snapshot_digest', 'policy'}
+                or not isinstance(prediction['request_id'], str) or not prediction['request_id'].strip()
+                or any(not isinstance(prediction[key], str) or not re.fullmatch(r'[a-f0-9]{64}', prediction[key])
+                       for key in ('decision_digest', 'snapshot_digest'))
+                or not isinstance(prediction['policy'], dict) or prediction['policy'].keys() != {'method', 'revision'}):
+            raise ValueError('Prediction decision must identify its reserved snapshot and approved revision')
+        from .prediction import PolicyPin
+        PolicyPin(**prediction['policy'])
+    if 'source' in decision:
+        source = decision['source']
+        if (not isinstance(source, dict) or source.keys() != {
+                'parent_head_tree', 'head_tree', 'cc_sha256', 'bundle_sha256'}
+                or any(not isinstance(value, str) or not re.fullmatch(
+                    r'[0-9a-f]{40}' if key.endswith('tree') else r'[0-9a-f]{64}', value)
+                       for key, value in source.items())
+                or source['parent_head_tree'] == source['head_tree'] or candidate != parent
+                or decision['strategy'] != 'source-candidate' or decision['excluded_recipes']):
+            raise ValueError('A source candidate must isolate one changed tree with fixed runtime settings')
+        parent['source_tree'] = source['parent_head_tree']
+        candidate['source_tree'] = source['head_tree']
+    raw_constraints = decision['execution_constraints']
+    constraints = matrix_wave_options(raw_constraints)
+    if (not isinstance(raw_constraints, dict) or raw_constraints.keys() != {'parent_winner', 'dimension_shape'}
+            or constraints != raw_constraints or constraints['parent_winner'] != parent):
+        raise ValueError('Engine decision must pin the exact Scheduler parent_winner and C/D/R shape')
+    shape = {'C': 1 + ('source' in decision or candidate['flash_attention'] != parent['flash_attention']), 'D': 1,
+             'R': 1 + (candidate['speculation'] != parent['speculation'])}
+    if constraints['dimension_shape'] != shape or candidate == parent:
+        raise ValueError('Engine recipe must change exactly the declared C/D/R dimensions from its parent')
+    excluded = [engine_recipe_choices(recipe) for recipe in decision['excluded_recipes']]
+    if candidate in excluded:
+        raise ValueError('Engine recipe is excluded by retained case evidence')
+    return {
+        'job_id': request['job_id'], 'wave': decision['wave'], 'execution_constraints': constraints,
+        'parent_report_sha256': decision['parent_report_sha256'], 'recipe': request['recipe'],
+        'decision_sha256': digest_of(decision), 'selected': {'parent': parent, 'candidate': candidate},
+    }
+
+
+def admit_engine_experiment(request, *, tactics_store=None):
+    """Admit the private Lab's single candidate through the native M2 matrix planner."""
+    from .variant_matrix import SlotOption, SlotSpec
+
+    ack = engine_experiment_admission_binding(request)
+    parent, candidate = (ack['selected'][key] for key in ('parent', 'candidate'))
+    slots = tuple(
+        SlotSpec(slot, (), tuple(SlotOption(name) for name in sorted({'stock', parent[slot], candidate[slot]})),
+                 dimension=dimension)
+        for slot, dimension in (('flash_attention', 'C'), ('speculation', 'R'), ('source_tree', 'C'))
+        if slot in parent
+    )
+    excluded = [engine_recipe_choices(recipe) for recipe in request['cross_run_decision']['excluded_recipes']]
+    scoped_rules = [{'matrix_options': choices} for choices in excluded if choices != parent]
+    selected = plan_matrix_batch(
+        slots, task={'execution_constraints': ack['execution_constraints']},
+        max_combos=2, ranking_mode='post_cartesian', include_stock_control=False,
+        predictor=lambda combo: int(combo.choices == candidate),
+        tactics_store=tactics_store, additional_negative_rules=scoped_rules,
+    )
+    if [combo.choices for combo in selected] != [parent, candidate]:
+        raise ValueError('M2 Scheduler matrix did not admit the exact parent and candidate')
+    return ack
 
 
 def _contracts(host, task):

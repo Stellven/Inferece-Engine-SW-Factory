@@ -455,3 +455,44 @@ def test_direct_combine_cdr_resolves_target_profile_from_options_and_constraints
         predictor=lambda _c: 42.0,
     )
     assert res_custom is not None and json.loads(Path(res_custom['report_path']).read_text())['target_profile'] == 'custom-h200-node'
+
+
+def test_direct_combine_cdr_respects_model_fully_resident_and_out_of_core_traits(tmp_path):
+    """try_direct_combine_cdr reads model_fully_resident from constraints and filters out_of_core options."""
+    import json
+    from jiuwenswarm.factory import scheduler_direct
+
+    class _MockHost:
+        home = tmp_path
+
+        def get_task(self, _task_id):
+            return {
+                'task_id': _task_id,
+                'constraints': {'target_profile': 'bluezone-sm89', 'model_fully_resident': True},
+            }
+
+    d_slot = SlotSpec(
+        name='D_cache',
+        dimension='D',
+        owned_paths=(),
+        options=(
+            SlotOption(name='stock'),
+            SlotOption(name='disk_offload', env_flags={'OFFLOAD': '1'}, cdr_traits=('memory_regime:out_of_core',)),
+            SlotOption(name='in_mem_kv', env_flags={'KV_OPT': '1'}, cdr_traits=('kv_opt',)),
+        ),
+    )
+    node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
+    res = scheduler_direct.try_direct_combine_cdr(
+        host=_MockHost(),
+        task_id='t-resident',
+        node=node,
+        wave_dir=tmp_path / 'wave-resident',
+        data_slot=d_slot,
+        predictor=lambda _c: 55.0,
+    )
+    assert res is not None
+    report = json.loads(Path(res['report_path']).read_text(encoding='utf-8'))
+    assert report['predictor_context']['model_fully_resident'] is True
+    chosen_d = {row['choices'].get('D_cache') for row in report['matrix']}
+    assert 'disk_offload' not in chosen_d
+    assert 'in_mem_kv' in chosen_d or 'stock' in chosen_d

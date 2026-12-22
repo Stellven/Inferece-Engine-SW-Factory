@@ -807,10 +807,66 @@ def try_direct_combine_cdr(
     from .scheduler import matrix_wave_options
 
     selection_options = selection_options or {}
+    # Hydrate live tactics ledger/history, kernel profile, and residency flag from host/constraints.
+    tactic_history = selection_options.get('tactic_history')
+    if (tactic_history is None or tactics_ledger is None) and host is not None and hasattr(host, '_db'):
+        from . import tactics_ledger as tactics_ledger_mod
+        if tactic_history is None:
+            try:
+                tactic_history = tactics_ledger_mod.list_tactics(host, limit=None)
+            except Exception:
+                tactic_history = None
+        if tactics_ledger is None:
+            try:
+                tactics_ledger = tactics_ledger_mod.matrix_negative_rules(host)
+            except Exception:
+                tactics_ledger = None
+
+    kernel_profile = selection_options.get('kernel_profile')
+    if kernel_profile is None and host is not None and hasattr(host, 'artifact_bytes'):
+        try:
+            raw_kp = host.artifact_bytes(task_id, 'gui:kernel-profile.json')
+            parsed_kp = json.loads(raw_kp)
+            if isinstance(parsed_kp, dict):
+                kernel_profile = parsed_kp
+        except (NotFound, ValueError, TypeError, OSError):
+            kernel_profile = None
+
+    model_fully_resident = selection_options.get('model_fully_resident')
+    if model_fully_resident is None and type(constraints.get('model_fully_resident')) is bool:
+        model_fully_resident = constraints['model_fully_resident']
+
+    raw_parent_tok_s = selection_options.get('parent_tok_s', constraints.get('parent_tok_s'))
+    parent_tok_s = (
+        float(raw_parent_tok_s)
+        if type(raw_parent_tok_s) in (int, float) and raw_parent_tok_s > 0
+        else None
+    )
+    model_id = (
+        selection_options.get('model_id')
+        or constraints.get('model_id')
+        or (source.get('model_id') if isinstance(source, dict) else None)
+    )
+    predictor_history = []
+    for row in (tactic_history or ()):
+        if not isinstance(row, dict):
+            continue
+        vals = row.get('values') if isinstance(row.get('values'), dict) else row
+        if vals.get('target_profile') and vals['target_profile'] != target:
+            continue
+        if model_id and vals.get('model_id') and vals['model_id'] != model_id:
+            continue
+        predictor_history.append(vals)
+
     # 2. Actor + Checker via cdr_pipeline + official scheduler.select_cdr_wave.verify
     if predictor is None:
         roofline = DefaultRooflinePredictor()
-        predictor = lambda c: roofline.score(c, target_profile=target).predicted_tok_s
+        predictor = lambda c: roofline.score(
+            c,
+            target_profile=target,
+            history=predictor_history,
+            parent_tok_s=parent_tok_s,
+        ).predicted_tok_s
     wave_options = matrix_wave_options(constraints, deliveries=budget)
     # A lane is a binary choice, not an axis width. Bound the scoring pool
     # before ranking when the campaign specifies a smaller Cartesian product.
@@ -859,9 +915,9 @@ def try_direct_combine_cdr(
         base_commit=resolved_base,
         matrix_prediction=matrix_prediction,
         tactics_ledger=tactics_ledger,
-        tactic_history=selection_options.get('tactic_history'),
-        kernel_profile=selection_options.get('kernel_profile'),
-        model_fully_resident=selection_options.get('model_fully_resident'),
+        tactic_history=tactic_history,
+        kernel_profile=kernel_profile,
+        model_fully_resident=model_fully_resident,
         predictor=predictor,
         accept_combo=compose_candidate if resolved_repo is not None and resolved_base is not None
         and matrix_prediction is None else None,
@@ -909,6 +965,12 @@ def try_direct_combine_cdr(
 
     report['skipped_lanes'] = skipped_lanes
     report['activated_env_flags'] = activated_env_flags
+    report['predictor_context'] = {
+        'tactic_history_count': len(tactic_history or ()),
+        'tactics_rules_count': len(tactics_ledger or ()),
+        'has_kernel_profile': kernel_profile is not None,
+        'model_fully_resident': model_fully_resident,
+    }
     report['composition_rejections'] = [dict(choices=dict(choices), conflict=conflict)
                                         for choices, conflict in rejected.items()]
     report_path, heatmap_path = cdr_pipeline.write_cdr_artifacts(out_dir, report, heatmap)

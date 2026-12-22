@@ -224,6 +224,9 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS, *, node=None, summary=Fals
     text = _read_text(folder / 'cc.yaml')
     declaration = parse_declaration(text) or {}
     view = dict(entry)
+    for meta_key in ('regime', 'prior'):
+        if meta_key not in view and meta_key in declaration:
+            view[meta_key] = declaration[meta_key]
     try:
         audience_roles = read_audience_roles(declaration, folder)['capabilities']
     except ValueError as exc:
@@ -792,9 +795,12 @@ def _model_capsules(known, eligible, node, advisory, detail):
                 view = capsule_view(cc_id, row, 0, node=node, summary=True)
             except (OSError, ValueError, KeyError):
                 view = row
-            for key in ('capabilities', 'checker_tools_by_output', 'checker_binding_unavailable'):
+            for key in ('capabilities', 'checker_tools_by_output', 'checker_binding_unavailable', 'regime', 'prior'):
                 if key in view:
                     summary[key] = view[key]
+        for meta_key in ('regime', 'prior'):
+            if meta_key not in summary and meta_key in row:
+                summary[meta_key] = row[meta_key]
         result[cc_id] = summary
     return result
 
@@ -902,6 +908,49 @@ def _source_access(task, prelim, known, advisory):
                 node_source_reads=reads, purpose='Pinned file anchors, symbols and call paths.')
 
 
+def _nsys_kernel_profile_summary(host, task_id):
+    """Extract a compact, bounded summary of gui:kernel-profile.json when present."""
+    if host is None or not hasattr(host, 'artifact_bytes'):
+        return None
+    from .store import NotFound
+
+    try:
+        raw = host.artifact_bytes(task_id, 'gui:kernel-profile.json')
+        doc = json.loads(raw)
+    except (NotFound, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    tier3a = doc.get('tier3a') if isinstance(doc.get('tier3a'), dict) else {}
+    tier3b = doc.get('tier3b') if isinstance(doc.get('tier3b'), dict) else {}
+    top_rows = tier3a.get('top_kernels') if isinstance(tier3a.get('top_kernels'), list) else doc.get('top_kernels')
+    top_kernels = []
+    for row in (top_rows or ())[:5]:
+        if not isinstance(row, dict):
+            continue
+        pct = row.get('pct_of_decode')
+        if pct is None:
+            pct = row.get('pct')
+        top_kernels.append({'name': str(row.get('name', ''))[:120], 'pct': pct})
+    bottleneck = doc.get('bottleneck') or doc.get('bottleneck_class')
+    if not bottleneck:
+        try:
+            from . import profile_measurements
+            projected = profile_measurements.project_native(doc) if 'context' in doc else None
+            if projected:
+                bottleneck = projected.get('bottleneck_class')
+        except (ValueError, TypeError, KeyError):
+            bottleneck = None
+    bw = tier3b.get('achieved_bw_gb_s')
+    if bw is None:
+        bw = doc.get('achieved_bw_gb_s')
+    if bw is None:
+        bw = doc.get('bandwidth_gb_s')
+    if not bottleneck and bw is None and not top_kernels:
+        return None
+    return {'bottleneck': bottleneck, 'bandwidth_gb_s': bw, 'top_kernels': top_kernels}
+
+
 def finalize_brief(store, task_id, node_id, *, model_packet=False):
     from .contract import load_for_task
     from .node_finalize import draft_final
@@ -966,6 +1015,9 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                              if note.get('text') and note.get('node_id') == scope), None)
         if current_note:
             fixed['latest_operator_note'] = current_note
+    nsys_summary = _nsys_kernel_profile_summary(host, task_id)
+    if nsys_summary is not None:
+        performance = dict(performance or {}, nsys_kernel_profile=nsys_summary)
     if performance:
         fixed['performance_context'] = performance
     from itertools import islice

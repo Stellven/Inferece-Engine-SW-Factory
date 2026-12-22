@@ -488,6 +488,13 @@ def _is_expert_offload(slot_name, option_name):
     return option_name != 'stock' and EXPERT_OFFLOAD in (slot_name, option_name)
 
 
+def _is_out_of_core(option):
+    if option.name == 'stock':
+        return False
+    traits = option.cdr_traits or ()
+    return 'memory_regime:out_of_core' in traits or 'out_of_core' in traits
+
+
 def screening_option_sha256(slot, option):
     """Identify the sealed option and its slot for reuse of a measured rejection."""
     return digest_of(dict(
@@ -529,7 +536,8 @@ def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_
     for slot in slots:
         options = tuple(option for option in slot.options
                         if not (excluded and (slot.name, option.name, screening_option_sha256(slot, option)) in excluded)
-                        and not (model_fully_resident and _is_expert_offload(slot.name, option.name)))
+                        and not (model_fully_resident and (_is_expert_offload(slot.name, option.name)
+                                                           or _is_out_of_core(option))))
         if len(options) != len(slot.options):
             # An excluded option may have supplied the slot's only dimension trait.
             dimension = _slot_dimension(slot) if dimensional else slot.dimension

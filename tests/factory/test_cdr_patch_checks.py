@@ -156,3 +156,136 @@ def test_host_runs_bound_tool_once_and_checks_reserved_diff(monkeypatch, result)
         checks._deterministic_node_check(*args)
         assert values['passed'] is (result == 'pass'), values
     assert calls == [tool]
+
+
+def test_try_direct_combine_cdr_hydrates_live_context_and_records_predictor_context(tmp_path):
+    """try_direct_combine_cdr hydrates tactics, kernel profile, and model_fully_resident from host."""
+    import json
+    from jiuwenswarm.factory import scheduler_direct, tactics_ledger
+    from jiuwenswarm.factory.store import Store
+
+    home = tmp_path / 'factory-home'
+    with Store(home) as store:
+        store.create_task({
+            'task_id': 't-hydrate',
+            'objective': 'Hydrate RSI context',
+            'constraints': {'target_profile': 'bluezone-sm89', 'model_fully_resident': True, 'parent_tok_s': 100.0},
+        })
+        tactics_ledger.record_tactic(
+            store,
+            't-hydrate',
+            tactic_id='tac-repeat',
+            hypothesis='Test repeat combo penalty',
+            outcome='rejected',
+            target_profile='bluezone-sm89',
+            matrix_options={'C_base': 'stock', 'D_data': 'stock', 'R_runtime': 'cuda_graph'},
+        )
+        kp = {
+            'schema': 'factory.kernel-profile/1',
+            'bottleneck_class': 'memory_bw',
+            'achieved_bw_gb_s': 650.0,
+            'top_kernels': [{'name': 'ggml_cuda_mmvq', 'pct_of_decode': 52.0}],
+        }
+        kp_path = tmp_path / 'kp.json'
+        kp_path.write_text(json.dumps(kp), encoding='utf-8')
+        store.put_artifact('t-hydrate', 'gui:kernel-profile.json', kp_path, 'application/json', None)
+
+        node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
+        res = scheduler_direct.try_direct_combine_cdr(
+            store, 't-hydrate', node, wave_dir=tmp_path / 'wave',
+        )
+        assert res is not None
+        report = json.loads(Path(res['report_path']).read_text(encoding='utf-8'))
+        pctx = report['predictor_context']
+        assert pctx['tactic_history_count'] >= 1
+        assert pctx['has_kernel_profile'] is True
+        assert pctx['model_fully_resident'] is True
+        assert isinstance(pctx['tactics_rules_count'], int)
+
+        # Verify novelty penalty (0.85x) lowered the repeated cuda_graph score relative to a fresh run.
+        with_hist = {
+            row['choices'].get('R_runtime'): row['predicted_tok_s']
+            for row in report['matrix']
+        }
+        res_no_hist = scheduler_direct.try_direct_combine_cdr(
+            host=None,
+            task_id='t-no-hist',
+            node=node,
+            wave_dir=tmp_path / 'wave-fresh',
+            selection_options={'target_profile': 'bluezone-sm89', 'parent_tok_s': 100.0},
+        )
+        fresh_report = json.loads(Path(res_no_hist['report_path']).read_text(encoding='utf-8'))
+        without_hist = {
+            row['choices'].get('R_runtime'): row['predicted_tok_s']
+            for row in fresh_report['matrix']
+        }
+        assert 'cuda_graph' in with_hist and 'cuda_graph' in without_hist
+        assert with_hist['cuda_graph'] < without_hist['cuda_graph']
+        assert pytest.approx(with_hist['cuda_graph'] / without_hist['cuda_graph'], rel=0.02) == 0.85
+
+
+def test_gui_wave_executor_defaults_profiling_tier3a_and_allows_opt_out(monkeypatch):
+    """gui_wave_executor enables nsys tier3a by default on Bluezone while respecting explicit opt-out."""
+    from jiuwenswarm.factory import gui_wave_executor
+
+    monkeypatch.setattr(gui_wave_executor.shutil, 'which', lambda _name: None)
+    default_pol = gui_wave_executor._default_profiling_policy({'target_profile': 'bluezone-sm89'})
+    assert default_pol is not None and default_pol['profile_tier'] == 'tier3a'
+
+    assert gui_wave_executor._default_profiling_policy({'target_profile': 'bluezone-sm89', 'profiling': {}}) is None
+    assert gui_wave_executor._default_profiling_policy(
+        {'target_profile': 'bluezone-sm89', 'profiling': {'profile_tier': 'off'}},
+    ) is None
+
+
+def test_variant_matrix_eligible_slots_filters_out_of_core_when_resident():
+    """_eligible_slots filters out_of_core options when model_fully_resident=True while keeping stock."""
+    from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, _eligible_slots
+
+    slot = SlotSpec(
+        name='D_residency',
+        dimension='D',
+        owned_paths=(),
+        options=(
+            SlotOption(name='stock'),
+            SlotOption(name='nvme_stream', env_flags={'A': '1'}, cdr_traits=('memory_regime:out_of_core',)),
+            SlotOption(name='pinned_spill', env_flags={'B': '1'}, cdr_traits=('out_of_core',)),
+            SlotOption(name='kv_q8', env_flags={'C': '1'}, cdr_traits=('kv_quant',)),
+        ),
+    )
+    filtered = _eligible_slots((slot,), True)
+    kept_names = [opt.name for opt in filtered[0].options]
+    assert kept_names == ['stock', 'kv_q8']
+
+    unfiltered = _eligible_slots((slot,), False)
+    assert [opt.name for opt in unfiltered[0].options] == ['stock', 'nvme_stream', 'pinned_spill', 'kv_q8']
+
+
+def test_scheduler_brief_nsys_kernel_profile_summary(tmp_path):
+    """_nsys_kernel_profile_summary extracts compact bounded nsys summary from gui:kernel-profile.json."""
+    import json
+    from jiuwenswarm.factory import scheduler_brief
+    from jiuwenswarm.factory.store import Store
+
+    with Store(tmp_path / 'brief-home') as store:
+        store.create_task({'task_id': 't-kp', 'objective': 'Test nsys brief'})
+        doc = {
+            'schema': 'factory.kernel-profile/1',
+            'bottleneck_class': 'memory_bw',
+            'tier3b': {'achieved_bw_gb_s': 712.5},
+            'tier3a': {
+                'top_kernels': [
+                    {'name': f'kernel_{i}', 'pct_of_decode': 20.0 - i}
+                    for i in range(7)
+                ],
+            },
+        }
+        kp_path = tmp_path / 'kp.json'
+        kp_path.write_text(json.dumps(doc), encoding='utf-8')
+        store.put_artifact('t-kp', 'gui:kernel-profile.json', kp_path, 'application/json', None)
+        summary = scheduler_brief._nsys_kernel_profile_summary(store, 't-kp')
+        assert summary is not None
+        assert summary['bottleneck'] == 'memory_bw'
+        assert summary['bandwidth_gb_s'] == 712.5
+        assert len(summary['top_kernels']) == 5
+        assert summary['top_kernels'][0] == {'name': 'kernel_0', 'pct': 20.0}

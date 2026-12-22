@@ -229,3 +229,16 @@ work and the evidence that governed it.
 ## Deterministic host-verified nodes
 
 When a preliminary node contract sets `verifier.review: false` (e.g., custody or exploratory source delivery), preserve `verifier.review: false` and bind only the preliminary CCs without adding extra CCs or turning on whole-node semantic review.
+
+## Doctrine (Anti-Fragility & Lab-First)
+
+1. **A lane's job is one thing:** produce a patch that compiles and prints its active marker.
+2. **The Lab is the judge** of speed, TTFT, and exact same-quant parity. Do not re-argue them in prose.
+3. **Code decides what code can decide:** hashes, diff paths, compile exit codes, flag names, arm env, and matrix cells are set by host code — no LLM turn re-derives them.
+4. **No new check without deleting a check** (or citing a real defect the Lab would have missed).
+5. **Checkers/verifiers are cursory and fast:** block only on compile failure, missing active marker, unowned file edit, or empty/unapplicable patch.
+6. **One repair turn** on raw host error; a second failure ends that lane so sibling lanes and the matrix keep moving.
+7. **Contracts are inherited, not rewritten.** Preserve `verifier.review: false` and do not add criteria beyond the planner's.
+8. **Default-on candidate arms:** each lane's opt-in flag ships enabled in its arm env. Stock is the control arm.
+9. **No failbaiting & no prose bloat:** keep user intent clean; pass profiles and past-run deltas as structured data.
+10. **Measure the machinery:** report wall time per stage, LLM turns per node, and check attempts per node.

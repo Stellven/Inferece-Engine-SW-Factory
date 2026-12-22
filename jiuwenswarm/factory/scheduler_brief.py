@@ -908,6 +908,39 @@ def _source_access(task, prelim, known, advisory):
                 node_source_reads=reads, purpose='Pinned file anchors, symbols and call paths.')
 
 
+
+def _past_run_deltas(host, task_id, task, limit=8):
+    """Return compact recent (technique, env_flag, tok_s, delta_x, parity) rows for this target/model."""
+    if host is None or not hasattr(host, '_db'):
+        return []
+    try:
+        from . import tactics_ledger
+        rows = tactics_ledger.list_tactics(host, limit=64) or []
+    except Exception:
+        return []
+    target_profile = (task.get('target') or {}).get('profile') if isinstance(task.get('target'), dict) else None
+    model_info = ((task.get('subject') or {}).get('model') or {}) if isinstance(task.get('subject'), dict) else {}
+    model_id = model_info.get('model_id') or model_info.get('description') or None
+    out = []
+    for row in rows:
+        vals = row.get('values') if isinstance(row, dict) and isinstance(row.get('values'), dict) else row
+        if not isinstance(vals, dict):
+            continue
+        if target_profile and vals.get('target_profile') and vals['target_profile'] != target_profile:
+            continue
+        if model_id and vals.get('model_id') and vals['model_id'] != model_id:
+            continue
+        entry = {
+            k: vals[k]
+            for k in ('technique', 'tactic', 'env_flag', 'flag', 'measured_tok_s', 'decode_tok_s', 'delta_x', 'speedup_x', 'parity', 'outcome')
+            if vals.get(k) is not None
+        }
+        if entry:
+            out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
+
 def _nsys_kernel_profile_summary(host, task_id):
     """Extract a compact, bounded summary of gui:kernel-profile.json when present."""
     if host is None or not hasattr(host, 'artifact_bytes'):
@@ -1018,6 +1051,9 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     nsys_summary = _nsys_kernel_profile_summary(host, task_id)
     if nsys_summary is not None:
         performance = dict(performance or {}, nsys_kernel_profile=nsys_summary)
+    past_deltas = _past_run_deltas(host, task_id, task)
+    if past_deltas:
+        performance = dict(performance or {}, past_run_deltas=past_deltas)
     if performance:
         fixed['performance_context'] = performance
     from itertools import islice

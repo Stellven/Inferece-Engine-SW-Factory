@@ -624,7 +624,8 @@ def pending(host, task, node, closing=False):
 
     ``closing``: the node is being marked done now; also require the frozen dispatch binding current and the
     checked candidate unchanged."""
-    if _direct_combine_cdr_receipt(host, task['task_id'], node, node.get('evidence_ids') or ()):
+    if (_direct_combine_cdr_receipt(host, task['task_id'], node, node.get('evidence_ids') or ())
+            or _direct_fast_inspect_receipt(host, task['task_id'], node, node.get('evidence_ids') or ())):
         return None
     strict = closing or node.get('state') != 'done'
     context, reason = _context(host, task, node, strict)
@@ -728,6 +729,26 @@ def running_problem(host, task, node):
     return None
 
 
+
+
+def _direct_fast_inspect_receipt(host, task_id, node, evidence_ids):
+    """Return the obs_id when an inspect node cites a host-direct fast inspect observation."""
+    if node.get('kind') != 'inspect' or not evidence_ids or not hasattr(host, 'read'):
+        return None
+    if os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() not in ('1', 'true', 'yes'):
+        return None
+    for eid in evidence_ids:
+        try:
+            row = host.read(task_id, eid)
+        except NotFound:
+            continue
+        if (isinstance(row, dict)
+                and row.get('kind') == 'direct_fast_inspect'
+                and (row.get('host_run') or {}).get('by') == 'controller'
+                and (row.get('values') or {}).get('node_id') == node.get('node_id')):
+            return eid
+    return None
+
 def _direct_combine_cdr_receipt(host, task_id, node, evidence_ids):
     """Return the obs_id when a bound combine_cdr node cites a host-verified direct_combine_cdr observation.
 
@@ -766,7 +787,8 @@ def gate(host, task_id, before, after):
         if node['state'] == 'done' and previous != 'done':
             if custody_receipt(host, task, node, node['evidence_ids']):
                 continue
-            if _direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids']):
+            if (_direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids'])
+                    or _direct_fast_inspect_receipt(host, task_id, node, node['evidence_ids'])):
                 continue
             reason = pending(host, task, node, closing=True)
             if reason:

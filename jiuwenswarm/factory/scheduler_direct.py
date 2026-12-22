@@ -252,6 +252,7 @@ def try_direct_reuse_inspect(host, task_id, node):
                 dict(
                     kind='direct_fast_inspect',
                     source_artifacts=[artifact_id],
+                    host_run=dict(by='controller', module=__name__),
                     values=dict(
                         node_id=node['node_id'],
                         summary=f'Host-direct fast inspect completed for {node["node_id"]} (0 LLM turns).',

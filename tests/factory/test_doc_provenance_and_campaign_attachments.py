@@ -816,10 +816,13 @@ def test_control_11_upload_manifest_validation_crlf_parity_and_tamper_guards(
     )
     assert resp_res.status_code == 400
 
-    # 11c. POST /continuous-runs rejects inline content_base64, path, cuda-op-profile, wrong sha256
+    # 11c. POST /continuous-runs accepts upload response manifests directly (M4: zero manual field stripping)
+    # and rejects inline content_base64, path, cuda-op-profile, wrong sha256.
     base_camp = {'prompt': 'Optimize decode latency on Bluezone.', 'iterations_k': 1, 'deliveries_per_run': 1}
-    manifest_md = {k: md_entry[k] for k in ('id', 'role', 'format', 'sha256', 'size_bytes', 'note')}
-    manifest_pdf = {k: pdf_entry[k] for k in ('id', 'role', 'format', 'sha256', 'size_bytes')}
+    assert 'filename' not in md_entry
+    assert 'filename' not in pdf_entry
+    manifest_md = md_entry
+    manifest_pdf = pdf_entry
 
     bad_payloads = [
         dict(base_camp, attachments=[dict(manifest_md, content_base64='YWJj')]),
@@ -1242,3 +1245,318 @@ def test_control_11_pdf_full_extraction_requires_pypdf(tmp_path: Path) -> None:
     contract = requirements.load(work / 'contract.yaml')
     gui_wave_executor._verify_contract_attachments(contract, manifest)
     assert ai_planner.admit_contract(contract)['admitted'] is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 3.5 (T8) negative controls: H7, H8, M3, M4, M6
+# ---------------------------------------------------------------------------
+
+def test_h7_matching_substitution_and_inline_tamper_fail(tmp_path: Path) -> None:
+    work, contract, docs = _make_base_contract_with_doc_citation(tmp_path)
+    chunk_file = work / 'extracted_docs' / 'doc-a.chunks.json'
+    payload = json.loads(chunk_file.read_text(encoding='utf-8'))
+
+    # Replace BOTH chunk text AND quote in contract while preserving source_sha256!
+    fake_quote = 'Fabricated replacement quote anchored only in tampered chunk.'
+    orig_sha = payload['source_sha256']
+    assert orig_sha == docs['doc-a']['sha256']
+    for ch in payload['chunks']:
+        if ch.get('chunk_id') == 'C2':
+            ch['text'] = fake_quote
+            ch['char_range'] = [0, len(fake_quote)]
+    chunk_file.write_text(json.dumps(payload, indent=1), encoding='utf-8')
+    tampered_contract = copy.deepcopy(contract)
+    tampered_contract['obligations'][5]['from']['doc']['quote'] = fake_quote
+    tampered_path = work / 'contract-matching-sub.yaml'
+    _dump_yaml(tampered_path, tampered_contract)
+
+    chk = _run_check_core(
+        '--request', str(work / 'request.json'),
+        '--contract', str(tampered_path),
+        '--ontology', str(ONTOLOGY),
+        '--work-dir', str(work),
+        '--quiet',
+    )
+    assert chk.returncode != 0, 'matching substitution (chunks.json text + quote) must fail closed'
+    assert '[SOURCE] /obligations/5/from/doc/' in chk.stdout, chk.stdout
+
+    # Also test inline ground.yaml matching substitution while preserving sha256.
+    ground_path = work / 'ground.yaml'
+    ground_doc = yaml.safe_load(ground_path.read_text(encoding='utf-8'))
+    for d in ground_doc['user_resources']['documents']:
+        if d.get('id') == 'doc-b':
+            d['text'] = fake_quote
+    _dump_yaml(ground_path, ground_doc)
+    inline_contract = copy.deepcopy(contract)
+    inline_contract['obligations'][5]['from']['doc'] = {
+        'doc_id': 'doc-b',
+        'sha256': docs['doc-b']['sha256'],
+        'chunk_id': 'C1',
+        'quote': fake_quote,
+    }
+    inline_path = work / 'contract-inline-sub.yaml'
+    _dump_yaml(inline_path, inline_contract)
+    chk_inline = _run_check_core(
+        '--request', str(work / 'request.json'),
+        '--contract', str(inline_path),
+        '--ontology', str(ONTOLOGY),
+        '--work-dir', str(work),
+        '--quiet',
+    )
+    assert chk_inline.returncode != 0, 'inline ground.yaml matching substitution must fail closed'
+    assert '[SOURCE] /obligations/5/from/doc/' in chk_inline.stdout, chk_inline.stdout
+
+
+def test_h7_duplicate_chunk_ids_rejected(tmp_path: Path) -> None:
+    work, _, _ = _make_base_contract_with_doc_citation(tmp_path)
+    chunk_file = work / 'extracted_docs' / 'doc-a.chunks.json'
+    payload = json.loads(chunk_file.read_text(encoding='utf-8'))
+    dup = copy.deepcopy(payload['chunks'][-1])
+    dup['text'] = 'Duplicate chunk shadowing earlier entry.'
+    payload['chunks'].append(dup)
+    chunk_file.write_text(json.dumps(payload, indent=1), encoding='utf-8')
+
+    chk = _run_check_core(
+        '--request', str(work / 'request.json'),
+        '--contract', str(work / 'contract.yaml'),
+        '--ontology', str(ONTOLOGY),
+        '--work-dir', str(work),
+        '--quiet',
+    )
+    assert chk.returncode != 0, 'duplicate chunk_id must fail closed'
+    assert 'duplicate chunk_id' in chk.stdout.lower(), chk.stdout
+
+
+def test_h7_dewrap_preserves_lexical_hyphens() -> None:
+    sys.path.insert(0, str(REPO / 'system-ontology' / 'compiler' / 'scripts'))
+    import grounding_checks
+
+    assert grounding_checks.quote_anchored_in_text('data compression saves VRAM', 'data compres-\nsion saves VRAM') is True
+    assert grounding_checks.quote_anchored_in_text('data compression saves VRAM', 'data compres-\r\nsion saves VRAM') is True
+    assert grounding_checks.quote_anchored_in_text('strict nonregression required', 'strict non-regression required') is False
+    assert grounding_checks.quote_anchored_in_text('must use readonly mount', 'must use read-only mount') is False
+    assert grounding_checks.quote_anchored_in_text('uses f16kv cache layout', 'uses f16-kv cache layout') is False
+    assert grounding_checks.dewrap_hyphenated('non-regression f16-kv read-only') == 'non-regression f16-kv read-only'
+
+
+def test_h8_materialize_creates_private_immutable_copy_no_hardlink(tmp_path: Path) -> None:
+    from jiuwenswarm.factory import attachments
+
+    wave_root = tmp_path / 'waves'
+    content = (f'# Private Spec\n{DOC_A_UNIQUE_C1}\n' * 80).encode('utf-8')
+    staged = attachments.stage_campaign_attachments(
+        wave_root,
+        {'docs': [{'filename': 'spec.md', 'id': 'spec-a', 'role': 'design_spec', 'content': content.decode('utf-8')}]},
+    )
+    manifest = list(staged)
+    assert 'filename' not in manifest[0]
+    campaign_id = 'crun-123456abcdef'
+    attachments.materialize_campaign_attachments(wave_root, campaign_id, manifest)
+    blob_path = wave_root / '.attachments' / 'sha256' / f'{manifest[0]["sha256"]}.md'
+    dest_path = wave_root / campaign_id / 'attachments' / 'spec-a.md'
+
+    blob_st = blob_path.stat()
+    dest_st = dest_path.stat()
+    assert dest_st.st_ino != blob_st.st_ino, 'campaign attachment must not share mutable inode with blob store'
+    assert dest_st.st_nlink == 1, 'campaign attachment must have private inode (nlink == 1)'
+    assert not (dest_st.st_mode & stat.S_IWUSR), 'campaign attachment must be read-only'
+
+    # Real hard-link negative control: resolve_campaign_attachment_files rejects shared inode (nlink > 1)
+    alias_path = tmp_path / 'external-alias.md'
+    os.link(dest_path, alias_path)
+    with pytest.raises(ValueError, match='hard|link|inode|private'):
+        attachments.resolve_campaign_attachment_files(wave_root, campaign_id, manifest)
+
+
+def test_h8_compile_intent_excludes_raw_doc_excerpts_from_persisted_prompt(tmp_path: Path) -> None:
+    from jiuwenswarm.factory import intent_compiler
+
+    sentinel = 'UNIQUE_SENTINEL_EXCERPT_DO_NOT_PASTE_918273645'
+    doc_path = tmp_path / 'spec.md'
+    doc_text = f'# Policy Spec\n\n{sentinel}\n\n' + ('Reference specification body line.\n' * 160)
+    doc_path.write_text(doc_text, encoding='utf-8', newline='\n')
+    run_dir = tmp_path / 'intent-run'
+    prompts_seen: list[str] = []
+
+    async def _invoke(prompt: str, system: str) -> dict[str, Any]:
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return {'text': json.dumps({'read_doc': {'doc_id': 'doc-a', 'chunk': 'C1'}})}
+        meta = json.loads((run_dir / 'meta.json').read_text(encoding='utf-8'))
+        dec = _base_char_decision(meta['request_id'])
+        return {'text': yaml.safe_dump(dec, sort_keys=False)}
+
+    status = asyncio.run(
+        intent_compiler.compile_intent(
+            BASE_REQUEST_TEXT,
+            run_dir,
+            target=MUSE_TARGET,
+            docs=[{'id': 'doc-a', 'role': 'design_spec', 'path': str(doc_path)}],
+            invoke=_invoke,
+            rounds=1,
+        )
+    )
+    req_json = json.loads((run_dir / 'request.json').read_text(encoding='utf-8'))
+    assert sentinel not in req_json['description']
+    prompt_0 = (run_dir / 'rounds' / '1' / 'prompt.txt').read_text(encoding='utf-8')
+    assert sentinel not in prompt_0, 'raw doc excerpt must not be auto-injected into initial persisted prompt'
+    assert 'doc-a' in prompt_0
+    # After explicit read_doc tool call, the next turn receives the chunk content.
+    prompt_1 = (run_dir / 'rounds' / '1' / 'prompt-1.txt').read_text(encoding='utf-8')
+    assert sentinel in prompt_1, 'explicit read_doc must still return document content'
+    assert status['state'] in {'succeeded', 'failed'}
+
+
+def test_h8_compile_intent_excludes_pdf_prose_from_prompt(tmp_path: Path) -> None:
+    """Deferred to Bluezone Linux .venv when pypdf is absent on Windows."""
+    pytest.importorskip('pypdf')
+    from jiuwenswarm.factory import intent_compiler
+
+    sentinel = 'PDF_SENTINEL_PROSE_NEVER_IN_PROMPT_445566'
+    pdf_bytes = _make_minimal_pdf([f'Page 1\n{sentinel}', f'Page 2\n{DOC_A_UNIQUE_C2}'], min_bytes=22 * 1024)
+    pdf_path = tmp_path / 'paper.pdf'
+    pdf_path.write_bytes(pdf_bytes)
+    run_dir = tmp_path / 'intent-pdf-run'
+
+    async def _invoke(prompt: str, system: str) -> dict[str, Any]:
+        return {'text': 'invalid'}
+
+    asyncio.run(
+        intent_compiler.compile_intent(
+            BASE_REQUEST_TEXT,
+            run_dir,
+            target=MUSE_TARGET,
+            docs=[{'id': 'pdf-spec', 'role': 'paper', 'path': str(pdf_path)}],
+            invoke=_invoke,
+            rounds=1,
+        )
+    )
+    req_json = json.loads((run_dir / 'request.json').read_text(encoding='utf-8'))
+    assert sentinel not in req_json['description']
+    prompt_0 = (run_dir / 'rounds' / '1' / 'prompt.txt').read_text(encoding='utf-8')
+    assert sentinel not in prompt_0
+    assert 'pdf-spec' in prompt_0
+
+
+def test_m3_check_numeric_bound_hyphenated_units_and_bare_numbers() -> None:
+    sys.path.insert(0, str(REPO / 'system-ontology' / 'compiler' / 'scripts'))
+    import check_core
+
+    quantities = {'memory_budget': {'dimension': 'bytes'}}
+    rmeta = {'quantity': 'memory_budget', 'value': 16, 'unit': 'GiB'}
+
+    def _run_case(against: str) -> list[tuple[str, str, str]]:
+        findings: list[tuple[str, str, str]] = []
+        ob = {'bound': {'relation': 'at_most', 'basis': 'absolute', 'against': against}, 'verdict': {}}
+        check_core._check_numeric_bound(ob, '/obligations/0', 'c-mem', rmeta, quantities, lambda t, p, m: findings.append((t, p, m)))
+        return findings
+
+    bad_ms = _run_case('500-ms')
+    assert bad_ms and bad_ms[0][0] == 'SOURCE' and 'ms' in bad_ms[0][2], bad_ms
+    bad_cmp_ms = _run_case('<= 500-ms')
+    assert bad_cmp_ms and bad_cmp_ms[0][0] == 'SOURCE' and 'ms' in bad_cmp_ms[0][2], bad_cmp_ms
+    bad_bare_ctx = _run_case('32 per 100-ms')
+    assert bad_bare_ctx and bad_bare_ctx[0][0] == 'SOURCE', bad_bare_ctx
+    bad_hyphen_gib = _run_case('32-GiB')
+    assert bad_hyphen_gib and bad_hyphen_gib[0][0] == 'SOURCE', bad_hyphen_gib
+    assert _run_case('12 per 100-ms') == []
+    assert _run_case('8 GiB on 500-ms decode') == []
+    assert _run_case('16-bit') == []
+
+
+def test_m6_upload_count_and_streaming_body_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jiuwenswarm.factory import attachments
+    from jiuwenswarm.gateway.channel_manager.web import factory_cockpit_http
+
+    # 1. Too many docs rejected BEFORE base64 decoding any item.
+    decode_calls = 0
+    real_b64decode = base64.b64decode
+
+    def _spy_b64decode(*args, **kwargs):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_b64decode(*args, **kwargs)
+
+    monkeypatch.setattr(attachments.base64, 'b64decode', _spy_b64decode)
+    too_many = {
+        'docs': [
+            {'filename': f'd{i}.md', 'id': f'doc-{i}', 'role': 'reference', 'content_base64': base64.b64encode(b'hello').decode()}
+            for i in range(attachments.MAX_MANIFEST_ENTRIES + 1)
+        ]
+    }
+    with pytest.raises(ValueError, match='Too many attachments'):
+        attachments.stage_campaign_attachments(tmp_path / 'waves', too_many)
+    assert decode_calls == 0, 'base64 decoding ran before attachment count limit check'
+
+    # 2. Aggregate pre-decode cap rejects before decoding the item that pushes past TOTAL_LIMIT.
+    decode_calls = 0
+    nine_mb_b64 = base64.b64encode(b'a' * (9 * 1024 * 1024)).decode('ascii')
+    over_agg = {
+        'docs': [
+            {'filename': f'big-{i}.md', 'id': f'big-{i}', 'role': 'reference', 'content_base64': nine_mb_b64}
+            for i in range(3)
+        ]
+    }
+    with pytest.raises(ValueError, match='size limit|25 MiB'):
+        attachments.parse_uploads(over_agg, groups=('docs',), max_count=attachments.MAX_MANIFEST_ENTRIES)
+    assert decode_calls < 3, 'third oversized base64 doc should fail pre-decode aggregate check'
+
+    # 3. Streaming limit rejects oversized upload WITHOUT buffering entire body or honoring huge multipart.
+    monkeypatch.setattr(factory_cockpit_http, 'ATTACHMENTS_MAX_BYTES', 1024)
+    wave_root = tmp_path / 'stream-waves'
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+    app = FastAPI()
+    factory_cockpit_http.attach_cockpit_routes(app, wave_executor=WaveExecutor(root=wave_root))
+
+    bytes_emitted = 0
+
+    async def _run_streaming_check(headers: list[tuple[bytes, bytes]], total_chunks: int, chunk_size: int) -> int:
+        nonlocal bytes_emitted
+        bytes_emitted = 0
+        sent = 0
+        responses: list[dict[str, Any]] = []
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal sent, bytes_emitted
+            if sent >= total_chunks:
+                return {'type': 'http.request', 'body': b'', 'more_body': False}
+            sent += 1
+            bytes_emitted += chunk_size
+            return {'type': 'http.request', 'body': b'x' * chunk_size, 'more_body': sent < total_chunks}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            responses.append(msg)
+
+        scope = {
+            'type': 'http',
+            'asgi': {'version': '3.0'},
+            'http_version': '1.1',
+            'method': 'POST',
+            'scheme': 'http',
+            'path': '/api/factory/cockpit/attachments',
+            'raw_path': b'/api/factory/cockpit/attachments',
+            'query_string': b'',
+            'headers': headers,
+            'server': ('testserver', 80),
+        }
+        await app(scope, _receive, _send)
+        start = next(r for r in responses if r['type'] == 'http.response.start')
+        return int(start['status'])
+
+    # Chunked/no Content-Length stream stops reading immediately after crossing 1024-byte cap.
+    status_stream = asyncio.run(_run_streaming_check(
+        [(b'host', b'testserver'), (b'origin', b'http://testserver'), (b'content-type', b'application/json')],
+        total_chunks=20,
+        chunk_size=512,
+    ))
+    assert status_stream == 413
+    assert bytes_emitted <= 2048, f'expected bounded streaming abort, read {bytes_emitted} bytes'
+
+    # Multipart request rejected with 415 without reading body.
+    status_mp = asyncio.run(_run_streaming_check(
+        [(b'host', b'testserver'), (b'origin', b'http://testserver'), (b'content-type', b'multipart/form-data; boundary=abc')],
+        total_chunks=5,
+        chunk_size=512,
+    ))
+    assert status_mp == 415
+    assert bytes_emitted == 0, f'multipart body should not be read, emitted {bytes_emitted} bytes'

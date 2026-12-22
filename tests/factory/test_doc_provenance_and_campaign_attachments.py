@@ -1026,7 +1026,38 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
         (directory / 'wave-handoff.json').write_text(json.dumps(handoff, indent=2), encoding='utf-8')
         board = {'results': [{'id': winner_id, 'role': 'candidate', 'parity': True, 'decode_tok_s': 42.0}]}
         contenders = [{'id': winner_id, 'task_id': 'task-ew', 'runtime': {'switches': {}}, 'source': deliveries[0]['source']}]
-        return handoff, board, contenders, {'report_sha256': 'f' * 64}
+        receipt = {
+            'job_id': 'job-ew',
+            'task_id': 'wave-task-ew',
+            'wave_task_id': 'wave-task-ew',
+            'wave_id': directory.name,
+            'package_id': 'pkg-1',
+            'request_id': 'req-ew',
+            'evidence_id': 'req-ew:report',
+            'manager_report_sha256': 'e' * 64,
+            'report_sha256': 'f' * 64,
+            'outcome': 'completed',
+            'attempt_id': handoff.get('attempt_id'),
+            'scheduler_task_ids': [b['task_id'] for b in handoff.get('pipeline', ()) if b.get('task_id')],
+            'scheduler_task_links': [
+                {
+                    'wave_task_id': 'wave-task-ew',
+                    'wave_id': directory.name,
+                    'scheduler_task_id': b['task_id'],
+                    'scheduler_run_id': b.get('run_id'),
+                    'batch_id': b.get('batch_id'),
+                    'attempt_id': handoff.get('attempt_id'),
+                    'plan_id': b.get('plan_id'),
+                    'intent_id': b.get('intent_id'),
+                    'wave_contract_sha256': b.get('wave_contract_sha256'),
+                    'scheduler_contract_sha256': b.get('scheduler_contract_sha256'),
+                    'contract_sha256': b.get('scheduler_contract_sha256'),
+                }
+                for b in handoff.get('pipeline', ())
+                if b.get('task_id')
+            ],
+        }
+        return handoff, board, contenders, receipt
 
     fake_dispatch.dispatch_wave = _fake_dispatch_wave
     monkeypatch.setitem(sys.modules, 'jiuwenswarm.factory.bluezone_wave_dispatch', fake_dispatch)

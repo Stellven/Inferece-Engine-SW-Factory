@@ -109,8 +109,15 @@ class CompileError(ValueError):
 def _cdr_patch_policy(entry, step, review_ids):
     """Use the native patch checks for exploratory inputs to a bound matrix selector.
 
-    A clean patch is a candidate for measurement. It is not a correctness verdict.
-    Preserve every named checker and any independent review the task actually asks for.
+    SCHEDULER DOCTRINE (anti-fragility):
+    1. A clean single-axis diff feeding combine_cdr is a candidate for measurement, not a
+       final correctness verdict. Bound native checks (source_workbench + optimizer verifier)
+       are the gate; never force an LLM reviewer to prove downstream Lab parity pre-merge.
+    2. Never mutate entry['briefing']['facts'] (e.g. 'cdr_patch_input=true') until ALL
+       rejection guards pass — tagging early disables fast verification on nodes that still
+       require review.
+    3. Preserve every named checker and any explicit task/step/output review gate (while
+       excluding boilerplate ontology from.origin == 'node_type_rule' reminders at wave level).
     """
     if step.get('kind') != 'integrate' or not entry.get('outputs'):
         return False

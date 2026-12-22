@@ -729,7 +729,15 @@ def running_problem(host, task, node):
 
 
 def _direct_combine_cdr_receipt(host, task_id, node, evidence_ids):
-    """Return the obs_id when a bound combine_cdr node cites a host-verified direct_combine_cdr observation."""
+    """Return the obs_id when a bound combine_cdr node cites a host-verified direct_combine_cdr observation.
+
+    SCHEDULER DOCTRINE (anti-fragility):
+    - Host-direct combine_cdr already runs scheduler.select_cdr_wave.verify and composes unique
+      source trees deterministically (0 LLM turns). Only host-recorded observations with
+      host_run.by == 'controller' satisfy this gate, so agents cannot forge closure.
+    - pending(), gate(), and accepted_entries() MUST agree on this receipt so downstream
+      deliver nodes never fail bind_dispatch with 'lacks its current passing checks'.
+    """
     from .scheduler_direct import is_direct_cdr_node
 
     if not is_direct_cdr_node(node) or not evidence_ids or not hasattr(host, 'read'):
@@ -845,8 +853,9 @@ def accepted_entries(host, task_id, node, output):
         if len(unverified) == 1:
             receipt = unverified[0]
         else:
-            # cdr_patch_input=true omits the redundant verifier-free copy and keeps only
-            # native verifier measurements pinned to the same candidate_digest.
+            # SCHEDULER DOCTRINE: cdr_patch_input=true intentionally omits the redundant
+            # verifier-free measurement copy (#546). Never unpack [unverified] unconditionally;
+            # resolve the verified source_workbench (or first verified) measurement instead.
             verified = [c for c in verdict['measurements'] if c['output'] == output]
             if not verified:
                 raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted measurement for {output}')
@@ -4078,6 +4087,9 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        # SCHEDULER DOCTRINE: Auto-supply host-pinned facts (base_commit from request['head'])
+        # to ANY diff verifier whose takes declares them — never force LLM retries to echo
+        # host-known hashes. Keep `workbench` bound for checkout isolation below.
         workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
         if 'base_commit' in takes and request.get('head'):
             inputs.setdefault('base_commit', request['head'])

@@ -1,11 +1,24 @@
 """Host-direct zero-LLM execution for deterministic non-agent CCs and custody delivery nodes.
 
 Not all CCs need an agent turn: coding/research CCs benefit from agent builders, while
-deterministic operations (cross-run read-only inspect reuse, verified source-diff delivery
-to Lab Manager) execute directly in host Python in milliseconds with zero model calls.
+deterministic operations (cross-run read-only inspect reuse, CDR matrix expansion/composition,
+and verified multi-arm source-diff delivery to Lab Manager) execute directly in host Python
+in milliseconds with zero model calls.
+
+SCHEDULER DOCTRINE (anti-fragility & generalization):
+1. Host Python carries known facts forward: deterministic matrix expansion (combine_cdr),
+   opt-in env switch propagation, source-tree composition, and Lab custody delivery run in
+   host code with 0 LLM turns.
+2. Never hardcode model names, hardware profiles, or candidate env-var names. Extract each
+   lane's declared opt-in env switches dynamically from its verified diff and validate them
+   against bluezone_screen.SAFE_ENV_KEY_RE so default-off guarded kernels actually activate
+   during Lab benchmarking while stock controls stay default-off.
+3. Fault-isolate sibling lanes: one failed/conflicting patch never blocks healthy siblings
+   from composing, building, and measuring in Lab.
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -110,7 +123,8 @@ def _archived_source_identity(host, task_id, measurement):
     import hashlib
     import os
     import subprocess
-    import tempfile
+    import re
+import tempfile
 
     checkout, base, digest = (measurement.get(key) for key in ('checkout', 'head', 'diff_sha256'))
     if not (checkout and base and digest and measurement.get('key')):
@@ -531,6 +545,38 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
 
 
+_OPT_IN_GETENV_RE = re.compile(
+    r'''(?:std::)?getenv\s*\(\s*"([A-Z][A-Z0-9_]{2,96})"\s*\)|os\.(?:getenv|environ\.get)\s*\(\s*['"]([A-Z][A-Z0-9_]{2,96})['"]'''
+)
+_OPT_OUT_OR_DEBUG_TOKENS = ('DISABLE', 'OFF', 'DEBUG', 'VERBOSE', 'TRACE', 'LOG_LEVEL', 'DUMP')
+
+
+def _extract_patch_opt_in_env_flags(raw_patch: bytes) -> dict[str, str]:
+    """Extract safe opt-in env switches introduced on added lines of a verified patch.
+
+    Actors guard new kernels default-off behind env vars (e.g. ``std::getenv("LLAMA_...")``).
+    Forwarding those switches on the lane's ``SlotOption.env_flags`` ensures Bluezone Lab
+    actually activates the compiled kernels while keeping the stock control arm default-off.
+    """
+    from . import bluezone_screen
+
+    text = raw_patch.decode('utf-8', errors='replace') if isinstance(raw_patch, (bytes, bytearray)) else str(raw_patch)
+    found: set[str] = set()
+    for line in text.splitlines():
+        if not line.startswith('+') or line.startswith('+++'):
+            continue
+        for match in _OPT_IN_GETENV_RE.finditer(line):
+            key = match.group(1) or match.group(2)
+            if not key or not bluezone_screen.SAFE_ENV_KEY_RE.fullmatch(key):
+                continue
+            if bluezone_screen._is_forbidden_env_key(key):
+                continue
+            if any(tok in key for tok in _OPT_OUT_OR_DEBUG_TOKENS):
+                continue
+            found.add(key)
+    return {k: '1' for k in sorted(found)}
+
+
 def _extract_sealed_patch(checkout: Path, base_commit: str, head_tree: str | None = None) -> tuple[bytes, str, tuple[str, ...]]:
     """Seal the checked tree as a mail patch without changing the checkout."""
     import hashlib
@@ -662,6 +708,7 @@ def try_direct_combine_cdr(
     deps = list(node.get('depends_on') or ())
     c_slots: list[SlotSpec] = []
     skipped_lanes: list[dict] = []
+    activated_env_flags: dict[str, dict[str, str]] = {}
     seen_owned: set[str] = set()
     resolved_repo: Path | None = Path(base_repo) if base_repo else None
     resolved_base: str | None = base_ref
@@ -707,13 +754,22 @@ def try_direct_combine_cdr(
             resolved_repo = checkout
         if resolved_base is None:
             resolved_base = base
+        opt_in_env = _extract_patch_opt_in_env_flags(raw_patch)
+        if opt_in_env:
+            activated_env_flags[dep_id] = dict(opt_in_env)
         c_slots.append(SlotSpec(
             name=f'C_{dep_id}',
             dimension='C',
             owned_paths=touched,
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name=dep_id, patch=raw_patch, patch_sha256=sha, cdr_traits=(f'patch:{dep_id}',)),
+                SlotOption(
+                    name=dep_id,
+                    patch=raw_patch,
+                    patch_sha256=sha,
+                    env_flags=opt_in_env,
+                    cdr_traits=(f'patch:{dep_id}',),
+                ),
             ),
         ))
 
@@ -853,6 +909,7 @@ def try_direct_combine_cdr(
             }
 
     report['skipped_lanes'] = skipped_lanes
+    report['activated_env_flags'] = activated_env_flags
     report['composition_rejections'] = [dict(choices=dict(choices), conflict=conflict)
                                         for choices, conflict in rejected.items()]
     report_path, heatmap_path = cdr_pipeline.write_cdr_artifacts(out_dir, report, heatmap)

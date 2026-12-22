@@ -101,6 +101,29 @@ def test_accepted_entries_handles_cdr_verified_only_measurements(monkeypatch):
     assert rows[0]['candidate_digest'] == 'dig-1'
 
 
+def test_extract_patch_opt_in_env_flags_generalizes_and_filters():
+    from jiuwenswarm.factory import scheduler_direct
+
+    patch = (
+        b'diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu\n'
+        b'+++ b/ggml/src/ggml-cuda/ggml-cuda.cu\n'
+        b' context std::getenv("LLAMA_CONTEXT_ONLY_IGNORED");\n'
+        b'-const char * old = std::getenv("LLAMA_REMOVED_FLAG");\n'
+        b'+const char * f1 = std::getenv("LLAMA_BLUEZONE_CUDA_DECODE");\n'
+        b'+const char * f2 = getenv("GGML_MAMBA_FUSED_SCAN");\n'
+        b'+const char * bad1 = std::getenv("LD_PRELOAD");\n'
+        b'+const char * bad2 = std::getenv("CUDA_VISIBLE_DEVICES");\n'
+        b'+const char * bad3 = std::getenv("LLAMA_DISABLE_FAST_PATH");\n'
+        b'+const char * bad4 = std::getenv("GGML_DEBUG_TRACE");\n'
+        b'+GGML_LOG_INFO("not a getenv call");\n'
+    )
+    flags = scheduler_direct._extract_patch_opt_in_env_flags(patch)
+    assert flags == {
+        'GGML_MAMBA_FUSED_SCAN': '1',
+        'LLAMA_BLUEZONE_CUDA_DECODE': '1',
+    }
+
+
 @pytest.mark.parametrize('result', ['pass', 'fail', 'changed'])
 def test_host_runs_bound_tool_once_and_checks_reserved_diff(monkeypatch, result):
     out = dict(name='change', kind='diff')

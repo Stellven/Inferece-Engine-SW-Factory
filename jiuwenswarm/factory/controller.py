@@ -875,6 +875,8 @@ class Controller:
                             and (direct := execute_direct_node(self.store, task_id, _first_node))
                             # A cached matrix manifest is input to the node turn.
                             # Treating it as completion would spin on the same artifact.
+                            # SCHEDULER DOCTRINE: Treat completed=True host-direct runs as done;
+                            # only fall back to a serial actor turn when direct work is advisory.
                             and (direct.get('mode') not in {'direct_combine_cdr', 'direct_matrix_build'}
                                  or direct.get('completed'))):
                         state['idle_turns'] = 0

@@ -833,11 +833,26 @@ def try_direct_combine_cdr(
         except (NotFound, ValueError, TypeError, KeyError, OSError):
             kernel_profile = None
 
+    wave_context = {}
+    if host is not None and hasattr(host, 'artifact_bytes'):
+        try:
+            raw_wc = host.artifact_bytes(task_id, 'gui:wave-context.json')
+            parsed_wc = json.loads(raw_wc)
+            if isinstance(parsed_wc, dict):
+                wave_context = parsed_wc
+        except (NotFound, ValueError, TypeError, KeyError, OSError):
+            wave_context = {}
+
     model_fully_resident = selection_options.get('model_fully_resident')
+    if model_fully_resident is None and type(wave_context.get('model_fully_resident')) is bool:
+        model_fully_resident = wave_context['model_fully_resident']
     if model_fully_resident is None and type(constraints.get('model_fully_resident')) is bool:
         model_fully_resident = constraints['model_fully_resident']
 
-    raw_parent_tok_s = selection_options.get('parent_tok_s', constraints.get('parent_tok_s'))
+    raw_parent_tok_s = selection_options.get(
+        'parent_tok_s',
+        wave_context.get('parent_tok_s', constraints.get('parent_tok_s')),
+    )
     parent_tok_s = (
         float(raw_parent_tok_s)
         if type(raw_parent_tok_s) in (int, float) and raw_parent_tok_s > 0
@@ -845,6 +860,7 @@ def try_direct_combine_cdr(
     )
     model_id = (
         selection_options.get('model_id')
+        or wave_context.get('model_id')
         or constraints.get('model_id')
         or (source.get('model_id') if isinstance(source, dict) else None)
     )

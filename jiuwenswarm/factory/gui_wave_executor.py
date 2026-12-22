@@ -1810,11 +1810,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             if retained is None:
                 on_stage('intent', intent_id)
                 target_id = str(target_document.get('id') or BLUEZONE)
-                exec_constraints = {'dimension_shape': shape}
-                if model_fully_resident is not None:
-                    exec_constraints['model_fully_resident'] = model_fully_resident
-                if parent_tok_s is not None:
-                    exec_constraints['parent_tok_s'] = parent_tok_s
                 grounding = {
                     'schema': 'intent.task-input/1',
                     'task_id': batch_id,
@@ -1822,15 +1817,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     'anchors': {'target_spec': target_id, 'engine': {
                         'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
                     }},
-                    'execution_constraints': exec_constraints,
+                    'execution_constraints': {'dimension_shape': shape},
                 }
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
-                    extra_constraints = grounding.setdefault('execution_constraints', {})
-                    if model_fully_resident is not None:
-                        extra_constraints['model_fully_resident'] = model_fully_resident
-                    if parent_tok_s is not None:
-                        extra_constraints['parent_tok_s'] = parent_tok_s
                 status = await intent_compiler.compile_intent(
                     grounding, intent_dir, target=target_id, ontology_dir=ontology,
                     docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
@@ -1974,6 +1964,22 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
             _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            wave_context = {}
+            if model_fully_resident is not None:
+                wave_context['model_fully_resident'] = model_fully_resident
+            if parent_tok_s is not None:
+                wave_context['parent_tok_s'] = parent_tok_s
+            wave_model_id = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
+            if wave_model_id:
+                wave_context['model_id'] = str(wave_model_id)
+            if wave_context:
+                ctrl.store.put_artifact(
+                    task_id,
+                    'gui:wave-context.json',
+                    (json.dumps(wave_context, sort_keys=True) + '\n').encode('utf-8'),
+                    'application/json',
+                    None,
+                )
             if feedback:
                 evidence_id = 'gui:' + kernel_profile.FILE
                 evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE

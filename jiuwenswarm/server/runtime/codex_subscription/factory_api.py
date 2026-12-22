@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import errno
 import hmac
 from functools import partial
@@ -33,6 +34,90 @@ NAME = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 LOCAL_SCHEMAS = Registry()
 PC_PRE_DISPATCH = {'subscription_preflight_failed', 'pc_deadline_exhausted', 'cli_spawn_unavailable',
                    'bridge_request_rejected', 'pc_node_spawn_unavailable'}
+_ERROR_CODE_RE = re.compile(r'[A-Z][A-Z0-9_]{2,48}\Z')
+_DIAGNOSTIC_CLASS_RE = re.compile(r'[a-z0-9_]{1,48}\Z')
+_SAFE_META_STR_RE = re.compile(r'[^\x00-\x1f\x7f]{1,128}\Z')
+_ALLOWED_PROVIDERS = frozenset({'codex', 'gemini', 'agy'})
+_PROVIDER_ERROR_HTTP: dict[str, tuple[int, str]] = {
+    'AUTH_REQUIRED': (401, 'auth_required'),
+    'BRIDGE_AUTH_REQUIRED': (401, 'bridge_auth_required'),
+    'INVALID_MODEL': (400, 'invalid_model'),
+    'STREAMING_UNSUPPORTED': (400, 'unsupported_streaming_request'),
+    'MODEL_UNAVAILABLE': (502, 'model_unavailable'),
+    'PROVIDER_UNAVAILABLE': (502, 'provider_unavailable'),
+    'TOOLS_UNAVAILABLE': (502, 'tools_unavailable'),
+    'INVALID_OUTPUT': (502, 'invalid_model_reply'),
+    'QUOTA_DEPLETED': (429, 'model_quota_depleted'),
+    'PROVIDER_OVERLOADED': (429, 'provider_overloaded'),
+    'RUNTIME_TIMEOUT': (504, 'model_deadline_exceeded'),
+    'TURN_FAILED': (502, 'model_transport_failed'),
+}
+_NON_RETRYABLE_CODES: frozenset[str] = frozenset({
+    'AUTH_REQUIRED',
+    'BRIDGE_AUTH_REQUIRED',
+    'QUOTA_DEPLETED',
+    'INVALID_MODEL',
+    'MODEL_UNAVAILABLE',
+    'CLI_NOT_INSTALLED',
+    'TOOLS_UNAVAILABLE',
+    'INVALID_OUTPUT',
+    'PROVIDER_UNAVAILABLE',
+    'PROVIDER_OVERLOADED',
+    'STREAMING_UNSUPPORTED',
+    'INVALID_MESSAGES',
+    'INVALID_TOOLS',
+})
+_RETRYABLE_CODES: frozenset[str] = frozenset({'TURN_FAILED', 'TRANSPORT_ERROR', 'RUNTIME_TIMEOUT'})
+
+
+class _RequestValidationError(Exception):
+    def __init__(self, status: int, code: str, reason_code: str, proof: str = 'bridge_request_rejected'):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.reason_code = reason_code
+        self.proof = proof
+
+
+def _utc_ts() -> str:
+    return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def _is_provider_error(exc: BaseException) -> bool:
+    if isinstance(exc, (CodexError, GeminiCliError)):
+        return True
+    if isinstance(exc, (ValueError, ValidationError, Unresolvable, TimeoutError)):
+        return False
+    code = getattr(exc, 'code', None)
+    return isinstance(code, str) and bool(_ERROR_CODE_RE.fullmatch(code)) and hasattr(exc, 'diagnostic_class')
+
+
+def _safe_error_code(exc: BaseException) -> str:
+    candidate = getattr(exc, 'code', None)
+    if isinstance(candidate, str) and _ERROR_CODE_RE.fullmatch(candidate):
+        return candidate
+    text = str(exc)
+    if _ERROR_CODE_RE.fullmatch(text):
+        return text
+    return 'TURN_FAILED'
+
+
+def _safe_diagnostic_class(exc: BaseException) -> str:
+    candidate = getattr(exc, 'diagnostic_class', None)
+    if isinstance(candidate, str) and _DIAGNOSTIC_CLASS_RE.fullmatch(candidate):
+        return candidate
+    return ''
+
+
+def _safe_meta_value(value: object) -> str | None:
+    if isinstance(value, str) and _SAFE_META_STR_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _map_provider_error(code: str) -> tuple[int, str, str]:
+    status, public_code = _PROVIDER_ERROR_HTTP.get(code, (502, 'model_transport_failed'))
+    return status, public_code, code
 
 
 class PcNodeSpawnUnavailable(CodexError):
@@ -158,8 +243,12 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     slot = asyncio.Semaphore(_bridge_concurrency(max_concurrency))
 
-    def error(status, code, **receipt):
-        return JSONResponse(status_code=status, content={'error': {'message': code, 'code': code}, **receipt})
+    def error(status, code, *, reason_code=None, request_id=None, **receipt):
+        err = {'message': code, 'code': code}
+        if isinstance(reason_code, str) and _ERROR_CODE_RE.fullmatch(reason_code):
+            err['reason_code'] = reason_code
+        headers = {'X-Request-Id': request_id} if isinstance(request_id, str) and request_id else None
+        return JSONResponse(status_code=status, content={'error': err, **receipt}, headers=headers)
 
     def not_dispatched(wire_id, proof, *, retain_native):
         if retain_native:
@@ -210,51 +299,87 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             if not re.fullmatch(r'[a-f0-9]{32}', request_id):
                 return error(400, 'provider_invocation_id_required')
 
-        def reject_before_dispatch(status, code, proof):
+        def reject_before_dispatch(status, code, proof, *, reason_code='INVALID_REQUEST'):
+            safe_reason = reason_code if isinstance(reason_code, str) and _ERROR_CODE_RE.fullmatch(reason_code) else 'INVALID_REQUEST'
             if not metered_pc:
-                return error(status, code)
+                observe({
+                    'ts': _utc_ts(),
+                    'request_id': request_id,
+                    'model': model,
+                    'provider': None,
+                    'outcome': 'rejected:' + code,
+                    'reason_code': safe_reason,
+                    'http_status': status,
+                    'tokens': {},
+                    'tool_call_count': 0,
+                    'queue_ms': 0,
+                    'model_ms': None,
+                    'elapsed_ms': round((time.monotonic() - queued) * 1000),
+                })
+                return error(status, code, reason_code=safe_reason, request_id=request_id)
             result = not_dispatched(request_id, proof, retain_native=True)
-            observe({'request_id': request_id, 'model': model, 'outcome': 'not_dispatched:' + proof,
+            observe({'ts': _utc_ts(), 'request_id': request_id, 'model': model, 'provider': None,
+                     'outcome': 'not_dispatched:' + proof, 'reason_code': safe_reason, 'http_status': 409,
                      'tokens': {'prompt_tokens': 0, 'completion_tokens': 0, 'prompt_tokens_details': {'cached_tokens': 0}},
                      'tool_call_count': 0, 'queue_ms': 0, 'model_ms': None,
                      'elapsed_ms': round((time.monotonic() - queued) * 1000)})
             return result
 
+        raw_timeout = request.headers.get('x-rsi-provider-timeout-ms')
         if metered_pc:
-            raw_timeout = request.headers.get('x-rsi-provider-timeout-ms', '120000')
+            raw_timeout = '120000' if raw_timeout is None else raw_timeout
             if not re.fullmatch(r'[0-9]{1,8}', raw_timeout) or int(raw_timeout) < 3000:
-                return reject_before_dispatch(400, 'provider_deadline_exhausted', 'pc_deadline_exhausted')
-            provider_timeout = min(240, int(raw_timeout) / 1000)
+                return reject_before_dispatch(400, 'provider_deadline_exhausted', 'pc_deadline_exhausted',
+                                              reason_code='RUNTIME_TIMEOUT')
+            provider_timeout = min(240.0, int(raw_timeout) / 1000.0)
+        elif raw_timeout is not None:
+            if not re.fullmatch(r'[0-9]{1,8}', raw_timeout) or int(raw_timeout) <= 0:
+                return reject_before_dispatch(400, 'provider_deadline_exhausted', 'pc_deadline_exhausted',
+                                              reason_code='RUNTIME_TIMEOUT')
+            provider_timeout = min(240.0, max(0.05, int(raw_timeout) / 1000.0))
+        deadline = queued + provider_timeout
         raw = bytearray()
         async for block in request.stream():
             raw.extend(block)
             if len(raw) > MAX_REQUEST_BYTES:
-                return reject_before_dispatch(413, 'request_too_large', 'bridge_request_rejected')
+                return reject_before_dispatch(413, 'request_too_large', 'bridge_request_rejected',
+                                              reason_code='REQUEST_TOO_LARGE')
         requested_model = model
         try:
-            body = json.loads(raw)
-            if not isinstance(body, dict) or body.get('stream') or body.get('n', 1) != 1:
-                raise ValueError('Unsupported completion request')
+            try:
+                body = json.loads(raw)
+            except ValueError as exc:
+                raise _RequestValidationError(400, 'invalid_completion_request', 'INVALID_REQUEST') from exc
+            if not isinstance(body, dict) or body.get('n', 1) != 1:
+                raise _RequestValidationError(400, 'invalid_completion_request', 'INVALID_REQUEST')
+            if body.get('stream'):
+                raise _RequestValidationError(400, 'unsupported_streaming_request', 'STREAMING_UNSUPPORTED')
             req_model = body.get('model')
             if pool is not None:
                 if not isinstance(req_model, str) or not req_model:
-                    raise ValueError('Unsupported completion request')
-                validate_model_id(req_model)
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
+                try:
+                    validate_model_id(req_model)
+                except ValueError as exc:
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL') from exc
                 allowed_models = set(pool.accepted_models()) | {model}
-                if req_model not in allowed_models and not req_model.lower().startswith(('gemini-', 'gemini/', 'gpt-', 'codex/')):
-                    raise ValueError('Unsupported completion request')
+                if req_model not in allowed_models and not req_model.lower().startswith(('agy/', 'gemini-', 'gemini/', 'gpt-', 'codex/')):
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
                 requested_model = req_model
             elif req_model != model:
-                raise ValueError('Unsupported completion request')
+                raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
             messages = body.get('messages')
             if not isinstance(messages, list) or not messages or any(
                 not isinstance(row, dict) or row.get('role') not in ('system', 'developer', 'user', 'assistant', 'tool')
                 for row in messages
             ):
-                raise ValueError('Invalid conversation messages')
-            schemas, selected, required = _tool_contract(body)
-        except (ValueError, SchemaError):
-            return reject_before_dispatch(400, 'invalid_completion_request', 'bridge_request_rejected')
+                raise _RequestValidationError(400, 'invalid_messages', 'INVALID_MESSAGES')
+            try:
+                schemas, selected, required = _tool_contract(body)
+            except (ValueError, SchemaError) as exc:
+                raise _RequestValidationError(400, 'invalid_tool_definition', 'INVALID_TOOLS') from exc
+        except _RequestValidationError as exc:
+            return reject_before_dispatch(exc.status, exc.code, exc.proof, reason_code=exc.reason_code)
 
         allow_parallel = bool(body.get('parallel_tool_calls', True)) and selected is None and bool(schemas)
         started = None
@@ -295,30 +420,45 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             invoke_kwargs['wire_id'] = request_id
         if 'deny_native_tools' in signature:
             invoke_kwargs['deny_native_tools'] = True
-        provider_used = 'codex'
+        provider_used = 'agy' if requested_model.lower().startswith('agy/') else 'codex'
         effective_model = requested_model
         failover_from: str | None = None
+        http_status = 502
+        reason_code: str | None = None
+        provenance_extra: dict[str, object] = {}
         try:
             max_attempts = 1 if metered_pc else max(1, int(os.environ.get('FACTORY_BRIDGE_RETRIES', '3')))
             for attempt in range(1, max_attempts + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Caller deadline exhausted')
+                call_kwargs = dict(invoke_kwargs, timeout_s=remaining)
                 try:
-                    async with asyncio.timeout(300):
+                    async with asyncio.timeout(remaining):
                         async with slot:
+                            remaining_after_slot = deadline - time.monotonic()
+                            if remaining_after_slot <= 0:
+                                raise TimeoutError('Caller deadline exhausted')
+                            call_kwargs['timeout_s'] = remaining_after_slot
                             started = time.monotonic()
-                            reply = await invoke(prompt, **invoke_kwargs)
+                            reply = await invoke(prompt, **call_kwargs)
                     break
-                except (CodexError, GeminiCliError) as exc:
-                    # Never sleep-retry on quota exhaustion or auth errors; fail fast so callers/pool switch cleanly.
-                    if str(exc) in {'QUOTA_DEPLETED', 'AUTH_REQUIRED', 'CLI_NOT_INSTALLED', 'INVALID_MODEL'}:
+                except Exception as exc:
+                    if not _is_provider_error(exc):
                         raise
-                    if str(exc) in {'TURN_FAILED', 'TRANSPORT_ERROR', 'RUNTIME_TIMEOUT'} and attempt < max_attempts:
-                        await asyncio.sleep(2 * attempt)
-                        continue
-                    raise
+                    code = _safe_error_code(exc)
+                    # Never sleep-retry non-retryable failures or exceed caller deadline.
+                    if code in _NON_RETRYABLE_CODES or code not in _RETRYABLE_CODES or attempt >= max_attempts:
+                        raise
+                    backoff = 2.0 * attempt
+                    if (deadline - time.monotonic()) <= backoff:
+                        raise
+                    await asyncio.sleep(backoff)
             proof = reply.get('not_dispatched')
             if metered_pc and isinstance(proof, str) and proof in PC_PRE_DISPATCH:
                 tokens = {'prompt_tokens': 0, 'completion_tokens': 0, 'prompt_tokens_details': {'cached_tokens': 0}}
                 outcome = 'not_dispatched:' + proof
+                http_status = 409
                 return not_dispatched(request_id, proof, retain_native=False)
             usage = reply.get('usage', {})
             tokens = {target: usage[source] for target, source in
@@ -330,10 +470,24 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             if metered_pc and ('prompt_tokens_details' not in tokens or not tokens['prompt_tokens']):
                 tokens = {}
                 raise CodexError('UNCONFIRMED_USAGE')
-            identity = reply.get('identity') or {}
+            identity = reply.get('identity') if isinstance(reply.get('identity'), dict) else {}
             effective_model = str(identity.get('effective') or requested_model)
-            provider_used = str(identity.get('provider') or provider_used)
-            failover_from = str(identity.get('failover_from') or '') or None
+            provider_candidate = identity.get('provider')
+            if isinstance(provider_candidate, str) and provider_candidate in _ALLOWED_PROVIDERS:
+                provider_used = provider_candidate
+            failover_from = _safe_meta_value(identity.get('failover_from'))
+            for id_key in ('effective_source', 'transport', 'transport_version'):
+                if id_key in identity:
+                    safe_val = _safe_meta_value(identity.get(id_key))
+                    if safe_val is not None:
+                        provenance_extra[id_key] = safe_val
+                    elif identity.get(id_key) is None:
+                        provenance_extra[id_key] = None
+            if 'cli_confirmed_model' in identity:
+                raw_confirmed = identity.get('cli_confirmed_model')
+                provenance_extra['cli_confirmed_model'] = None if raw_confirmed is None else _safe_meta_value(raw_confirmed)
+            if type(reply.get('usage_known')) is bool:
+                provenance_extra['usage_known'] = reply['usage_known']
             if pool is None and identity.get('effective') != requested_model:
                 raise ValueError('Model identity mismatch')
             text = reply.get('text')
@@ -346,45 +500,57 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             if tokens.keys() >= {'prompt_tokens', 'completion_tokens'}:
                 result['usage'] = dict(tokens, total_tokens=tokens['prompt_tokens'] + tokens['completion_tokens'])
             outcome = finish
-            return result
+            http_status = 200
+            return JSONResponse(status_code=200, content=result, headers={'X-Request-Id': request_id})
         except TimeoutError:
             outcome = 'timeout'
-            return error(504, 'model_deadline_exceeded')
+            reason_code = 'RUNTIME_TIMEOUT'
+            http_status = 504
+            return error(504, 'model_deadline_exceeded', reason_code=reason_code, request_id=request_id)
         except PcNodeSpawnUnavailable:
             if not metered_pc:
-                return error(502, 'model_transport_failed')
+                reason_code = 'PROVIDER_UNAVAILABLE'
+                http_status = 502
+                return error(502, 'provider_unavailable', reason_code=reason_code, request_id=request_id)
             proof = 'pc_node_spawn_unavailable'
             result = not_dispatched(request_id, proof, retain_native=True)
             tokens = {'prompt_tokens': 0, 'completion_tokens': 0, 'prompt_tokens_details': {'cached_tokens': 0}}
             outcome = 'not_dispatched:' + proof
+            http_status = 409
             started = None
             return result
-        except (CodexError, GeminiCliError) as exc:
-            if str(exc) == 'RUNTIME_TIMEOUT':
-                outcome = 'timeout'
-                return error(504, 'model_deadline_exceeded')
-            if re.fullmatch('[A-Z][A-Z0-9_]{2,48}', str(exc)):
-                outcome = 'provider_error:' + str(exc)
-                diagnostic = getattr(exc, 'diagnostic_class', '')
-                if re.fullmatch('[a-z0-9_]{1,48}', diagnostic):
-                    outcome += ':' + diagnostic
-            if str(exc) == 'QUOTA_DEPLETED':
-                return error(429, 'model_quota_depleted')
-            return error(502, 'model_transport_failed')
         except (ValueError, ValidationError, Unresolvable):
             outcome = 'invalid_reply'
+            reason_code = 'INVALID_OUTPUT'
+            http_status = 502
             receipt = {'id': request_id, 'usage': tokens} if metered_pc and tokens else {}
-            return error(502, 'invalid_model_reply', **receipt)
+            return error(502, 'invalid_model_reply', reason_code=reason_code, request_id=request_id, **receipt)
+        except Exception as exc:
+            if not _is_provider_error(exc):
+                raise
+            safe_code = _safe_error_code(exc)
+            diagnostic = _safe_diagnostic_class(exc)
+            if safe_code == 'RUNTIME_TIMEOUT':
+                outcome = 'timeout'
+            else:
+                outcome = 'provider_error:' + safe_code + (':' + diagnostic if diagnostic else '')
+            status, public_code, reason_code = _map_provider_error(safe_code)
+            http_status = status
+            return error(status, public_code, reason_code=reason_code, request_id=request_id)
         finally:
             ended = time.monotonic()
-            obs = {'request_id': request_id, 'model': effective_model, 'provider': provider_used,
-                   'outcome': outcome, 'tokens': tokens,
+            obs = {'ts': _utc_ts(), 'request_id': request_id, 'model': effective_model, 'provider': provider_used,
+                   'outcome': outcome, 'http_status': http_status, 'tokens': tokens,
                    'tool_call_count': tool_call_count,
                    'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
                    'model_ms': round((ended - started) * 1000) if started is not None else None,
                    'elapsed_ms': round((ended - queued) * 1000)}
+            if reason_code:
+                obs['reason_code'] = reason_code
             if failover_from:
                 obs['failover_from'] = failover_from
+            if provenance_extra:
+                obs.update(provenance_extra)
             observe(obs)
 
     return app

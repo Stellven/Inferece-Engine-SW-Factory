@@ -1176,7 +1176,7 @@ def _retain_winner_source(directory, contender):
         lab_build._checkout(mirror, source, files, destination, {})
         lab_build._git(
             destination, '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Factory Lab', '-c', 'user.email=factory-lab@localhost',
-            'commit', '-q', '-m', 'Retain the certified Bluezone wave source',
+            'commit', '--allow-empty', '-q', '-m', 'Retain the certified Bluezone wave source',
         )
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 

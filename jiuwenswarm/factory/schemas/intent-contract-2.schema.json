@@ -329,7 +329,37 @@
           "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
           "form": {"enum": ["provide", "invariant", "bound", "report"]},
           "statement": {"type": "string", "minLength": 1},
-          "from": {"type": "object", "additionalProperties": true},
+          "from": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "origin": {"type": "string", "minLength": 1},
+              "doc": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["doc_id", "sha256", "chunk_id", "quote"],
+                "properties": {
+                  "doc_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+                  "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "chunk_id": {"type": "string", "pattern": "^C[1-9][0-9]*$"},
+                  "locator": {"type": "string", "minLength": 1},
+                  "quote": {"type": "string", "minLength": 8, "maxLength": 300}
+                }
+              }
+            },
+            "allOf": [
+              {
+                "if": {"properties": {"origin": {"const": "document"}}, "required": ["origin"]},
+                "then": {
+                  "required": ["doc"],
+                  "not": {"anyOf": [{"required": ["quote"]}, {"required": ["field"]}, {"required": ["part"]}, {"required": ["requirement"]}]}
+                },
+                "else": {
+                  "not": {"required": ["doc"]}
+                }
+              }
+            ]
+          },
           "deliverable": {"type": "object", "additionalProperties": true},
           "arms": {"type": "array", "items": {"type": "string", "minLength": 1}},
           "judged_by": {"type": "string"},

@@ -447,6 +447,29 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         }
 
     obligations = [dict(o) for o in dec['obligations']]
+    req_docs_raw = (ws_res.get('documents') or []) if isinstance(ws_res, dict) else []
+    req_docs_by_id = {}
+    for d_idx, doc_entry in enumerate(req_docs_raw):
+        did = doc_entry.get('id')
+        if did in req_docs_by_id:
+            return False, [f'[SOURCE] /workspace_resources/documents/{d_idx}/id: duplicate document id {did!r}']
+        req_docs_by_id[did] = doc_entry
+    for idx, o in enumerate(obligations):
+        if o['from'].get('origin') == 'document':
+            src_from = dict(o['from'])
+            dc = dict(src_from['doc'])
+            did = dc['doc_id']
+            rd = req_docs_by_id.get(did)
+            if rd is None:
+                return False, [f'[SOURCE] /obligations/{idx}/from/doc/doc_id: unknown document {did!r}']
+            if 'sha256' in dc and dc['sha256'] != rd['sha256']:
+                return False, [
+                    f'[SOURCE] /obligations/{idx}/from/doc/sha256: digest mismatch for {did!r} '
+                    f'(expected {rd["sha256"]}, got {dc["sha256"]})'
+                ]
+            dc['sha256'] = rd['sha256']
+            src_from['doc'] = dc
+            o['from'] = src_from
     for o in obligations:
         if o.get('form') == 'bound' and isinstance(o.get('bound'), dict) and 'basis' not in o['bound']:
             b = dict(o['bound'])

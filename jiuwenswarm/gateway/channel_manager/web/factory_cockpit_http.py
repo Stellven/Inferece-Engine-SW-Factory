@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.reviewer_preflight import ReviewerPreflightError
-from jiuwenswarm.factory import lab_mailbox, tla_check
+from jiuwenswarm.factory import attachments, lab_mailbox, tla_check
 from jiuwenswarm.factory.cc_catalog import (
     build_cc_factory_catalog,
     ingest_external_repo_recipe,
@@ -56,6 +56,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
 
 PREFIX = '/api/factory/cockpit'
 FRESH_BLUEZONE_ROUTE = PREFIX + '/continuous-runs/fresh-bluezone'
+ATTACHMENTS_MAX_BYTES = attachments.TOTAL_LIMIT * 6 + 1024 * 1024
 
 
 def _check_fresh_operator(request: Request):
@@ -404,6 +405,14 @@ class FactoryCockpitService:
 
     def continuous_runs_status(self) -> dict[str, Any]:
         return self._public_continuous_payload(self.continuous_controller.status())
+
+    def upload_attachments(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            wave_root = self.continuous_controller.attachment_root()
+            staged = attachments.stage_campaign_attachments(wave_root, payload)
+            return public_cockpit_value({'attachments': staged}, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
     def start_continuous_run(self, payload: dict[str, Any], release_gate=None) -> dict[str, Any]:
         try:
@@ -837,10 +846,16 @@ def attach_cockpit_routes(
     async def cockpit_continuous_runs_list():
         return await call(resolved_service.continuous_runs_status)
 
+    @app.post(PREFIX + '/attachments')
+    async def cockpit_attachments_upload(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=ATTACHMENTS_MAX_BYTES)
+        return await call(resolved_service.upload_attachments, payload)
+
     @app.post(PREFIX + '/continuous-runs')
     async def cockpit_continuous_runs_start(request: Request):
         check_origin(request)
-        payload = await _read_optional_json(request, max_bytes=16384)
+        payload = await _read_optional_json(request, max_bytes=65536)
         if not str(payload.get('submitted_by') or '').strip():
             header_user = (
                 request.headers.get('tailscale-user-login')

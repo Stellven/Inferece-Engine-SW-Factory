@@ -12,6 +12,26 @@ import yaml
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_QUOTE_HYPHEN_RE = re.compile(r'([A-Za-z])-\s*([A-Za-z])')
+
+
+def norm_quote_text(text):
+    """Collapse internal whitespace and strip ends for verbatim quote anchoring."""
+    return re.sub(r'\s+', ' ', str(text)).strip()
+
+
+def dewrap_hyphenated(text):
+    """Join end-of-line hyphenated words (e.g. ``compres- sion`` -> ``compression``)."""
+    return _QUOTE_HYPHEN_RE.sub(r'\1\2', str(text))
+
+
+def quote_anchored_in_text(quote, text):
+    """Return True when ``quote`` (>=8 normalized chars) anchors verbatim in ``text``."""
+    norm_q = norm_quote_text(quote)
+    if len(norm_q) < 8:
+        return False
+    norm_t = norm_quote_text(text)
+    return norm_q in norm_t or dewrap_hyphenated(norm_q) in dewrap_hyphenated(norm_t)
 ARM_ROLES = frozenset({'stock', 'candidate', 'parent', 'cross_quant_reference'})
 REF_ARM_ROLES = frozenset({'stock', 'parent', 'cross_quant_reference'})
 _SEMANTIC_EXPLICIT_ROLES = frozenset({

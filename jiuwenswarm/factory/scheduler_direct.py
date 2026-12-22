@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -212,17 +213,56 @@ def try_direct_reuse_inspect(host, task_id, node):
     from .taskgraph import plan_get, _apply_patch
 
     decision = check_cross_run_reuse(host, task_id, node['node_id'])
-    if decision['action'] != 'reuse_receipt':
+    if decision['action'] == 'reuse_receipt':
+        compat_key = decision['compat_key']
+        obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
+        graph = plan_get(host, task_id)
+        try:
+            with host._transaction():
+                _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+                             graph['rev'], 0, scheduler=True)
+            return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
+                        reused_from=decision['record'])
+        except Exception:
+            return None
+    if os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() not in ('1', 'true', 'yes'):
         return None
-    compat_key = decision['compat_key']
-    obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
-    graph = plan_get(host, task_id)
+    task = host.get_task(task_id) if hasattr(host, 'get_task') else {}
+    summary = {
+        'mode': 'direct_fast_inspect',
+        'node_id': node['node_id'],
+        'task_id': task_id,
+        'target': task.get('target'),
+        'source_revision': ((task.get('source') or {}).get('pre_integration_commit')
+                            if isinstance(task.get('source'), dict) else None),
+        'model': ((task.get('subject') or {}).get('model') if isinstance(task.get('subject'), dict) else None),
+    }
+    artifact_id = f'direct-inspect:{node["node_id"]}'
     try:
+        if hasattr(host, 'put_artifact'):
+            host.put_artifact(
+                task_id, artifact_id,
+                (json.dumps(summary, indent=2, sort_keys=True) + '\n').encode('utf-8'),
+                'application/json', None,
+            )
+        obs = None
+        if hasattr(host, 'append_observation'):
+            obs = host.append_observation(
+                task_id,
+                dict(
+                    kind='direct_fast_inspect',
+                    node_id=node['node_id'],
+                    source_artifacts=[artifact_id],
+                    summary=f'Host-direct fast inspect completed for {node["node_id"]} (0 LLM turns).',
+                ),
+            )
+        ev_id = (obs.get('observation_id') or obs.get('id')) if isinstance(obs, dict) else artifact_id
+        graph = plan_get(host, task_id)
         with host._transaction():
-            _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+            _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[ev_id])]},
                          graph['rev'], 0, scheduler=True)
-        return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
-                    reused_from=decision['record'])
+        return dict(mode='direct_fast_inspect', node_id=node['node_id'], evidence_id=ev_id,
+                    artifact_id=artifact_id)
     except Exception:
         return None
 

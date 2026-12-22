@@ -726,6 +726,26 @@ def running_problem(host, task, node):
     return None
 
 
+def _direct_combine_cdr_receipt(host, task_id, node, evidence_ids):
+    """Return True when a bound combine_cdr node cites a host-verified direct_combine_cdr observation."""
+    from .scheduler_direct import is_direct_cdr_node
+
+    if not is_direct_cdr_node(node) or not evidence_ids or not hasattr(host, 'read'):
+        return False
+    for eid in evidence_ids:
+        try:
+            row = host.read(task_id, eid)
+        except NotFound:
+            continue
+        if (isinstance(row, dict)
+                and row.get('kind') == 'direct_combine_cdr'
+                and (row.get('host_run') or {}).get('by') == 'controller'
+                and (row.get('values') or {}).get('node_id') == node.get('node_id')
+                and int((row.get('values') or {}).get('selected_count') or 0) > 0):
+            return True
+    return False
+
+
 def gate(host, task_id, before, after):
     """Refuse a patch that marks a checked node done without its passing checks, or sets a preliminary-contracted
     node running without its admitted final."""
@@ -735,6 +755,8 @@ def gate(host, task_id, before, after):
         previous = (before.get(key) or {}).get('state')
         if node['state'] == 'done' and previous != 'done':
             if custody_receipt(host, task, node, node['evidence_ids']):
+                continue
+            if _direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids']):
                 continue
             reason = pending(host, task, node, closing=True)
             if reason:

@@ -243,6 +243,132 @@ def _deliver_compiled(host, task, node, attempts, manager):
                 package_id=composed['package_id'], evidence_id=sent['evidence_id'])
 
 
+def _upstream_cdr_manifest(host, task_id, node):
+    """Return composed CDR manifest dict from a completed upstream combine_cdr node, if any."""
+    import json
+    from .scheduler import _host_records
+
+    if not hasattr(host, '_db'):
+        return None
+    deps = set(node.get('depends_on') or ())
+    if not deps:
+        return None
+    for _, record, _ in reversed(_host_records(host, task_id, 'direct_combine_cdr')):
+        if record.get('node_id') not in deps:
+            continue
+        manifest_info = (record.get('artifacts') or {}).get('manifest')
+        if isinstance(manifest_info, dict) and manifest_info.get('id'):
+            try:
+                return json.loads(host.artifact_bytes(task_id, manifest_info['id']))
+            except Exception:
+                pass
+        mpath = record.get('manifest_path')
+        if mpath and Path(mpath).is_file():
+            try:
+                return json.loads(Path(mpath).read_text(encoding='utf-8'))
+            except Exception:
+                pass
+    return None
+
+
+def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract, cand_arms, required_baselines,
+                          baseline_subject, shared_stock, recipe):
+    """Seal and send a single multi-arm Lab custody package for a composed CDR matrix wave."""
+    import hashlib
+    from . import scheduler as _sched
+
+    sources = manifest.get('sources') or {}
+    valid_rows = [
+        row for row in (manifest.get('deliveries') or [])
+        if 'composition_error' not in row
+        and isinstance(sources.get(row.get('source_key')), dict)
+        and sources[row['source_key']].get('ok')
+        and sources[row['source_key']].get('worktree_dir')
+        and Path(sources[row['source_key']]['worktree_dir']).is_dir()
+    ]
+    if not valid_rows:
+        return None
+    if required_baselines and not shared_stock:
+        ref_tree = (baseline_subject.get('identity') or {}).get('head_tree') if isinstance(baseline_subject, dict) else None
+        non_stock = [row for row in valid_rows if sources[row['source_key']].get('tree') != ref_tree]
+        if non_stock:
+            valid_rows = non_stock
+    selected_rows = valid_rows[:len(cand_arms)]
+    if not selected_rows:
+        return None
+
+    bundles_by_key = {}
+    subjects = {}
+    arm_subjects = {}
+    arm_runtimes = {}
+    for idx, (arm_id, row) in enumerate(zip(cand_arms, selected_rows), start=1):
+        skey = row['source_key']
+        src = sources[skey]
+        if skey not in bundles_by_key:
+            receipt = dict(base_commit=src['base_commit'], head_tree=src['tree'])
+            bundle = lm.source_bundle(
+                task_id,
+                checkout=src['worktree_dir'],
+                base=src['base_commit'],
+                recipe=recipe,
+                receipt=receipt,
+                include_base=True,
+                worktree=True,
+            )
+            subj_name = f'candidate_{len(bundles_by_key) + 1}'
+            bundles_by_key[skey] = (subj_name, bundle)
+            subjects[subj_name] = bundle['subject']
+        subj_name, _ = bundles_by_key[skey]
+        arm_subjects[arm_id] = subj_name
+        env_flags = {str(k): str(v) for k, v in (row.get('env_flags') or {}).items()}
+        launch_args = []
+        for flag, val in sorted((row.get('launch_flags') or {}).items()):
+            launch_args.extend((str(flag), str(val)))
+        if env_flags or launch_args:
+            rt = {}
+            if env_flags:
+                rt['env'] = env_flags
+            if launch_args:
+                rt['args'] = launch_args
+            arm_runtimes[arm_id] = rt
+
+    if required_baselines and not shared_stock:
+        subjects['baseline'] = baseline_subject
+        arm_subjects[next(iter(required_baselines))] = 'baseline'
+
+    draft = lm.draft_task(
+        task_id,
+        arm_subjects,
+        subjects,
+        purpose=node.get('objective') or node.get('title') or 'CDR matrix source delivery',
+        arm_runtimes=arm_runtimes or None,
+    )
+    if not isinstance(draft, dict) or draft.get('problems') or not draft.get('lab_task'):
+        raise ValueError(f"Lab task draft rejected: {draft.get('problems') if isinstance(draft, dict) else None}")
+    composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
+    _sched.bind_dispatch(host, task_id, node)
+    digest = hashlib.sha256(
+        ','.join(f'{a}:{arm_subjects[a]}:{sources[r["source_key"]]["tree"]}'
+                 for a, r in zip(cand_arms, selected_rows)).encode('utf-8')
+    ).hexdigest()[:24]
+    idem_key = f'{task_id}:{node["node_id"]}:cdr:{digest}'
+    sent = lm.send(
+        task_id,
+        composed['package_id'],
+        idem_key,
+        wait_for_report=False,
+        actor_node=node['node_id'],
+    )
+    return dict(
+        mode='direct_source_deliver',
+        node_id=node['node_id'],
+        request_id=sent['request_id'],
+        package_id=composed['package_id'],
+        delivery_count=len(selected_rows),
+        unique_bundles=len(bundles_by_key),
+    )
+
+
 def try_direct_source_deliver(host, task_id, node, *, manager=None):
     """SC-01 / LM-01: Execute a pure source-only custody delivery directly in host Python (0 LLM turns).
 
@@ -250,6 +376,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     - node['kind'] == 'deliver'
     - task is in custody delivery mode (or delivery node does not require a Lab report wait)
     - upstream diff node already produced a verified (checkout, base_commit, head_tree) receipt
+      OR upstream combine_cdr node produced a composed CDR manifest
     - no Lab request already recorded for this node's delivery key
     Returns the durable custody receipt dict on success, or None to fall back to an actor turn.
     """
@@ -271,6 +398,36 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     receipt = None
     stage = 'verify_source'
     try:
+        cdr_manifest = _upstream_cdr_manifest(host, task_id, node)
+        if cdr_manifest is not None:
+            stage = 'load_contract'
+            from . import contract_v2 as _cv2
+            lm = manager or LabManager(host)
+            loaded_contract = lm._contract(task, task['contract_id'])[0] if task.get('contract_id') else None
+            cand_arms = _cv2.arms_for(loaded_contract, ['candidate']) if isinstance(loaded_contract, dict) else []
+            if not cand_arms and isinstance(loaded_contract, dict):
+                cand_arms = _cv2.arms_for(loaded_contract, ['combined'])
+            if not cand_arms:
+                return None
+            baseline_arms = _cv2.arms_for(loaded_contract, ['baseline', 'reference']) if isinstance(loaded_contract, dict) else []
+            checks = (loaded_contract.get('correctness') or {}).get('checks', [])
+            required_baselines = {arm for check in checks
+                                  for arm in _cv2.arms_for(loaded_contract, check.get('applies_to', []))
+                                  if arm in baseline_arms}
+            baseline_subject = (task.get('source') or {}).get('baseline_subject')
+            shared_stock = bool((task.get('constraints') or {}).get('shared_stock_policy'))
+            if required_baselines and not shared_stock and (len(required_baselines) != 1 or not isinstance(baseline_subject, dict)):
+                return None
+            engine = ((loaded_contract.get('subject') or {}).get('engine') or {}).get('name')
+            profile = (loaded_contract.get('target') or {}).get('profile')
+            recipe = 'llama-server-cuda-sm121' if (engine, profile) == ('llama.cpp', 'spark-gb10') else 'source-only'
+            stage = 'deliver_cdr_manifest'
+            return _deliver_cdr_manifest(
+                host, task_id, node, cdr_manifest,
+                lm=lm, loaded_contract=loaded_contract, cand_arms=cand_arms,
+                required_baselines=required_baselines, baseline_subject=baseline_subject,
+                shared_stock=shared_stock, recipe=recipe,
+            )
         receipt = (_materialized_delivery_source(host, task, node) if cumulative
                    else _upstream_diff_receipt(host, task_id, node))
         if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
@@ -697,6 +854,32 @@ def try_direct_combine_cdr(
             json.dumps(result, sort_keys=True).encode('utf-8'),
             'application/json', None,
         )
+    if (host is not None and hasattr(host, '_db') and hasattr(host, '_transaction')
+            and matrix_prediction is None and selected
+            and node.get('state') in {'proposed', 'ready', 'running'}
+            and node.get('node_id') and is_direct_cdr_node(node)):
+        from .scheduler import host_record
+        from .taskgraph import _apply_patch, plan_get
+
+        try:
+            graph = plan_get(host, task_id)
+            if any(n['node_id'] == node['node_id'] and n.get('state') in {'proposed', 'ready', 'running'}
+                   for n in graph['nodes']):
+                obs_id = host_record(
+                    host, task_id, 'direct_combine_cdr', result,
+                    by='controller', module=__name__,
+                    limitations='Host-direct CDR matrix selection and source composition.',
+                )
+                with host._transaction():
+                    _apply_patch(
+                        host, task_id,
+                        {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+                        graph['rev'], 0, scheduler=True,
+                    )
+                result['completed'] = True
+                result['evidence_id'] = obs_id
+        except Exception:
+            pass
     return result
 
 

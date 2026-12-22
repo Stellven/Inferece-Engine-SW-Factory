@@ -425,7 +425,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                         state['idle_turns'] = 0
                         _event(c, task_id, event='node.direct', node=node_id, mode=result.get('mode'))
                         c._save(task_id, state)
-                    if not result or result.get('mode') in {'direct_combine_cdr', 'direct_matrix_build'}:
+                    if not result or (result.get('mode') in {'direct_combine_cdr', 'direct_matrix_build'}
+                                      and not result.get('completed')):
                         direct_fallbacks[node_id] = dispatch
 
     managed = set()

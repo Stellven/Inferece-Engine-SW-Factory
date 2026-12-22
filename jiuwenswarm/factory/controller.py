@@ -875,7 +875,8 @@ class Controller:
                             and (direct := execute_direct_node(self.store, task_id, _first_node))
                             # A cached matrix manifest is input to the node turn.
                             # Treating it as completion would spin on the same artifact.
-                            and direct.get('mode') not in {'direct_combine_cdr', 'direct_matrix_build'}):
+                            and (direct.get('mode') not in {'direct_combine_cdr', 'direct_matrix_build'}
+                                 or direct.get('completed'))):
                         state['idle_turns'] = 0
                         self._save(task_id, state)
                         continue

@@ -1030,6 +1030,8 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
 
     fake_dispatch.dispatch_wave = _fake_dispatch_wave
     monkeypatch.setitem(sys.modules, 'jiuwenswarm.factory.bluezone_wave_dispatch', fake_dispatch)
+    import jiuwenswarm.factory as factory_pkg
+    monkeypatch.setattr(factory_pkg, 'bluezone_wave_dispatch', fake_dispatch, raising=False)
 
     class _FakeController:
         def __init__(self, home, grants=None):
@@ -1455,10 +1457,13 @@ def test_m3_check_numeric_bound_hyphenated_units_and_bare_numbers() -> None:
     assert bad_ms and bad_ms[0][0] == 'SOURCE' and 'ms' in bad_ms[0][2], bad_ms
     bad_cmp_ms = _run_case('<= 500-ms')
     assert bad_cmp_ms and bad_cmp_ms[0][0] == 'SOURCE' and 'ms' in bad_cmp_ms[0][2], bad_cmp_ms
+    bad_cmp_ctx = _run_case('<= 4096-token budget')
+    assert bad_cmp_ctx and bad_cmp_ctx[0][0] == 'SOURCE' and 'token' in bad_cmp_ctx[0][2], bad_cmp_ctx
     bad_bare_ctx = _run_case('32 per 100-ms')
     assert bad_bare_ctx and bad_bare_ctx[0][0] == 'SOURCE', bad_bare_ctx
     bad_hyphen_gib = _run_case('32-GiB')
     assert bad_hyphen_gib and bad_hyphen_gib[0][0] == 'SOURCE', bad_hyphen_gib
+    assert _run_case('4096-token budget') == []
     assert _run_case('12 per 100-ms') == []
     assert _run_case('8 GiB on 500-ms decode') == []
     assert _run_case('16-bit') == []

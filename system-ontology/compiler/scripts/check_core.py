@@ -70,6 +70,104 @@ def _file_doc_sha256(path, doc_format):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _extraction_digest(doc_id, source_sha256, chunks):
+    material = json.dumps(
+        {
+            'doc_id': doc_id,
+            'source_sha256': source_sha256,
+            'chunks': [
+                {
+                    'chunk_id': c.get('chunk_id'),
+                    'locator': c.get('locator'),
+                    'char_range': c.get('char_range'),
+                    'text': c.get('text'),
+                }
+                for c in chunks
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(material).hexdigest()
+
+
+def _read_regular_file_bytes(path):
+    """Read a regular file once without following symlinks on supporting platforms."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags)
+    try:
+        import stat
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('bound source path is not a regular file')
+        reparse = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if reparse and (getattr(st, 'st_file_attributes', 0) & reparse):
+            raise OSError('bound source path must not be a reparse point')
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def _extract_source_text_from_bytes(raw_bytes, doc_format):
+    """Independently extract canonical text from verified source bytes (zero ground_core imports)."""
+    if doc_format == 'pdf':
+        import pypdf
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        pages = [(pg.extract_text() or '') for pg in reader.pages]
+        parts = [pg.strip() for pg in pages if pg.strip()]
+        text = '\n\n'.join(parts)
+        page_spans = []
+        offset = 0
+        for page_no, body in enumerate((pg.strip() for pg in pages), 1):
+            if body:
+                page_spans.append((page_no, offset, offset + len(body)))
+                offset += len(body) + 2
+        return raw_bytes, text, page_spans
+    canon = raw_bytes.replace(b'\r\n', b'\n')
+    return canon, canon.decode('utf-8'), None
+
+
+def _verify_doc_extraction_against_source(doc_obj, source_text, page_spans):
+    """Verify chunk/inline payload text directly against freshly extracted verified source text."""
+    chunks = doc_obj['chunks']
+    if doc_obj.get('tier') == 'inline':
+        if len(chunks) != 1 or chunks[0].get('text') != source_text:
+            return 'inline document text does not match verified source bytes'
+        return None
+    prev_stop = 0
+    for ch in chunks:
+        if not isinstance(ch, dict):
+            return 'chunk entry must be a JSON object'
+        text = ch.get('text')
+        cr = ch.get('char_range')
+        if not isinstance(text, str):
+            return f'chunk "{ch.get("chunk_id")}" missing text string'
+        if not (
+            isinstance(cr, list)
+            and len(cr) == 2
+            and type(cr[0]) is int
+            and type(cr[1]) is int
+            and 0 <= cr[0] <= cr[1] <= len(source_text)
+        ):
+            return f'chunk "{ch.get("chunk_id")}" missing valid char_range for provenance check'
+        start, stop = cr
+        if start != prev_stop:
+            return f'chunk "{ch.get("chunk_id")}" char_range is non-contiguous (expected start {prev_stop}, got {start})'
+        if source_text[start:stop] != text:
+            return f'chunk "{ch.get("chunk_id")}" text does not match verified source bytes'
+        if page_spans is not None and 'pages' in ch:
+            expected_pages = [
+                pno for pno, pstart, pstop in page_spans
+                if pstop > start and pstart < stop
+            ]
+            if ch.get('pages') != expected_pages:
+                return f'chunk "{ch.get("chunk_id")}" pages metadata does not match verified PDF pages'
+        prev_stop = stop
+    return None
+
+
 def _load_cited_doc(work_dir, doc_id):
     """Load strictly ONE grounded document by ``doc_id`` with symlink/traversal and doc_id guards.
 
@@ -91,7 +189,7 @@ def _load_cited_doc(work_dir, doc_id):
         if chunk_resolved.parent != extracted_resolved or not chunk_resolved.is_relative_to(work_resolved):
             return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" escapes work directory'
         try:
-            payload = json.loads(chunk_resolved.read_text(encoding='utf-8'))
+            payload = json.loads(_read_regular_file_bytes(chunk_resolved).decode('utf-8'))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" is unreadable ({type(exc).__name__})'
         if not isinstance(payload, dict):
@@ -104,7 +202,29 @@ def _load_cited_doc(work_dir, doc_id):
         chunks = payload.get('chunks')
         if not isinstance(chunks, list) or not chunks:
             return None, '/from/doc/chunk_id', f'chunk payload for "{doc_id}" has no chunks'
-        return {'tier': 'chunked', 'doc_id': doc_id, 'source_sha256': src_sha, 'chunks': chunks}, None, None
+        seen_chunk_ids = set()
+        for ch in chunks:
+            if not isinstance(ch, dict) or not isinstance(ch.get('chunk_id'), str) or not ch['chunk_id'].strip():
+                return None, '/from/doc/chunk_id', f'chunk payload for "{doc_id}" contains invalid chunk entry'
+            ch_id = ch['chunk_id']
+            if ch_id in seen_chunk_ids:
+                return None, '/from/doc/chunk_id', f'duplicate chunk_id "{ch_id}" in chunk payload for "{doc_id}"'
+            seen_chunk_ids.add(ch_id)
+        ext_sha = payload.get('extraction_sha256')
+        ext_sha_err = None
+        if ext_sha is not None:
+            if not isinstance(ext_sha, str) or not _SHA256_HEX_RE.match(ext_sha):
+                ext_sha_err = f'chunk payload for "{doc_id}" has invalid extraction_sha256'
+            elif ext_sha != _extraction_digest(doc_id, src_sha, chunks):
+                ext_sha_err = f'chunk payload extraction_sha256 mismatch for "{doc_id}"'
+        return {
+            'tier': 'chunked',
+            'doc_id': doc_id,
+            'source_sha256': src_sha,
+            'extraction_sha256': ext_sha,
+            'extraction_sha_err': ext_sha_err,
+            'chunks': chunks,
+        }, None, None
 
     raw_ground = work_dir / 'ground.yaml'
     if raw_ground.exists() or _is_link(raw_ground):
@@ -114,7 +234,7 @@ def _load_cited_doc(work_dir, doc_id):
         if ground_resolved.parent != work_resolved:
             return None, '/from/doc/doc_id', 'ground.yaml escapes work directory'
         try:
-            packet = yaml.load(ground_resolved.read_text(encoding='utf-8'), Loader=_YAML_LOADER) or {}
+            packet = yaml.load(_read_regular_file_bytes(ground_resolved).decode('utf-8'), Loader=_YAML_LOADER) or {}
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             return None, '/from/doc/doc_id', f'ground.yaml is unreadable ({type(exc).__name__})'
         if isinstance(packet, dict):
@@ -368,16 +488,23 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
             if dim == req_dim and scale is not None:
                 matched_dim = True
                 _compare(num, m.group(2), win, path + '/bound/against')
-        if matches:
-            if not matched_dim and wrong_units:
-                bad('SOURCE', path + '/bound/against', f'unit {wrong_units[0]!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
-        elif not hyphen_matches and (bm := _AGAINST_BARE_RE.match(against)) and not re.match(r'^-[A-Za-z]', against[bm.end():]):
+            else:
+                prefix = against[:m.start()]
+                has_leading_cmp = bool(re.search(rf'(?:{_UPPER_CMP}|{_LOWER_CMP})\s*$', prefix, re.I))
+                has_trailing_noun = bool(re.match(r'^\s+[A-Za-z]', against[m.end():]))
+                if has_leading_cmp or not has_trailing_noun:
+                    wrong_units.append(m.group(2))
+        bm = _AGAINST_BARE_RE.match(against)
+        bm_is_hyphenated = bool(bm and re.match(r'^-[A-Za-z]', against[bm.end(1):]))
+        if not matched_dim and not matches and bm and not bm_is_hyphenated:
             num = float(bm.group(1).replace(',', ''))
             tail = (bm.group(2) or '').strip()
             if tail and tail.lower() not in _AGAINST_QUALIFIERS:
                 bad('SOURCE', path + '/bound/against', f'unit {tail!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
             else:
                 _compare(num, None, against, path + '/bound/against')
+        elif (matches or hyphen_matches) and not matched_dim and wrong_units:
+            bad('SOURCE', path + '/bound/against', f'unit {wrong_units[0]!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
 
     prose_re = _UPPER_PROSE_RE if rel == 'at_most' else _LOWER_PROSE_RE
     v = ob.get('verdict') or {}
@@ -1051,23 +1178,38 @@ def main():
                 if doc_obj is None:
                     bad('SOURCE', p + err_suffix, err_msg)
                 else:
+                    provenance_err = doc_obj.get('extraction_sha_err')
                     if meta_file_err:
-                        bad('SOURCE', p + '/from/doc/sha256', meta_file_err)
+                        provenance_err = meta_file_err
                     elif meta_bindings is not None and did in meta_bindings:
                         bound_raw = meta_bindings.get(did)
                         bound_path = pathlib.Path(bound_raw) if isinstance(bound_raw, str) and bound_raw else None
                         if bound_path is not None and (bound_path.exists() or _is_link(bound_path)):
                             if _is_link(bound_path) or not bound_path.is_file():
-                                bad('SOURCE', p + '/from/doc/sha256', f'bound source file for "{did}" must not be a symlink or junction')
+                                provenance_err = f'bound source file for "{did}" must not be a symlink or junction'
                             else:
                                 try:
-                                    got_bound_sha = _file_doc_sha256(bound_path, req_docs_by_id[did].get('format'))
-                                except OSError:
+                                    raw_bound = _read_regular_file_bytes(bound_path)
+                                    canon_bound, source_text, page_spans = _extract_source_text_from_bytes(
+                                        raw_bound, req_docs_by_id[did].get('format'),
+                                    )
+                                    got_bound_sha = hashlib.sha256(canon_bound).hexdigest()
+                                except Exception:
                                     got_bound_sha = None
+                                    source_text = None
+                                    page_spans = None
                                 if got_bound_sha != req_docs_by_id[did]['sha256']:
-                                    bad('SOURCE', p + '/from/doc/sha256', f'bound source file digest mismatch for "{did}"')
+                                    provenance_err = f'bound source file digest mismatch for "{did}"'
+                                elif source_text is not None:
+                                    source_err = _verify_doc_extraction_against_source(
+                                        doc_obj, source_text, page_spans,
+                                    )
+                                    if source_err:
+                                        provenance_err = provenance_err or source_err
                         elif work_dir_explicit:
-                            bad('SOURCE', p + '/from/doc/sha256', f'bound source file unavailable for digest verification of "{did}"')
+                            provenance_err = provenance_err or f'bound source file unavailable for digest verification of "{did}"'
+                    elif meta_bindings is not None and work_dir_explicit:
+                        provenance_err = provenance_err or f'bound source file binding missing for "{did}" in meta.json'
                     if doc_obj['source_sha256'] != req_docs_by_id[did]['sha256']:
                         bad('SOURCE', p + '/from/doc/sha256', f'grounded payload source_sha256 mismatch for "{did}"')
                     else:
@@ -1089,6 +1231,8 @@ def main():
                                 ]
                                 hint = f' (found in {did} {", ".join(same_doc_hits)} instead)' if same_doc_hits else ''
                                 bad('SOURCE', p + '/from/doc/quote', f'quote not found in {did} {cid}{hint}')
+                        if provenance_err:
+                            bad('SOURCE', p + '/from/doc/sha256', provenance_err)
         if 'quote' in f:
             if not squash(f['quote']):
                 bad('SOURCE', p + '/from/quote', 'quote must not be empty')

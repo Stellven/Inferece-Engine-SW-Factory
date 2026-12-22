@@ -12,7 +12,7 @@ import yaml
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
-_QUOTE_HYPHEN_RE = re.compile(r'([A-Za-z])-\s*([A-Za-z])')
+_LINEBREAK_HYPHEN_RE = re.compile(r'([A-Za-z])-\r?\n[ \t]*([A-Za-z])')
 
 
 def norm_quote_text(text):
@@ -21,8 +21,8 @@ def norm_quote_text(text):
 
 
 def dewrap_hyphenated(text):
-    """Join end-of-line hyphenated words (e.g. ``compres- sion`` -> ``compression``)."""
-    return _QUOTE_HYPHEN_RE.sub(r'\1\2', str(text))
+    """Join genuine line-break hyphenated words (e.g. ``compres-\\nsion`` -> ``compression``)."""
+    return _LINEBREAK_HYPHEN_RE.sub(r'\1\2', str(text))
 
 
 def quote_anchored_in_text(quote, text):
@@ -31,7 +31,11 @@ def quote_anchored_in_text(quote, text):
     if len(norm_q) < 8:
         return False
     norm_t = norm_quote_text(text)
-    return norm_q in norm_t or dewrap_hyphenated(norm_q) in dewrap_hyphenated(norm_t)
+    if norm_q in norm_t:
+        return True
+    dewrapped_q = norm_quote_text(dewrap_hyphenated(quote))
+    dewrapped_t = norm_quote_text(dewrap_hyphenated(text))
+    return dewrapped_q in dewrapped_t
 ARM_ROLES = frozenset({'stock', 'candidate', 'parent', 'cross_quant_reference'})
 REF_ARM_ROLES = frozenset({'stock', 'parent', 'cross_quant_reference'})
 _SEMANTIC_EXPLICIT_ROLES = frozenset({

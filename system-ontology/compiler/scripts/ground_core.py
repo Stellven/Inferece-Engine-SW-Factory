@@ -447,6 +447,25 @@ def _chunk_payload(logical, text, page_spans):
         payload['skipped_tail'] = skipped
         payload['skipped_tail_text'] = text[end:]
     payload['chunks'] = _chunk_document(text, page_spans, end)
+    extraction_material = json.dumps(
+        {
+            'doc_id': payload['doc_id'],
+            'source_sha256': payload.get('source_sha256'),
+            'chunks': [
+                {
+                    'chunk_id': c.get('chunk_id'),
+                    'locator': c.get('locator'),
+                    'char_range': c.get('char_range'),
+                    'text': c.get('text'),
+                }
+                for c in payload['chunks']
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    payload['extraction_sha256'] = hashlib.sha256(extraction_material).hexdigest()
     return payload
 
 

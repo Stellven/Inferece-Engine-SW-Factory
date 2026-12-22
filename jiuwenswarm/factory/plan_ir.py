@@ -978,6 +978,39 @@ def problems(ir, selection, catalog=None):
                 found.append(
                     f'steps: contract delivery requires {min_d}..{max_d} terminal deliver step(s), got {len(deliver_steps)}'
                 )
+            if delivery.get('matrix_wave'):
+                integrate_steps = [s for s in steps_raw if isinstance(s, dict) and s.get('kind') == 'integrate']
+                merge_steps = [s for s in steps_raw if isinstance(s, dict) and s.get('kind') == 'merge']
+                if len(integrate_steps) >= 2:
+                    if not merge_steps:
+                        found.append(
+                            'steps: matrix_wave=true with >=2 integrate steps requires a kind="merge" combine_cdr step '
+                            '(cc_hints=["scheduler.select_cdr_wave"]) converging the orthogonal integrate lanes'
+                        )
+                    elif len(deliver_steps) > 1:
+                        found.append(
+                            f'steps: matrix_wave=true with a merge step must emit 1 terminal deliver sink '
+                            f'(not {len(deliver_steps)} parallel deliver leaves); Scheduler expands combine_cdr to deliveries_budget'
+                        )
+                    else:
+                        merge_ids = {s.get('id') for s in merge_steps if isinstance(s.get('id'), str)}
+                        if deliver_steps:
+                            d_deps = set(deliver_steps[0].get('depends_on') or ())
+                            if not (d_deps & merge_ids):
+                                found.append(
+                                    'steps: matrix_wave=true terminal deliver step must depend on the combine_cdr merge step'
+                                )
+                        if not priority:
+                            integrate_ids = {s.get('id') for s in integrate_steps if isinstance(s.get('id'), str)}
+                            chained = [
+                                s.get('id') for s in integrate_steps
+                                if set(s.get('depends_on') or ()) & integrate_ids
+                            ]
+                            if chained:
+                                found.append(
+                                    f'steps: matrix_wave=true integrate lanes {chained} must branch orthogonally off '
+                                    'inspect_engine (not chain on sibling integrate steps) so each lane edits pinned stock'
+                                )
         if delivery.get('mode') == 'source_only':
             for step in steps_raw:
                 if not isinstance(step, dict) or step.get('kind') != 'build':

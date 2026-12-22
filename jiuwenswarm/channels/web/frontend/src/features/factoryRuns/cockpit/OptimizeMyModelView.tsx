@@ -28,6 +28,7 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
+  matchesSelectedModel,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -251,14 +252,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   const bestCertifiedParentWinner = useMemo(() => {
     const progression = snapshot?.cdr_waves?.carryover_progression ?? [];
     const MANAGED_WINNER_RE = /^gui-wave-crun-[0-9a-f]{12}-iter[1-9]\d*-[1-9]\d*$/;
-    const normalizeToken = (raw: string) =>
-      raw
-        .toLowerCase()
-        .replace(/^.*\//, '')
-        .replace(/[^a-z0-9]+/g, '');
-    const idToken = normalizeToken(plan.modelId);
-    const labelToken = normalizeToken(plan.modelLabel);
-    if (!idToken && !labelToken) return null;
+    const selectedRefs = [plan.modelId, plan.modelLabel];
 
     let bestScore = -1;
     let bestCandidateId: string | null = null;
@@ -266,14 +260,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
       if (!step.best_candidate_id || !MANAGED_WINNER_RE.test(step.best_candidate_id)) continue;
       if (step.target_profile !== plan.targetProfile) continue;
       if (typeof step.best_decode_tok_s !== 'number' || step.best_decode_tok_s <= 0) continue;
-      const stepModel = step.model?.trim() ?? '';
-      if (!stepModel || stepModel.toLowerCase() === 'unknown') continue;
-      const stepToken = normalizeToken(stepModel);
-      if (!stepToken) continue;
-      const matchesModel =
-        (Boolean(idToken) && stepToken === idToken) ||
-        (Boolean(labelToken) && stepToken === labelToken);
-      if (!matchesModel) continue;
+      if (!matchesSelectedModel(step.model, selectedRefs)) continue;
       if (step.best_decode_tok_s > bestScore) {
         bestScore = step.best_decode_tok_s;
         bestCandidateId = step.best_candidate_id;
@@ -1019,7 +1006,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     cursor: 'pointer',
                   }}
                 >
-                  Fresh Stock llama.cpp
+                  Fresh Stock Engine
                 </button>
               </div>
             </div>

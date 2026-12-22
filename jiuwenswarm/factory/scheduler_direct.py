@@ -449,8 +449,16 @@ def try_direct_combine_cdr(
     if wave_dir is None and node.get('final_contract'):
         out_dir /= Path(node['node_id']) / f'{node["final_contract"][:16]}-{node.get("checks_after") or 0}'
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = str(target_profile or (task.get('target') if isinstance(task, dict) else None) or 'bluezone-sm89')
     constraints = {**(task.get('constraints') or {}), **(task.get('execution_constraints') or {})}
+    raw_target = (
+        target_profile
+        or (selection_options or {}).get('target_profile')
+        or constraints.get('target_profile')
+        or ((task.get('target') or {}).get('profile') if isinstance(task.get('target'), dict) else task.get('target'))
+    )
+    target = str(raw_target).strip() if raw_target else ''
+    if not target:
+        raise ValueError('target_profile is required for direct combine_cdr execution')
     budget = deliveries_budget
     if budget is None:
         budget = constraints.get('deliveries_budget', constraints.get('deliveries_per_run'))
@@ -589,6 +597,9 @@ def try_direct_combine_cdr(
             _register(host.home, result.worktree_dir, task_id, node['node_id'])
         if not result.ok:
             rejected[tuple(sorted(combo.choices.items()))] = result.conflict_receipt
+            if new_source and result.worktree_dir:
+                import shutil
+                shutil.rmtree(result.worktree_dir, ignore_errors=True)
         return result.ok
 
     selected, report, heatmap = cdr_pipeline.run_cdr_selection(

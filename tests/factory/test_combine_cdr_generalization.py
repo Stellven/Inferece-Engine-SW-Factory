@@ -358,3 +358,79 @@ def test_try_direct_combine_cdr_end_to_end_cxr_and_cxdr(
     assert Path(res['report_path']).is_file()
     assert Path(res['heatmap_path']).is_file()
     assert Path(res['manifest_path']).is_file()
+
+
+def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
+    """Track A structural invariant: matrix_wave=true with >=2 integrate lanes requires merge -> single deliver
+    and orthogonal integrate lanes off inspect_engine."""
+    from jiuwenswarm.factory import plan_ir
+
+    selection = {
+        'delivery': {
+            'declared': True,
+            'mode': 'source_only',
+            'source_only': True,
+            'min_deliveries': 8,
+            'max_deliveries': 8,
+            'matrix_wave': True,
+        },
+        'cc_resolution': {'selection_mode': 'decoupled', 'resolved': [], 'part_to_capsule': {}},
+        'merge_options': ['M1', 'M2'],
+        'risks': [],
+    }
+    base_steps = [
+        {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock engine', 'depends_on': []},
+        {'id': 'integrate_a', 'kind': 'integrate', 'objective': 'Patch lane A', 'depends_on': ['inspect_engine']},
+        {'id': 'integrate_b', 'kind': 'integrate', 'objective': 'Patch lane B', 'depends_on': ['inspect_engine']},
+    ]
+
+    # 1) Rejects missing merge step with 8 parallel deliver leaves (TLC explosion pattern)
+    bad_parallel = {
+        'format': 'factory.plan-ir/1',
+        'steps': [
+            *base_steps,
+            *[
+                {'id': f'deliver_{i}', 'kind': 'deliver', 'objective': f'Deliver {i}', 'depends_on': ['integrate_a', 'integrate_b']}
+                for i in range(1, 9)
+            ],
+        ],
+    }
+    errs_parallel = plan_ir.problems(bad_parallel, selection, catalog={})
+    assert any('requires a kind="merge" combine_cdr step' in e for e in errs_parallel), errs_parallel
+
+    # 2) Rejects chained integrate_b -> integrate_a under matrix_wave=true (causes source_checkout_blocked)
+    bad_chained = {
+        'format': 'factory.plan-ir/1',
+        'merge': {'option': 'M1', 'why': 'Combine orthogonal lanes'},
+        'steps': [
+            {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock engine', 'depends_on': []},
+            {'id': 'integrate_a', 'kind': 'integrate', 'objective': 'Patch lane A', 'depends_on': ['inspect_engine']},
+            {'id': 'integrate_b', 'kind': 'integrate', 'objective': 'Patch lane B', 'depends_on': ['integrate_a']},
+            {'id': 'combine_cdr', 'kind': 'merge', 'objective': 'Combine C x D x R', 'depends_on': ['integrate_a', 'integrate_b']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver wave', 'depends_on': ['combine_cdr']},
+        ],
+    }
+    errs_chained = plan_ir.problems(bad_chained, selection, catalog={})
+    assert any('must branch orthogonally off inspect_engine' in e for e in errs_chained), errs_chained
+
+    # 3) Accepts compact orthogonal integrate_* -> combine_cdr -> single deliver
+    good_compact = {
+        'format': 'factory.plan-ir/1',
+        'merge': {'option': 'M1', 'why': 'Combine orthogonal lanes'},
+        'steps': [
+            *base_steps,
+            {'id': 'combine_cdr', 'kind': 'merge', 'objective': 'Combine C x D x R', 'depends_on': ['integrate_a', 'integrate_b']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver wave', 'depends_on': ['combine_cdr']},
+        ],
+    }
+    errs_good = [e for e in plan_ir.problems(good_compact, selection, catalog={}) if 'matrix_wave' in e]
+    assert errs_good == [], errs_good
+
+
+def test_direct_combine_cdr_requires_explicit_target_profile(tmp_path):
+    """Track C: scheduler_direct.try_direct_combine_cdr must fail closed when target_profile is missing."""
+    from jiuwenswarm.factory import scheduler_direct
+
+    node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
+    with pytest.raises(ValueError, match='target_profile is required'):
+        scheduler_direct.try_direct_combine_cdr(host=None, task_id='t-missing-target', node=node, wave_dir=tmp_path)

@@ -1179,4 +1179,37 @@ test('issue #510 (T4): simple results require explicit parity+stage1 proof and n
   assert.ok(matchedGranite);
   assert.equal(matchedGranite.afterTokS, 586.0);
   assert.equal(matchedGranite.parityVerified, true);
+
+  // Family alias ("MiMo" <-> "model/mimo-v2.6-flash-mopd") matches while distinct suffix-sharing models do NOT collide
+  const crossModelSnap = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-mimo',
+          target_profile: 'spark-gb10',
+          model: 'MiMo',
+          stock_baseline_decode: 40.0,
+          best_decode_tok_s: 64.0,
+          best_speedup_x: 1.6,
+          best_candidate_id: 'cand-m1',
+          candidates: [{ id: 'cand-m1', decode_tok_s: 64.0, parity: true, stage1: true }],
+        },
+        {
+          wave_id: 'w-qwen-distill',
+          target_profile: 'bluezone-sm89',
+          model: 'Distill-Qwen3-8B',
+          stock_baseline_decode: 100.0,
+          best_decode_tok_s: 150.0,
+          best_speedup_x: 1.5,
+          best_candidate_id: 'cand-q1',
+          candidates: [{ id: 'cand-q1', decode_tok_s: 150.0, parity: true, stage1: true }],
+        },
+      ],
+    },
+  };
+  const matchedMimo = extractBestSimpleResult(crossModelSnap, 'spark-gb10', ['model/mimo-v2.6-flash-mopd', 'MiMo-V2.6-Flash-MOPD']);
+  assert.ok(matchedMimo);
+  assert.equal(matchedMimo.afterTokS, 64.0);
+  const noSuffixCollision = extractBestSimpleResult(crossModelSnap, 'bluezone-sm89', ['model/qwen3-8b', 'Qwen3-8B']);
+  assert.equal(noSuffixCollision, null);
 });

@@ -439,26 +439,62 @@ function normalizeModelToken(raw: string | null | undefined): string {
     .replace(/[^a-z0-9]+/g, '');
 }
 
+/**
+ * Derive canonical normalized tokens for a model identifier or display label:
+ * - full basename token (e.g. "model/granite-4.0-h-tiny" -> "granite40htiny")
+ * - vendor-prefix-stripped token when display label has "Vendor ModelName" (e.g. "IBM Granite-4.0-H-Tiny" -> "granite40htiny")
+ * Never uses arbitrary suffix matching (prevents "qwen3-8b" colliding with "distill-qwen3-8b").
+ */
+function canonicalModelTokens(raw: string | null | undefined): { exact: string[]; family: string | null } {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown' || trimmed.toLowerCase() === 'unavailable') {
+    return { exact: [], family: null };
+  }
+  const base = trimmed.replace(/^.*\//, '').trim();
+  const full = normalizeModelToken(base);
+  const exact = full ? [full] : [];
+  // Strip a leading single-word vendor prefix separated by whitespace (e.g. "IBM Granite-4.0-H-Tiny", "LiquidAI LFM2.5-24B-A2B")
+  const spaceIdx = base.indexOf(' ');
+  if (spaceIdx > 0) {
+    const afterVendor = normalizeModelToken(base.slice(spaceIdx + 1));
+    if (afterVendor && afterVendor.length >= 4 && !exact.includes(afterVendor)) {
+      exact.push(afterVendor);
+    }
+  }
+  // Leading family segment before first dash/underscore/space/dot (e.g. "mimo-v2.6-flash-mopd" -> "mimo")
+  const familyMatch = base.toLowerCase().match(/^([a-z][a-z0-9]{2,})(?:[-_\s.]|$)/);
+  const family = familyMatch ? familyMatch[1] : null;
+  return { exact, family };
+}
+
+export function matchesSelectedModel(
+  waveModelRaw: string | null | undefined,
+  selectedModel?: string | readonly (string | null | undefined)[] | null,
+): boolean {
+  const wave = canonicalModelTokens(waveModelRaw);
+  if (wave.exact.length === 0) return false;
+  const rawSelected = Array.isArray(selectedModel)
+    ? selectedModel
+    : selectedModel !== undefined && selectedModel !== null
+      ? [selectedModel]
+      : [];
+  for (const ref of rawSelected) {
+    const sel = canonicalModelTokens(ref);
+    if (sel.exact.length === 0) continue;
+    if (sel.exact.some((t) => wave.exact.includes(t))) return true;
+    // Allow exact single-word family alias recorded in benchmark receipts (e.g. wave "MiMo" vs catalog "model/mimo-v2.6-flash-mopd")
+    const waveIsSingleWordFamily = wave.exact.length === 1 && wave.family !== null && wave.exact[0] === wave.family;
+    if (waveIsSingleWordFamily && sel.family !== null && wave.family === sel.family) return true;
+  }
+  return false;
+}
+
 function honestWaveModelLabel(raw: string | null | undefined): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed || trimmed.toLowerCase() === 'unknown') {
     return 'Unlabeled model';
   }
   return trimmed;
-}
-
-function matchesSelectedModelTokens(waveModelRaw: string | null | undefined, selectedTokens: string[]): boolean {
-  const waveModel = (waveModelRaw ?? '').trim();
-  if (!waveModel || waveModel.toLowerCase() === 'unknown') return false;
-  const waveToken = normalizeModelToken(waveModel);
-  if (!waveToken) return false;
-  return selectedTokens.some((tok) => {
-    if (tok === waveToken) return true;
-    // Allow vendor-prefixed display labels (e.g. "IBM Granite-4.0-H-Tiny" vs "Granite-4.0-H-Tiny")
-    if (waveToken.length >= 4 && tok.endsWith(waveToken)) return true;
-    if (tok.length >= 4 && waveToken.endsWith(tok)) return true;
-    return false;
-  });
 }
 
 export function extractBestSimpleResult(
@@ -473,16 +509,14 @@ export function extractBestSimpleResult(
       ? [selectedModel]
       : [];
   const hasSelection = rawSelected.some((v) => typeof v === 'string' && v.trim().length > 0);
-  const selectedTokens = rawSelected
-    .map((v) => normalizeModelToken(v))
-    .filter((tok) => tok.length > 0 && tok !== 'unknown' && tok !== 'unavailable');
-  if (hasSelection && selectedTokens.length === 0) return null;
+  const hasValidSelection = rawSelected.some((v) => canonicalModelTokens(v).exact.length > 0);
+  if (hasSelection && !hasValidSelection) return null;
 
   const scoped = waves.filter((w) => {
     if (w.target_profile !== targetProfile) return false;
     if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) return false;
     if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) return false;
-    if (hasSelection && !matchesSelectedModelTokens(w.model, selectedTokens)) return false;
+    if (hasSelection && !matchesSelectedModel(w.model, rawSelected)) return false;
     return true;
   });
   if (scoped.length === 0) return null;

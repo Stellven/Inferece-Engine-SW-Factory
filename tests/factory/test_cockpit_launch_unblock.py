@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -195,7 +196,8 @@ def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credenti
 
     def exercise(app, parser):
         origin = 'http://127.0.0.1:5175'
-        with TestClient(app, base_url=origin, headers={'Origin': origin}) as client:
+        # Exercise HTTP routing in process. The desktop replay covers Uvicorn startup.
+        with closing(TestClient(app, base_url=origin, headers={'Origin': origin})) as client:
             assert client.get('/healthz').json()['remote_cockpit_proxy'] is True
             assert client.post(RUNS, json=payload).status_code == 401
             assert not seen

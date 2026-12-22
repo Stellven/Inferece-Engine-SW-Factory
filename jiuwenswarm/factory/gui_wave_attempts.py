@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -232,12 +233,42 @@ def begin(campaign, iteration):
     return row
 
 
+def wave_spec(camp, idx, parent_token, resolved_parent):
+    """Build the same worker inputs for dispatch and for pre-release validation."""
+    return {
+        'iteration': idx,
+        'iterations_k': camp['iterations_k'],
+        'prompt': camp['prompt'],
+        'target_profile': camp['target_profile'],
+        'dimension_shape': camp['dimension_shape'],
+        'deliveries_per_run': camp['deliveries_per_run'],
+        **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
+        **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
+        **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
+        **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
+        **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
+        **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
+        **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
+        **({'submitted_by': camp['submitted_by']} if camp.get('submitted_by') else {}),
+        **({'model_snapshot': json.loads(json.dumps(camp['model_snapshot']))} if camp.get('model_snapshot') else {}),
+        'parent_winner': parent_token,
+        'resolved_parent_winner': resolved_parent,
+    }
+
+
 class CampaignHistory:
     """Write only campaigns this controller created. A replaced ledger belongs to the new owner."""
 
     def __init__(self, root: Path, campaign_id: str):
         self.path = root / '.campaigns' / (campaign_id + '.json')
         self.last = None
+
+    def adopt(self, expected):
+        """Retain the same replacement guard when a paused campaign changes owners."""
+        version = self._version()
+        if self.path.is_symlink() or self.path.read_bytes() != expected or self._version() != version:
+            raise OSError('Campaign history changed externally')
+        self.last = version
 
     def save(self, campaign):
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -275,7 +306,7 @@ def _recorded(campaign):
                 or row.get('wave_id') != f"gui-wave-{campaign['campaign_id']}-iter{number}"
                 or not isinstance(aid, str) or not re.fullmatch('attempt-[a-f0-9]{32}', aid) or aid in seen
                 or stage not in STAGES or not valid_time(row.get('started_at'))
-                or status not in ('running', 'awaiting_lifecycle', 'failed', 'completed', 'incomplete',
+                or status not in ('running', 'awaiting_lifecycle', 'paused', 'failed', 'completed', 'incomplete',
                                   'abandoned', 'superseded')
                 or row.get('terminal') is not (status in ('failed', 'completed'))):
             continue

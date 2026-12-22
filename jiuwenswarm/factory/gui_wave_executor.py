@@ -176,6 +176,11 @@ def wave_id(campaign_id, iteration):
     return value
 
 
+def wave_lock_path(directory):
+    """Normal dispatch and recovery must contend for the same per-wave lease."""
+    return directory.parent / f'.gui-wave-{directory.name}.lock'
+
+
 def campaign_report(directory, campaign_id, digest):
     """Return only the Lab report pinned by this wave and campaign."""
     path = directory / 'lab-report.json'
@@ -350,7 +355,44 @@ class WaveExecutor:
         reviewer_preflight.preflight()
         return list(BUILTIN_WORKER)
 
-    def run(self, campaign, iteration, spec, command):
+    def _spawn_worker(self, command, env, log, **launch):
+        with self._process_lock:
+            if self._closed:
+                raise RuntimeError('Cockpit is shutting down')
+            child = subprocess.Popen(command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT, **launch)
+            self._processes.add(child)
+            return child
+
+    @contextmanager
+    def prepare_recovery(self, directory, packet, result, streams):
+        """Start exactly one worker. It must finish preflight and wait for the native release."""
+        import socket
+
+        from .fresh_recovery import WaitingWorker, require
+
+        request = directory / 'wave-request.json'
+        timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
+        require(timeout > 0)
+        env = _worker_environment(fresh=True, model_snapshot=packet.get('model_snapshot'))
+        fds = tuple(stream.fileno() for stream in streams)
+        parent, child_end = socket.socketpair()
+        with parent, child_end, tempfile.TemporaryFile() as log:
+            command = [*BUILTIN_WORKER, str(request), str(result), '--recover', str(child_end.fileno()), str(fds[2])]
+            child = self._spawn_worker(command, env, log, pass_fds=(*fds, child_end.fileno()))
+            try:
+                child_end.close()
+                parent.settimeout(90)
+                require(parent.recv(1) == b'R' and child.poll() is None)
+                yield WaitingWorker(child, log, parent, timeout)
+            finally:
+                if child.poll() is None:
+                    self._terminate(child)
+                    child.wait()
+                with self._process_lock:
+                    self._processes.discard(child)
+
+    def run(self, campaign, iteration, spec, command, *, recovery=None):
         if os.name == 'nt':
             raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
         import fcntl
@@ -359,7 +401,9 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / f'.gui-wave-{wave}.lock').open('a') as lock, ExitStack() as stack:
+        lock_path = wave_lock_path(directory)
+        lease = nullcontext(recovery.wave_lock) if recovery else lock_path.open('a')
+        with lease as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -372,7 +416,12 @@ class WaveExecutor:
             if 'attempt_id' in spec:
                 identity['attempt_id'] = spec['attempt_id']
             packet = dict(spec, **identity, parent=parent)
-            if directory.exists():
+            if recovery:
+                from . import fresh_recovery
+                fresh_recovery.require(fresh and tuple(command) == BUILTIN_WORKER and packet == recovery.request)
+                outcome = directory / 'recovery-worker-result.json'
+                fresh_recovery.require(not outcome.exists() and not outcome.is_symlink())
+            elif directory.exists():
                 if any(path.is_symlink() for path in (directory, request, outcome)):
                     raise ValueError('Parked wave files must belong to this wave')
                 previous = read_object(outcome) if outcome.is_file() else {}
@@ -383,57 +432,55 @@ class WaveExecutor:
                 directory.mkdir(mode=0o700)
                 write_json(request, packet)
             # A separate reader can observe this attempt without taking the lab's dispatch lock.
-            owner = stack.enter_context(request.open('rb'))
+            owner = recovery.request_lock if recovery else stack.enter_context(request.open('rb'))
             fcntl.flock(owner, fcntl.LOCK_EX)
             original = owner.read()
             stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
             release = spec.get('release_gate')
-            env = _worker_environment(
-                fresh=fresh,
-                release=bool(release),
-                model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
-            )
-            # A worker in its own session may outlive Cockpit. Keep both the lab and
-            # the specific attempt leased until the last owner exits.
-            launch = {'pass_fds': (lock.fileno(), owner.fileno())}
-            if release:
-                from .release_gate.deployment import ROOT
-                env['PYTHONPATH'] = str(ROOT)
-                launch['cwd'] = ROOT
-            timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
-            with tempfile.TemporaryFile() as log:
+            if recovery:
+                child, log, timeout = recovery.worker.process, recovery.worker.log, recovery.worker.timeout
+                fresh_recovery.check_lease(lock.fileno(), lock_path)
+                fresh_recovery.check_lease(owner.fileno(), request)
+                recovery.worker.gate.sendall(fresh_recovery.digest(recovery.receipt).encode('ascii'))
+            else:
+                timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
+                env = _worker_environment(
+                    fresh=fresh,
+                    release=bool(release),
+                    model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
+                )
+                # The worker retains both leases even if Cockpit exits.
+                launch = {'pass_fds': (lock.fileno(), owner.fileno())}
+                if release:
+                    from .release_gate.deployment import ROOT
+                    env['PYTHONPATH'] = str(ROOT)
+                    launch['cwd'] = ROOT
+                log = stack.enter_context(tempfile.TemporaryFile())
+                child = self._spawn_worker([*command, str(request), str(outcome)], env, log, **launch)
+            timed_out = False
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self._terminate(child)
+                code = child.wait()
+            finally:
+                self._terminate(child)
                 with self._process_lock:
-                    if self._closed:
-                        raise RuntimeError('Cockpit is shutting down')
-                    child = subprocess.Popen(
-                        [*command, str(request), str(outcome)], env=env, start_new_session=True,
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
-                    )
-                    self._processes.add(child)
-                timed_out = False
-                try:
-                    code = child.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    self._terminate(child)
-                    code = child.wait()
-                finally:
-                    self._terminate(child)
-                    with self._process_lock:
-                        self._processes.discard(child)
-                    if timed_out or child.returncode:
-                        try:
-                            # A normal error exit can leave a published report awaiting collection.
-                            self._abandon_dispatch(directory, identity.get('attempt_id'),
-                                                   cancelled=timed_out or self._closed or child.returncode < 0)
-                        except (OSError, sqlite3.Error, ValueError) as exc:
-                            # Preserve the worker's own diagnostic even when storage is unavailable.
-                            log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
-                    log.seek(0, os.SEEK_END)
-                    log.seek(max(0, log.tell() - 65536))
-                    (directory / 'worker.log').write_text(
-                        sanitize(log.read().decode(errors='replace')), encoding='utf-8',
-                    )
+                    self._processes.discard(child)
+                if timed_out or child.returncode:
+                    try:
+                        # A normal error exit can leave a published report awaiting collection.
+                        self._abandon_dispatch(directory, identity.get('attempt_id'),
+                                               cancelled=timed_out or self._closed or child.returncode < 0)
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        # Preserve the worker's own diagnostic even when storage is unavailable.
+                        log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - 65536))
+                (directory / 'worker.log').write_text(
+                    sanitize(log.read().decode(errors='replace')), encoding='utf-8',
+                )
             if (request.is_symlink() or not os.path.samestat(os.fstat(owner.fileno()), request.stat())
                     or request.read_bytes() != original):
                 raise attempts.WaveAttemptError(attempts.diagnostic('superseded', 'worker'), 'superseded')
@@ -449,6 +496,11 @@ class WaveExecutor:
                 stage = stage_evidence(directory)['stage']
                 raise attempts.WaveAttemptError(attempts.diagnostic('worker_timeout', stage), 'abandoned')
             progress = attempts.delivery_progress(result, wave, spec.get('deliveries_per_run'))
+            if fresh and not code and result.get('status') == 'paused':
+                from . import fresh_recovery
+                fresh_recovery.verify_marker(directory, result, packet)
+                write_json(directory / 'wave-result.json', result)
+                return result
             if result.get('status') in ('partial', 'paused', 'unsettled') or (
                     result.get('status') == 'completed' and attempts.incomplete_delivery(progress)):
                 raise attempts.WaveAttemptError(attempts.diagnostic('incomplete_delivery', 'factory'), progress=progress)
@@ -486,7 +538,7 @@ class WaveExecutor:
 
                 if handoff.get('continuous_campaign_id') != campaign['campaign_id']:
                     raise ValueError('Fresh Bluezone evidence belongs to a different campaign')
-                winner = certify(directory, handoff, board, spec[fresh_bluezone.MODE], result)
+                winner = certify(directory, handoff, board, spec[fresh_bluezone.MODE], result, retained=bool(recovery))
                 if 'lab_dispatch' not in result:
                     report_path = directory / 'lab-report.json'
                     write_json(report_path, {
@@ -1530,9 +1582,9 @@ def _build_objective(
     return objective
 
 
-async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
+async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None, recovery=None):
     from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
-    from . import fresh_bluezone_evidence as fresh_evidence
+    from . import fresh_bluezone_evidence as fresh_evidence, fresh_recovery
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
@@ -1566,7 +1618,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         quant = MODEL['quant']
     fresh_pin = spec.get(fresh_bluezone.MODE)
     measured = fresh_pin is not None
-    if measured:
+    if recovery and not measured:
+        raise ValueError('Only a fresh Bluezone pause can be recovered')
+    if recovery:
+        fresh = fresh_recovery.recovery_inputs(directory, spec)
+        quant = fresh.identity['model']['quant']
+    elif measured:
         if release or spec.get('parent') or spec.get('iteration') != 1 or spec.get('wave_id') != directory.name:
             raise ValueError('Fresh Bluezone wave identity is invalid')
         fresh_bluezone.request({key: spec[key] for key in fresh_bluezone.PUBLIC_FIELDS if key in spec})
@@ -1630,13 +1687,16 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                         for offset in range(0, count, batch_size))
     if measured:
         batches = deque((cells, None) for cells in fresh_bluezone.batches(shape))
-        write_json(directory / 'requested-cells.json', {'cells': fresh_bluezone.cells_for(shape)})
-        write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
+        if not recovery:
+            write_json(directory / 'requested-cells.json', {'cells': fresh_bluezone.cells_for(shape)})
+            write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
     if release or measured:
         from .release_gate.ontology import prepare_ontology, verify_contract, verify_plan
 
         ontology = directory / 'ontology'
-        if measured:
+        if recovery:
+            target_spec = fresh_recovery.file(ontology / 'examples/specs/bluezone-sm89.target.yaml')
+        elif measured:
             target_spec = prepare_ontology(intent_compiler.ontology_root(), ontology, provenance='M2 Cockpit #333')
         else:
             target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
@@ -1671,7 +1731,21 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             shutil.copytree(source_ontology, ontology, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
             shutil.copyfile(target_spec, retained_target)
     profile_doc = directory / 'op-profile-sm89.md'
-    if measured:
+    if recovery:
+        agent_profile = fresh_recovery.measured_profile(directory, fresh, gpus)
+        gate, controller_fd = recovery
+        gate.sendall(b'R')
+        with gate.makefile('rb') as ack:
+            receipt_sha = ack.read(64)
+        fresh_recovery.require(len(receipt_sha) == 64)
+        recovery = receipt_sha.decode('ascii'), controller_fd
+        gate.close()
+        receipt = fresh_recovery.released(directory, spec, *recovery)
+        fresh_recovery.require(fresh_recovery.digest(agent_profile) == receipt['profile_sha256'])
+        profile_bytes = profile_doc.read_bytes()
+        mirror = directory / 'seed-source'
+        os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(mirror)
+    elif measured:
         on_stage('lab')
         agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit,
                                                 attempt_id=spec.get('attempt_id'))
@@ -1740,8 +1814,20 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         )).encode()).hexdigest()
     ready = deque()
     batch_index = 0
-    while batches or ready:
-        if batches:
+    retained_batch = None
+    if recovery:
+        batch_index = receipt['batch_index']
+        rows, provenance, batch_failures, batches, retained_batch = fresh_evidence.retained_batches(
+            directory, fresh_pin, paused_index=batch_index)
+        deliveries.extend(dict(row, measurement_delivery=binding) for row, binding in rows.values())
+    while batches or ready or retained_batch:
+        continuing = retained_batch is not None
+        if continuing:
+            batch, retained_batch = retained_batch, None
+            batch_id, intent_id = batch['batch_id'], batch['intent_id']
+            batch_path = directory / f'batch-{batch_index}.json'
+            delivery_count, leaves = batch['requested_size'], set(batch['cells'])
+        elif batches:
             cells, retry_of = batches.popleft()
             delivery_count = len(cells)
             batch_index += 1
@@ -1898,11 +1984,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                              profile_gap_enrollment=enrollment)
         elif measured:
             admission['prepare_login'] = False
-        handoff = scheduler_handoff.ingest_graph_for_scheduler(
+        handoff = (batch if continuing else scheduler_handoff.ingest_graph_for_scheduler(
             graph_path, home, mode='live', source_intent_id=intent_id, prepare_checkout=True, **admission,
-        )
+        ))
         task_id = handoff['task_id']
-        if measured:
+        if measured and not continuing:
             if handoff['source_contract_digest'] != batch['contract_sha256']:
                 raise ValueError('Bluezone Scheduler admitted a different Intent contract')
             batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
@@ -1923,7 +2009,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
-            _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            if not continuing:
+                _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
             if feedback:
                 evidence_id = 'gui:' + kernel_profile.FILE
                 evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE
@@ -1944,7 +2031,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
 
                 ctrl.store.plan_committed = checkpoint
                 try:
-                    scheduled = await ctrl.run(task_id)
+                    if continuing:
+                        fresh_recovery.released(directory, spec, *recovery)
+                        scheduled = await ctrl.run(task_id, recovery_fd=recovery[1])
+                    else:
+                        scheduled = await ctrl.run(task_id)
                 finally:
                     ctrl.store.plan_committed = None
                     batch_deliveries = fresh_evidence.retain_custody(ctrl.store, batch, batch_path)
@@ -1952,6 +2043,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
             active = scheduled.get('active_jobs') or scheduled.get('pending_attempts')
+            if (measured and outcome == 'paused' and scheduled.get('paused') and not active
+                    and not scheduled.get('scheduler_end_record')):
+                batch['scheduler_outcome'] = 'paused'
+                write_json(batch_path, batch)
+                return fresh_recovery.pause_marker(directory, batch_index, ctrl.store, task_id)
             if (outcome not in {'delivered', 'partial'} or active
                     or scheduled.get('paused') or scheduled.get('scheduler_end_record')):
                 unsettled = scheduler_failure(batch_id, scheduled)
@@ -2099,7 +2195,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     if measured:
         if unsettled:
             raise RuntimeError(unsettled)
-        fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
+        fresh_bluezone.verify_matrix(handoff, board, fresh.identity, retained=bool(recovery))
         if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
             raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
     try:
@@ -2140,7 +2236,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
 def main():
     from .release_gate.contract import GateError
 
-    request, output = map(Path, sys.argv[1:])
+    request, output = map(Path, sys.argv[1:3])
+    options = {}
+    if len(sys.argv) != 3:
+        if len(sys.argv) != 6 or sys.argv[3] != '--recover':
+            raise ValueError('Invalid wave worker invocation')
+        import socket
+        gate = socket.socket(fileno=int(sys.argv[4]))
+        gate.settimeout(120)
+        options['recovery'] = (gate, int(sys.argv[5]))
     stage = 'setup'
     identity = {}
 
@@ -2154,14 +2258,21 @@ def main():
     try:
         spec = read_object(request)
         identity = {key: spec[key] for key in ('wave_id', 'campaign_id', 'iteration', 'attempt_id') if key in spec}
-        result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage))
+        result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage, **options))
     except GateError as exc:
+        if 'recovery' in options and gate.fileno() >= 0:
+            gate.close()
+            return 1
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
         import traceback
         traceback.print_exc(file=sys.stderr)
         failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
+        if 'recovery' in options and gate.fileno() >= 0:
+            # Startup never consumed a release. Keep the paused worker files intact for retry.
+            gate.close()
+            return 1
         if stage in ('planner', 'intent') and stage == failure['stage']:
             evidence = stage_evidence(output.parent)
             if evidence.get('stage') == stage and 'stage_status' in evidence:

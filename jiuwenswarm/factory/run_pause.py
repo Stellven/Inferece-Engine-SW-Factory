@@ -152,12 +152,22 @@ def settle(host, task_id, *, pause_id=None, by='controller', checkpoint=None):
 
 def resume(host, task_id, reason='', by='operator'):
     """Record the end of the pause in force; None when the run is not paused."""
+    record = record_resume(host, task_id, reason, by)
+    if record:
+        clear_notice(host, task_id)
+    return record
+
+
+def record_resume(host, task_id, reason='', by='operator'):
+    """Allow recovery to commit the release and its receipt before clearing PAUSE.md."""
     now = current(host, task_id)
     if not now:
         return None
-    record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator', by=by,
-                                         at=time.time(), pause=now['obs_id']))
+    return _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator', by=by,
+                                       at=time.time(), pause=now['obs_id']))
+
+
+def clear_notice(host, task_id):
     path = Path(host.home, FILE)
-    if path.exists() and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
+    if path.exists() and not current(host, task_id) and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
         path.unlink()
-    return record

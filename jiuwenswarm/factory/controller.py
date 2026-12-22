@@ -366,7 +366,12 @@ class Controller:
         temp.replace(path)
 
     @contextmanager
-    def _lock(self):
+    def _lock(self, recovery_fd=None):
+        if recovery_fd is not None:
+            from .fresh_recovery import check_lease
+            check_lease(recovery_fd, self.home / 'controller.lock')
+            yield
+            return
         # Reconciliation and the task-level tool profile share FACTORY_HOME.
         # Cancellation remains independently available.
         with ExitStack() as stack:
@@ -682,8 +687,8 @@ class Controller:
         return bool(all(custody_receipt(self.store, task, node, node['evidence_ids']) for node in deliveries)
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
-    async def run(self, task_id):
-        with self._lock():
+    async def run(self, task_id, *, recovery_fd=None):
+        with self._lock(recovery_fd):
             task = self.store.get_task(task_id)
             state = self._load(task_id)
             self._restore_source_preflight_reservations(task_id, state)

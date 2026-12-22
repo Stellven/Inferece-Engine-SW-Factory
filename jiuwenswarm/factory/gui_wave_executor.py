@@ -190,11 +190,65 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+PINNABLE_PROVIDERS: frozenset[str] = frozenset({'agy', 'codex', 'gemini'})
+_KNOWN_AGY_MODELS: frozenset[str] = frozenset({
+    'gemini-helium-low', 'gemini-helium-medium', 'gemini-helium-high',
+    'gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high',
+    'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high',
+    'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high',
+})
+_AGY_SUFFIX_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z', re.ASCII)
+_ROUTING_ROLE_ENV: tuple[tuple[str, str], ...] = (
+    ('intent', 'FACTORY_INTENT_MODEL'),
+    ('planner', 'FACTORY_PLANNER_MODEL'),
+    ('scheduler', 'FACTORY_SCHEDULER_MODEL'),
+    ('actor', 'FACTORY_ACTOR_MODEL'),
+    ('reviewer', 'FACTORY_REVIEW_MODEL'),
+)
+_ALL_MODEL_ENV_KEYS: tuple[str, ...] = (
+    'FACTORY_AGENT_MODEL',
+    'FACTORY_ACTOR_MODEL',
+    'FACTORY_INTENT_MODEL',
+    'FACTORY_PLANNER_MODEL',
+    'FACTORY_SCHEDULER_MODEL',
+    'FACTORY_REVIEW_MODEL',
+)
+_ALL_URL_ENV_KEYS: tuple[str, ...] = (
+    'FACTORY_AGENT_OPENAI_BASE_URL',
+    'FACTORY_REVIEW_OPENAI_BASE_URL',
+    'FACTORY_INTENT_OPENAI_BASE_URL',
+    'FACTORY_PLANNER_OPENAI_BASE_URL',
+    'FACTORY_SCHEDULER_OPENAI_BASE_URL',
+    'FACTORY_ACTOR_OPENAI_BASE_URL',
+)
+
+
+def _infer_routing_provider(model: str, *, pinned_provider: str | None = None) -> str | None:
+    """Map a configured model string to its owning provider, validating `agy/` suffixes."""
+    raw = (model or '').strip()
+    low = raw.lower()
+    if not low or low in {'pool/auto', 'auto'}:
+        return None
+    if low.startswith('agy/'):
+        suffix = raw.split('/', 1)[1]
+        if not suffix or not _AGY_SUFFIX_RE.fullmatch(suffix):
+            raise ValueError('Invalid agy model identifier')
+        return 'agy'
+    if pinned_provider == 'agy' and low in _KNOWN_AGY_MODELS:
+        return 'agy'
+    if low.startswith(('gemini-', 'gemini/', 'models/gemini', 'auto-gemini')):
+        return 'gemini'
+    if low in {'codex'} or low.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex/')):
+        return 'codex'
+    return 'external'
+
+
 def _is_pool_managed_model(model: str) -> bool:
     low = (model or '').strip().lower()
     if not low:
         return False
     return low in {'pool/auto', 'auto'} or low.startswith((
+        'agy/',
         'gemini-',
         'gemini/',
         'models/gemini',
@@ -208,90 +262,317 @@ def _is_pool_managed_model(model: str) -> bool:
     ))
 
 
-def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
-    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
-    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
-    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
-    if explicit_url:
-        return explicit_url.rstrip('/'), explicit_key_file
+def _sanitize_bridge_url(url: str | None) -> str | None:
+    """Return scheme://host[:port][path] with userinfo, query, and fragment stripped."""
+    if not url:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url).strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    netloc = f'{host}:{parts.port}' if parts.port is not None else host
+    return f'{parts.scheme}://{netloc}{parts.path}'
 
-    default_url = 'http://127.0.0.1:18768/v1'
-    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+
+def _health_url_for_base(base_url: str) -> str | None:
+    from urllib.parse import urlsplit
+    parts = urlsplit(base_url.strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    netloc = f'{host}:{parts.port}' if parts.port is not None else host
+    path = parts.path.rstrip('/')
+    if path.endswith('/v1'):
+        path = path[:-3]
+    return f'{parts.scheme}://{netloc}{path}/healthz'
+
+
+def _probe_bridge_health(base_url: str, *, timeout_s: float = 0.6) -> dict | None:
+    health_url = _health_url_for_base(base_url)
+    if not health_url:
+        return None
     try:
-        with urllib.request.urlopen('http://127.0.0.1:18768/healthz', timeout=0.6) as resp:
+        with urllib.request.urlopen(health_url, timeout=timeout_s) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read().decode('utf-8'))
-                if isinstance(payload, dict) and 'gemini' in (payload.get('providers') or ()):
-                    token_path = str(default_token_file) if default_token_file.is_file() else None
-                    return default_url, token_path
+                if isinstance(payload, dict):
+                    return payload
     except Exception:
         return None
     return None
 
 
-def _apply_model_pool_bridge_route(env: dict[str, str]) -> None:
-    """When Cockpit Settings selects a Codex/Gemini pool model, ensure workers hit the pool bridge."""
+def _discover_model_pool_bridge_with_health(
+    env: dict[str, str],
+    *,
+    required_provider: str | None = None,
+) -> tuple[str, str | None, dict | None] | None:
+    """Locate a local Model Pool bridge advertising `required_provider` (or `gemini` when unpinned)."""
+    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
+    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
+    if explicit_url:
+        normalized = explicit_url.rstrip('/')
+        if required_provider == 'agy':
+            payload = _probe_bridge_health(normalized)
+            if payload is None or required_provider not in (payload.get('providers') or ()):
+                return None
+            return normalized, explicit_key_file, payload
+        return normalized, explicit_key_file, None
+
+    default_url = 'http://127.0.0.1:18768/v1'
+    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+    payload = _probe_bridge_health(default_url)
+    if payload is None:
+        return None
+    providers = payload.get('providers') or ()
+    needed = required_provider or 'gemini'
+    if needed in providers:
+        token_path = str(default_token_file) if default_token_file.is_file() else None
+        return default_url, token_path, payload
+    return None
+
+
+def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
+    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
+    found = _discover_model_pool_bridge_with_health(env)
+    if found is None:
+        return None
+    return found[0], found[1]
+
+
+def _apply_model_pool_bridge_route(
+    env: dict[str, str],
+    *,
+    required_provider: str | None = None,
+    force_all_urls: bool = False,
+) -> bool:
+    """Route pool-managed role endpoints to a verified pool bridge without silent substitution."""
     selected = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip()
-    if not _is_pool_managed_model(selected):
-        return
-    bridge = _discover_model_pool_bridge(env)
+    if not required_provider and not _is_pool_managed_model(selected):
+        return False
+    bridge = _discover_model_pool_bridge_with_health(env, required_provider=required_provider)
     if bridge is None:
-        return
-    bridge_url, token_file = bridge
-    for url_key in (
-        'FACTORY_AGENT_OPENAI_BASE_URL',
-        'FACTORY_REVIEW_OPENAI_BASE_URL',
-    ):
-        env[url_key] = bridge_url
-    for opt_url_key in (
-        'FACTORY_INTENT_OPENAI_BASE_URL',
-        'FACTORY_PLANNER_OPENAI_BASE_URL',
-        'FACTORY_SCHEDULER_OPENAI_BASE_URL',
-        'FACTORY_ACTOR_OPENAI_BASE_URL',
-    ):
-        if env.get(opt_url_key):
-            env[opt_url_key] = bridge_url
+        return False
+    bridge_url, token_file, _payload = bridge
+    for url_key in _ALL_URL_ENV_KEYS:
+        if force_all_urls or url_key in ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_REVIEW_OPENAI_BASE_URL') or env.get(url_key):
+            env[url_key] = bridge_url
     if token_file:
         env['FACTORY_AGENT_API_KEY_FILE'] = token_file
         env['FACTORY_REVIEW_API_KEY_FILE'] = token_file
         env.pop('FACTORY_AGENT_API_KEY', None)
         env.pop('FACTORY_REVIEW_API_KEY', None)
+    return True
 
 
-def _pool_routing_model_overrides() -> dict[str, str]:
-    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+def _load_pool_routing_data() -> dict:
     try:
         from jiuwenswarm.server.runtime.model_pool import default_pool_root
         routing_path = default_pool_root() / 'routing.json'
         if not routing_path.is_file():
             return {}
         data = json.loads(routing_path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict):
-            return {}
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
-    default_model = str(data.get('default_model') or '').strip()
-    role_models = data.get('role_models') if isinstance(data.get('role_models'), dict) else {}
+
+
+def _pool_routing_model_overrides(data: dict | None = None) -> dict[str, str]:
+    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+    routing = _load_pool_routing_data() if data is None else data
+    if not isinstance(routing, dict):
+        return {}
+    default_model = str(routing.get('default_model') or '').strip()
+    role_models = routing.get('role_models') if isinstance(routing.get('role_models'), dict) else {}
     overrides: dict[str, str] = {}
     if default_model:
-        overrides['FACTORY_AGENT_MODEL'] = default_model
-        overrides['FACTORY_ACTOR_MODEL'] = default_model
-        overrides['FACTORY_INTENT_MODEL'] = default_model
-        overrides['FACTORY_PLANNER_MODEL'] = default_model
-        overrides['FACTORY_SCHEDULER_MODEL'] = default_model
-        overrides['FACTORY_REVIEW_MODEL'] = default_model
-    role_env_map = {
-        'intent': 'FACTORY_INTENT_MODEL',
-        'planner': 'FACTORY_PLANNER_MODEL',
-        'scheduler': 'FACTORY_SCHEDULER_MODEL',
-        'actor': 'FACTORY_ACTOR_MODEL',
-        'reviewer': 'FACTORY_REVIEW_MODEL',
-    }
-    for role_key, env_key in role_env_map.items():
+        for env_key in _ALL_MODEL_ENV_KEYS:
+            overrides[env_key] = default_model
+    for role_key, env_key in _ROUTING_ROLE_ENV:
         val = str(role_models.get(role_key) or '').strip()
         if val:
             overrides[env_key] = val
     return overrides
+
+
+def _resolve_pinned_provider(env: dict[str, str], spec, model_snapshot, routing_data: dict) -> str | None:
+    sources = (
+        ('env', env.get('FACTORY_PINNED_PROVIDER')),
+        ('spec', spec.get('pinned_provider') if isinstance(spec, dict) else None),
+        ('model_snapshot', model_snapshot.get('pinned_provider') if isinstance(model_snapshot, dict) else None),
+        ('routing.json', routing_data.get('pinned_provider') if isinstance(routing_data, dict) else None),
+    )
+    resolved: list[tuple[str, str]] = []
+    for label, raw in sources:
+        val = str(raw or '').strip().lower()
+        if not val:
+            continue
+        if val not in PINNABLE_PROVIDERS:
+            raise ValueError(f'Unsupported pinned provider from {label}')
+        resolved.append((label, val))
+    distinct = {val for _, val in resolved}
+    if len(distinct) > 1:
+        raise ValueError('Conflicting pinned_provider settings across campaign sources')
+    return next(iter(distinct), None)
+
+
+def _apply_campaign_model_routing(
+    env: dict[str, str],
+    *,
+    fresh=False,
+    release=False,
+    spec=None,
+    model_snapshot=None,
+    routing_data: dict | None = None,
+) -> dict:
+    """Resolve and freeze one credential-free routing record, mutating `env` in place."""
+    routing = _load_pool_routing_data() if routing_data is None else routing_data
+    pinned = _resolve_pinned_provider(env, spec, model_snapshot, routing)
+
+    applied_pool_routing = False
+    snapshot_default = None
+    snapshot_env: dict[str, str] = {}
+    if isinstance(model_snapshot, dict):
+        raw_default = str(model_snapshot.get('default_model') or '').strip()
+        snapshot_default = raw_default or None
+        if isinstance(model_snapshot.get('env'), dict):
+            snapshot_env = {
+                str(k): str(v).strip()
+                for k, v in model_snapshot['env'].items()
+                if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
+            }
+
+    if not (fresh or release):
+        if snapshot_env:
+            env.update(snapshot_env)
+            applied_pool_routing = True
+        else:
+            pool_overrides = _pool_routing_model_overrides(routing)
+            if pool_overrides:
+                env.update(pool_overrides)
+                applied_pool_routing = True
+    elif pinned is not None and snapshot_env:
+        env.update(snapshot_env)
+        applied_pool_routing = True
+
+    # Validate explicit `agy/` identifiers and detect implicit `agy` pinning before legacy defaults.
+    for key in _ALL_MODEL_ENV_KEYS:
+        val = env.get(key, '').strip()
+        if not val:
+            continue
+        inferred = _infer_routing_provider(val, pinned_provider=pinned)
+        if pinned is None and inferred == 'agy':
+            pinned = 'agy'
+    if snapshot_default:
+        inferred = _infer_routing_provider(snapshot_default, pinned_provider=pinned)
+        if pinned is None and inferred == 'agy':
+            pinned = 'agy'
+
+    bridge_applied = False
+    if pinned is not None:
+        env['FACTORY_PINNED_PROVIDER'] = pinned
+        env['FACTORY_BRIDGE_FAILOVER'] = '0'
+        if snapshot_default and _infer_routing_provider(snapshot_default, pinned_provider=pinned) != pinned:
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with saved snapshot default_model')
+        for key in _ALL_MODEL_ENV_KEYS:
+            val = env.get(key, '').strip()
+            if val and _infer_routing_provider(val, pinned_provider=pinned) != pinned:
+                raise ValueError(f'Pinned provider {pinned!r} conflicts with {key}')
+        default_model = (
+            snapshot_default
+            or env.get('FACTORY_AGENT_MODEL', '').strip()
+            or env.get('FACTORY_ACTOR_MODEL', '').strip()
+            or (
+                str(routing.get('default_model') or '').strip()
+                if isinstance(routing, dict) and str(routing.get('default_model') or '').strip()
+                and _infer_routing_provider(str(routing.get('default_model')), pinned_provider=pinned) == pinned
+                else ''
+            )
+            or None
+        )
+        if pinned == 'agy' and not default_model:
+            raise ValueError("Pinned provider 'agy' requires an explicit model identifier")
+        if default_model:
+            for key in _ALL_MODEL_ENV_KEYS:
+                if not env.get(key, '').strip():
+                    env[key] = default_model
+        if pinned == 'agy':
+            bridge_applied = _apply_model_pool_bridge_route(env, required_provider='agy', force_all_urls=True)
+            if not bridge_applied:
+                explicit_agent = env.get('FACTORY_AGENT_OPENAI_BASE_URL', '').strip()
+                health = _probe_bridge_health(explicit_agent) if explicit_agent else None
+                if health is not None and 'agy' in (health.get('providers') or ()):
+                    for url_key in _ALL_URL_ENV_KEYS:
+                        env[url_key] = explicit_agent.rstrip('/')
+                    bridge_applied = True
+                else:
+                    raise ValueError("Pinned provider 'agy' is unavailable on the configured model bridge")
+        elif applied_pool_routing:
+            bridge_applied = _apply_model_pool_bridge_route(env, required_provider=pinned, force_all_urls=True)
+            if not bridge_applied and pinned in {'codex', 'gemini'}:
+                raise ValueError(f'Pinned provider {pinned!r} is unavailable on the configured model bridge')
+    else:
+        # Unpinned legacy behavior: managed waves keep ACTOR_MODEL defaults; release waves pin ACTOR_MODEL.
+        if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
+            env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
+        env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
+        env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+        if not (fresh or release) and applied_pool_routing:
+            bridge_applied = _apply_model_pool_bridge_route(env)
+
+    effective_model = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip() or None
+    effective_provider = pinned or (
+        _infer_routing_provider(effective_model) if effective_model else None
+    )
+    bridge_url = _sanitize_bridge_url(env.get('FACTORY_AGENT_OPENAI_BASE_URL'))
+    failover_enabled = (
+        False
+        if pinned is not None
+        else (
+            env.get('FACTORY_BRIDGE_FAILOVER', '').strip().lower() in {'1', 'true', 'yes'}
+            or bool(routing.get('failover_enabled'))
+        )
+    )
+    roles_env = {key: env[key].strip() for key in _ALL_MODEL_ENV_KEYS if env.get(key, '').strip()}
+    role_models = {role: env[key].strip() for role, key in _ROUTING_ROLE_ENV if env.get(key, '').strip()}
+    transport = (
+        'agy-stream-json-stdin' if effective_provider == 'agy'
+        else 'model-pool-bridge' if bridge_applied
+        else 'configured-openai-endpoint'
+    )
+    return {
+        'schema': 'factory.model-routing/1',
+        'pinned_provider': pinned,
+        'effective_provider': effective_provider,
+        'default_model': effective_model,
+        'role_models': role_models,
+        'roles_env': roles_env,
+        'transport': transport,
+        'bridge_url': bridge_url,
+        'failover_enabled': failover_enabled,
+    }
+
+
+def resolve_campaign_model_routing(
+    env=None,
+    *,
+    fresh=False,
+    release=False,
+    spec=None,
+    model_snapshot=None,
+    routing_data: dict | None = None,
+) -> dict:
+    """Return a frozen, credential-free model-routing record without mutating the caller env."""
+    working = dict(os.environ if env is None else env)
+    return _apply_campaign_model_routing(
+        working,
+        fresh=fresh,
+        release=release,
+        spec=spec,
+        model_snapshot=model_snapshot,
+        routing_data=routing_data,
+    )
 
 
 def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds):
@@ -330,34 +611,18 @@ def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds
     write_json(directory / 'wave-result.json', result)
 
 
-def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
+def _worker_environment(*, fresh=False, release=False, model_snapshot=None, spec=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    # Managed waves use the operator's actor. Only release waves pin the model.
-    if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
-        env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
     env.pop('COCKPIT_RELEASE_TOKEN', None)
-    env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-    env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
-    if not (fresh or release):
-        applied_pool_routing = False
-        if isinstance(model_snapshot, dict) and isinstance(model_snapshot.get('env'), dict):
-            frozen_env = {
-                str(k): str(v).strip()
-                for k, v in model_snapshot['env'].items()
-                if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
-            }
-            if frozen_env:
-                env.update(frozen_env)
-                applied_pool_routing = True
-        else:
-            pool_overrides = _pool_routing_model_overrides()
-            if pool_overrides:
-                env.update(pool_overrides)
-                applied_pool_routing = True
-        if applied_pool_routing:
-            _apply_model_pool_bridge_route(env)
+    _apply_campaign_model_routing(
+        env,
+        fresh=fresh,
+        release=release,
+        spec=spec,
+        model_snapshot=model_snapshot,
+    )
     return env
 
 
@@ -469,6 +734,7 @@ class WaveExecutor:
                 fresh=fresh,
                 release=bool(release),
                 model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
+                spec=spec,
             )
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
@@ -1625,7 +1891,9 @@ def _default_profiling_policy(spec, *, enrollment=None):
 
 def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
     """Derive model_fully_resident from explicit residency flag or model size vs GPU VRAM budget."""
-    if resident:
+    if resident is not None and type(resident) is not bool:
+        raise ValueError('Residency flag must be a bool or None')
+    if resident is True:
         return True
     if not _speed(vram_limit) or not isinstance(inputs, dict):
         return None
@@ -1637,12 +1905,31 @@ def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
         except OSError:
             model_mib = None
     if model_mib is None:
-        size_gb = (inputs.get('model_meta') or {}).get('size_gb')
+        raw_meta = inputs.get('model_meta')
+        size_gb = raw_meta.get('size_gb') if isinstance(raw_meta, dict) else None
         if _speed(size_gb):
             model_mib = size_gb * 1024
     if not _speed(model_mib):
         return None
     return bool(model_mib < vram_limit)
+
+
+def _resolve_wave_model_meta(inputs, *, spec=None, fresh_identity=None) -> tuple[dict | None, str | None]:
+    """Initialize optional `model_meta` consistently and derive `model_id` from pinned inputs."""
+    raw_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+    model_meta = raw_meta if isinstance(raw_meta, dict) else None
+    candidates: list[object] = []
+    if model_meta is not None:
+        candidates.append(model_meta.get('model_id'))
+    if isinstance(spec, dict):
+        candidates.append(spec.get('model_id'))
+    if isinstance(fresh_identity, dict) and isinstance(fresh_identity.get('model'), dict):
+        pinned_model = fresh_identity['model']
+        candidates.extend((pinned_model.get('id'), pinned_model.get('model_id'), pinned_model.get('name')))
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return model_meta, item.strip()
+    return model_meta, None
 
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
@@ -1698,9 +1985,20 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         inputs = fresh.files
     else:
         inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
-        model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
         if not release:
             quant = staged_quant(inputs['model'])
+    model_meta, wave_model_id = _resolve_wave_model_meta(
+        inputs,
+        spec=spec,
+        fresh_identity=fresh.identity if measured else None,
+    )
+    frozen_routing = resolve_campaign_model_routing(
+        spec=spec,
+        model_snapshot=spec.get('model_snapshot'),
+        fresh=measured,
+        release=bool(release),
+    )
+    write_json(directory / 'model-routing.json', frozen_routing)
     gpus = _gpu_ids()
     check_isolation()
     try:
@@ -1725,6 +2023,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     count = spec['deliveries_per_run']
     managed = not (release or measured)
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
+    if spec.get('bluezone_resident') is not None and type(spec.get('bluezone_resident')) is not bool:
+        raise ValueError('bluezone_resident must be a bool')
     resident = managed and (spec.get('bluezone_resident') is True or os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1')
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
@@ -1757,8 +2057,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
     else:
         ontology = intent_compiler.ontology_root()
-        resolved_mid = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
-        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=resolved_mid, quant=quant)
+        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=wave_model_id, quant=quant)
     enrollment_path = os.environ.get('FACTORY_CAMPAIGN_PROFILE_GAPS') if managed else None
     enrollment = read_object(Path(enrollment_path)) if enrollment_path else None
     if managed:
@@ -2046,9 +2345,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 wave_context['model_fully_resident'] = model_fully_resident
             if parent_tok_s is not None:
                 wave_context['parent_tok_s'] = parent_tok_s
-            wave_model_id = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
             if wave_model_id:
-                wave_context['model_id'] = str(wave_model_id)
+                wave_context['model_id'] = wave_model_id
             if wave_context:
                 ctrl.store.put_artifact(
                     task_id,

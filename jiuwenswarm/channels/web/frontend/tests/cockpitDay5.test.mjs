@@ -1223,11 +1223,11 @@ test('OptimizeMyModelView preserves compatible model_id and custom edited goal w
   const cacheDir = resolve('node_modules/.cache/cockpit-day5');
   mkdirSync(cacheDir, { recursive: true });
   const outfile = join(cacheDir, 'OptimizeMyModelView.test.mjs');
+  const esbuildBin = resolve('node_modules/.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
   try {
     execFileSync(
-      process.platform === 'win32' ? 'npx.cmd' : 'npx',
+      esbuildBin,
       [
-        'esbuild',
         'src/features/factoryRuns/cockpit/OptimizeMyModelView.tsx',
         '--bundle',
         '--packages=external',

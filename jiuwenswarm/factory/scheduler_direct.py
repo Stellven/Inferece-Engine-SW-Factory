@@ -558,6 +558,37 @@ def _cdr_artifact_id(node):
     return name
 
 
+def _maybe_complete_direct_combine_cdr(host, task_id, node, result, *, matrix_prediction=None):
+    """Complete a bound combine_cdr node directly in the task graph once its manifest is ready."""
+    if (host is not None and hasattr(host, '_db') and hasattr(host, '_transaction')
+            and matrix_prediction is None and isinstance(result, dict) and result.get('selected_count')
+            and node.get('state') in {'proposed', 'ready', 'running'}
+            and node.get('node_id') and is_direct_cdr_node(node)):
+        from .scheduler import host_record
+        from .taskgraph import _apply_patch, plan_get
+
+        try:
+            graph = plan_get(host, task_id)
+            if any(n['node_id'] == node['node_id'] and n.get('state') in {'proposed', 'ready', 'running'}
+                   for n in graph['nodes']):
+                rec = host_record(
+                    host, task_id, 'direct_combine_cdr', result,
+                    by='controller', module=__name__,
+                    limitations='Host-direct CDR matrix selection and source composition.',
+                )
+                obs_id = rec['obs_id']
+                with host._transaction():
+                    _apply_patch(
+                        host, task_id,
+                        {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+                        graph['rev'], 0, scheduler=True,
+                    )
+                result = dict(result, completed=True, evidence_id=obs_id)
+        except Exception:
+            pass
+    return result
+
+
 def try_direct_combine_cdr(
     host,
     task_id: str,
@@ -597,7 +628,10 @@ def try_direct_combine_cdr(
     artifact_id = _cdr_artifact_id(node)
     if hasattr(host, 'artifact_bytes') and node.get('final_contract'):
         try:
-            return json.loads(host.artifact_bytes(task_id, artifact_id))
+            cached = json.loads(host.artifact_bytes(task_id, artifact_id))
+            return _maybe_complete_direct_combine_cdr(
+                host, task_id, node, cached, matrix_prediction=matrix_prediction,
+            )
         except NotFound:
             pass
     task = host.get_task(task_id) if host is not None else {}
@@ -854,34 +888,9 @@ def try_direct_combine_cdr(
             json.dumps(result, sort_keys=True).encode('utf-8'),
             'application/json', None,
         )
-    if (host is not None and hasattr(host, '_db') and hasattr(host, '_transaction')
-            and matrix_prediction is None and selected
-            and node.get('state') in {'proposed', 'ready', 'running'}
-            and node.get('node_id') and is_direct_cdr_node(node)):
-        from .scheduler import host_record
-        from .taskgraph import _apply_patch, plan_get
-
-        try:
-            graph = plan_get(host, task_id)
-            if any(n['node_id'] == node['node_id'] and n.get('state') in {'proposed', 'ready', 'running'}
-                   for n in graph['nodes']):
-                rec = host_record(
-                    host, task_id, 'direct_combine_cdr', result,
-                    by='controller', module=__name__,
-                    limitations='Host-direct CDR matrix selection and source composition.',
-                )
-                obs_id = rec['obs_id']
-                with host._transaction():
-                    _apply_patch(
-                        host, task_id,
-                        {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
-                        graph['rev'], 0, scheduler=True,
-                    )
-                result['completed'] = True
-                result['evidence_id'] = obs_id
-        except Exception:
-            pass
-    return result
+    return _maybe_complete_direct_combine_cdr(
+        host, task_id, node, result, matrix_prediction=matrix_prediction,
+    )
 
 
 def bind_direct_matrix_prediction(host, task_id, node_id, *, context, slots=(), selection=None):

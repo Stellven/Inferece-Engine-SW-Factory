@@ -427,3 +427,63 @@ def test_standalone_agy_rejects_cli_confirmed_model_mismatch():
     assert resp.status_code == 502
     assert resp.json()['error']['code'] == 'invalid_model_reply'
     assert resp.json()['error']['reason_code'] == 'INVALID_OUTPUT'
+
+
+def test_seam_role_correlation_thinking_tokens_and_413_semantics(tmp_path: Path):
+    timings: list[dict[str, Any]] = []
+
+    async def _handler(*_a, **kw):
+        if kw.get('model') == 'agy/gemini-4-neon-high':
+            from jiuwenswarm.server.runtime.model_pool.agy_tunnel import AgyErrorCode, AgyTunnelError
+
+            raise AgyTunnelError(AgyErrorCode.INVALID_MESSAGES, diagnostic_class='body_limit', http_status=413)
+        return {
+            'text': 'ok',
+            'usage': {
+                'input_tokens': 12,
+                'output_tokens': 8,
+                'thinking_tokens': 7,
+                'total_tokens': 27,
+            },
+            'usage_known': True,
+            'identity': {
+                'provider': 'agy',
+                'effective': 'gemini-helium-medium',
+                'effective_source': 'cli_reported',
+                'transport': 'agy-stream-json-stdin',
+                'transport_version': '2.4.1',
+                'cli_confirmed_model': 'gemini-helium-medium',
+            },
+        }
+
+    app = factory_api.create_app(
+        _handler,
+        model='agy/gemini-helium-medium',
+        token='tok',
+        providers=('agy',),
+        observe=timings.append,
+    )
+    client = TestClient(app)
+
+    ok = client.post(
+        '/v1/chat/completions',
+        headers={'Authorization': 'Bearer tok', 'X-Factory-Role': 'reviewer'},
+        json={'model': 'agy/gemini-helium-medium', 'messages': [{'role': 'user', 'content': 'check'}]},
+    )
+    assert ok.status_code == 200
+    assert ok.json()['usage']['thinking_tokens'] == 7
+    assert ok.json()['usage']['total_tokens'] == 27
+    assert timings[-1]['role'] == 'reviewer'
+    assert timings[-1]['tokens']['thinking_tokens'] == 7
+    assert timings[-1]['tokens']['total_tokens'] == 27
+
+    too_big = client.post(
+        '/v1/chat/completions',
+        headers={'Authorization': 'Bearer tok', 'X-Factory-Role': 'actor'},
+        json={'model': 'agy/gemini-4-neon-high', 'messages': [{'role': 'user', 'content': 'huge'}]},
+    )
+    assert too_big.status_code == 413
+    assert too_big.json()['error']['code'] == 'request_too_large'
+    assert timings[-1]['role'] == 'actor'
+    assert timings[-1]['http_status'] == 413
+

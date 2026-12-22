@@ -396,10 +396,10 @@ def test_lab_target_discovery_uses_factory_auth_and_public_metadata(tmp_path, mo
                 self.send_error(401)
                 return
             elif self.path == '/v1/queue':
-                payload = {'devices': [
+                payload = {'pending': [], 'devices': [
                     {'target_id': 'bluezone-worker', 'profile': 'bluezone-sm89', 'state': 'idle', 'queue_depth': 0},
                     {'target_id': 'spark-worker', 'profile': 'spark-gb10', 'state': 'busy', 'queue_depth': 2},
-                    {'target_id': 'stale-worker', 'profile': 'bluezone-sm89', 'state': 'stale', 'queue_depth': -1},
+                    {'target_id': 'stale-worker', 'profile': 'bluezone-sm89', 'state': 'stale', 'queue_depth': 0},
                 ]}
             else:
                 self.send_error(404)
@@ -443,7 +443,7 @@ def test_lab_target_discovery_uses_factory_auth_and_public_metadata(tmp_path, mo
             assert (rows['spark-worker']['state'], rows['spark-worker']['queue_depth']) == ('busy', 2)
             assert rows['disabled-worker']['state'] == rows['stale-worker']['state'] == 'offline'
             assert rows['disabled-worker']['queue_depth'] is None
-            assert rows['stale-worker']['queue_depth'] is None
+            assert rows['stale-worker']['queue_depth'] == 0
             assert rows['bluezone-worker']['launch_supported'] is True
             assert rows['spark-worker']['launch_supported'] is False
 
@@ -458,7 +458,7 @@ def test_lab_target_discovery_uses_factory_auth_and_public_metadata(tmp_path, mo
 
 @pytest.mark.parametrize('role,queue_code,expected', [
     (None, 200, 'live'), (None, 401, 'auth_required'), ('factory', 403, 'auth_required'),
-    ('factory', 502, 'offline'), ('lab', 200, 'auth_required'),
+    ('factory', 404, 'offline'), ('factory', 502, 'offline'), ('lab', 200, 'auth_required'),
 ])
 def test_lab_target_discovery_checks_protected_queue(monkeypatch, role, queue_code, expected):
     from jiuwenswarm.factory import cockpit_adapters
@@ -482,6 +482,45 @@ def test_lab_target_discovery_checks_protected_queue(monkeypatch, role, queue_co
         assert [target['state'] for target in result['targets']] == ['offline']
     else:
         assert result['targets'] == []
+
+
+@pytest.mark.parametrize('invalid', [
+    'negative_depth', 'boolean_depth', 'duplicate', 'missing_pending', 'malformed_pending',
+    'missing_devices', 'bad_receipts',
+])
+def test_lab_target_discovery_rejects_invalid_queue_even_with_advertised_target(monkeypatch, invalid):
+    from jiuwenswarm.factory import cockpit_adapters
+
+    monkeypatch.delenv('FACTORY_BLUEZONE_EXTERNAL_AGENT', raising=False)
+    device = dict(target_id='worker', profile='bluezone-sm89', state='idle', queue_depth=0)
+    queue = dict(devices=[device], pending=[], deliveries=[])
+    if invalid == 'negative_depth':
+        device['queue_depth'] = -1
+    elif invalid == 'boolean_depth':
+        device['queue_depth'] = True
+    elif invalid == 'duplicate':
+        queue['devices'].append(device.copy())
+    elif invalid == 'missing_pending':
+        del queue['pending']
+    elif invalid == 'malformed_pending':
+        queue['pending'] = [dict(request_id='job', state='active', target_id={})]
+    elif invalid == 'missing_devices':
+        del queue['devices']
+    elif invalid == 'bad_receipts':
+        queue = {'deliveries': ['not a receipt']}
+
+    def probe(_url, _method, path, **_kwargs):
+        if path == '/v1/health':
+            return 200, {'role': 'factory', 'targets_readiness': {'worker': {
+                'profile': 'bluezone-sm89', 'reachable': True, 'ready': True, 'advertised': True,
+            }}}
+        if path == '/v1/queue':
+            return 200, queue
+        return 404, {}
+
+    monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
+    lab = LabBridgeAdapter(manager_url='http://manager.invalid', token='factory')
+    assert lab.discover_targets() == {'status': 'offline', 'targets': []}
 
 
 @pytest.mark.parametrize('dedicated,expected', [
@@ -533,7 +572,8 @@ def test_lab_target_discovery_respects_read_only_credential_opt_out(tmp_path, mo
     assert requests == []
 
 
-def test_lab_target_discovery_keeps_queue_depth_unknown_on_legacy_manager(monkeypatch):
+@pytest.mark.parametrize('unavailable,expected', [([], 'ready'), (['spark-legacy'], 'offline')])
+def test_lab_target_discovery_keeps_queue_depth_unknown_on_legacy_manager(monkeypatch, unavailable, expected):
     from jiuwenswarm.factory import cockpit_adapters
 
     def probe(_url, _method, path, **_kwargs):
@@ -542,19 +582,20 @@ def test_lab_target_discovery_keeps_queue_depth_unknown_on_legacy_manager(monkey
                 'profile': 'spark-gb10', 'reachable': True, 'ready': True, 'advertised': True,
             }}}
         if path == '/v1/queue':
-            return 200, {'deliveries': []}
+            return 200, {'deliveries': [], 'unavailable_targets': unavailable}
         return 404, {}
 
     monkeypatch.setattr(cockpit_adapters, '_http_json', probe)
     result = LabBridgeAdapter(manager_url='http://fixture.invalid', token='fixture').discover_targets()
     assert result['status'] == 'live'
     assert len(result['targets']) == 1
-    assert result['targets'][0]['state'] == 'ready'
+    assert result['targets'][0]['state'] == expected
     assert result['targets'][0]['queue_depth'] is None
     assert LabBridgeAdapter(manager_url='').discover_targets() == {'status': 'not_configured', 'targets': []}
 
 
-def test_lab_target_discovery_reads_dedicated_mailbox_heartbeat(tmp_path):
+@pytest.mark.parametrize('busy,expected', [(True, 'busy'), (False, 'ready')])
+def test_lab_target_discovery_reads_dedicated_mailbox_heartbeat(tmp_path, busy, expected):
     from jiuwenswarm.factory import lab_http, lab_mailbox
 
     factory_token = 'fixture-dedicated-factory-token'
@@ -563,7 +604,7 @@ def test_lab_target_discovery_reads_dedicated_mailbox_heartbeat(tmp_path):
         'profile': 'bluezone-sm89',
         'observed_at': lab_mailbox.now(),
         'free_vram_bytes': 1024,
-        'busy': True,
+        'busy': busy,
         'lease_owner': None,
     })
     with lab_http.serve(tmp_path, port=0, factory_token=factory_token, log=None) as server:
@@ -575,7 +616,7 @@ def test_lab_target_discovery_reads_dedicated_mailbox_heartbeat(tmp_path):
             assert result['status'] == 'live'
             assert len(result['targets']) == 1
             assert result['targets'][0]['target_profile'] == 'bluezone-sm89'
-            assert result['targets'][0]['state'] == 'busy'
+            assert result['targets'][0]['state'] == expected
             assert result['targets'][0]['queue_depth'] == 0
             assert 'gpu_uuid' not in result['targets'][0]
         finally:
@@ -608,6 +649,8 @@ def test_lab_target_discovery_uses_the_mailbox_that_executes_bluezone(monkeypatc
                     'gpu_uuid': 'GPU-d0000000-0000-0000-0000-000000000000', 'profile': 'bluezone-sm89',
                     'observed_at': lab_mailbox.now(), 'free_vram_bytes': 1024, 'busy': True, 'lease_owner': None,
                 }}
+        if path == '/v1/queue':
+            return 200, {'deliveries': []}
         return 404, {}
 
     monkeypatch.setattr(cockpit_adapters, '_http_json', probe)

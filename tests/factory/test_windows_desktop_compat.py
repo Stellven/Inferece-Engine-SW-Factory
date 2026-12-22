@@ -1,6 +1,7 @@
 """Desktop Cockpit platform and endpoint compatibility."""
 import argparse
 import asyncio
+from base64 import b64encode
 from io import BytesIO
 import os
 import subprocess
@@ -244,7 +245,18 @@ def test_desktop_requires_launch_session_for_lab_reads(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
-def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypatch):
+@pytest.mark.parametrize('credential', [None, 'env', 'file'])
+def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypatch, credential):
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    if credential == 'env':
+        monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'remote-operator-token')
+    elif credential == 'file':
+        token_file = tmp_path / 'operator'
+        token_file.write_text('remote-operator-token\n', encoding='utf-8')
+        monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN_FILE', str(token_file))
+        monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'superseded')
+    expected = 'Basic ' + b64encode(b'operator:remote-operator-token').decode() if credential else None
     monkeypatch.setenv('JIUWENSWARM_HOME', str(tmp_path / 'home'))
     from deploy.factory import cockpit_tailnet_server
 
@@ -260,6 +272,7 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
             assert 'host' not in (headers or {})
             assert 'cookie' not in (headers or {})
             assert (headers or {}).get('origin') == 'http://bluezone.test:19210'
+            assert headers.get('authorization') == expected
 
         def getresponse(self):
             resp = BytesIO(b'{"ok":true,"source":"remote-linux"}')
@@ -289,7 +302,7 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
             assert health['remote_cockpit_proxy'] is True
             assert (await client.get('/api/lab/targets')).status_code == 401
             assert (await client.get('/', params={'launch_token': token})).status_code == 200
-            targets = await client.get('/api/lab/targets')
+            targets = await client.get('/api/lab/targets', headers={'Authorization': 'Bearer browser-only'})
             assert targets.status_code == 200
             assert targets.json() == {'ok': True, 'source': 'remote-linux'}
             assert (await client.get('/api/lab/queue')).status_code == 404
@@ -297,6 +310,8 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
             r_get = await client.get('/api/factory/cockpit/overview')
             assert r_get.status_code == 200
             assert r_get.json() == {'ok': True, 'source': 'remote-linux'}
+            denied = await client.post('/api/factory/cockpit/waves/launch', headers={'origin': 'https://other.test'})
+            assert denied.status_code == 403
             r_post = await client.post(
                 '/api/factory/cockpit/waves/launch',
                 content=b'{"model_id":"lfm2.5-24b-a2b"}',

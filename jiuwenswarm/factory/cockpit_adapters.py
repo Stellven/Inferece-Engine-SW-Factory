@@ -2677,19 +2677,33 @@ class LabBridgeAdapter:
         # A public health response alone proves neither Factory access nor device availability.
         if queue_status in (401, 403):
             return {'status': 'auth_required', 'targets': []}
-        legacy = queue_status == 404 and health.get('role') == 'factory'
-        if not legacy and (queue_status != 200 or not any(
-                isinstance(queue_body.get(key), list) for key in ('devices', 'deliveries', 'queue'))):
+        if queue_status != 200:
+            return {'status': 'offline', 'targets': []}
+
+        # Use the same device and assignment validation as the Lab workbench.
+        # Never downgrade a malformed device queue to a legacy receipt list.
+        receipts_only = 'devices' not in queue_body and 'pending' not in queue_body
+        devices = {}
+        if receipts_only:
+            receipts = queue_body.get('deliveries')
+            if not isinstance(receipts, list):
+                receipts = queue_body.get('queue')
+            if not isinstance(receipts, list) or not all(isinstance(row, dict) for row in receipts):
+                return {'status': 'offline', 'targets': []}
+        else:
+            try:
+                queue, _ = self._device_queue(queue_body)
+            except (ValueError, OSError, OverflowError):
+                return {'status': 'offline', 'targets': []}
+            if not queue:
+                return {'status': 'offline', 'targets': []}
+            devices = {row['target_id']: row for row in queue['devices']}
+
+        unavailable = queue_body.get('unavailable_targets', [])
+        if not isinstance(unavailable, list) or not all(isinstance(t, str) for t in unavailable):
             return {'status': 'offline', 'targets': []}
         targets = self._normalize_gateway_targets(target_body if target_status == 200 else {}, health)
-        raw_devices = queue_body.get('devices') if queue_status == 200 else None
-        devices = {}
-        if isinstance(raw_devices, list):
-            for device in raw_devices:
-                if isinstance(device, dict) and isinstance(device.get('target_id'), str):
-                    devices[device['target_id']] = device
-
-        if target_status == 404 and 'targets_readiness' not in health:
+        if receipts_only and target_status == 404 and 'targets_readiness' not in health:
             # A dedicated mailbox has no target index. Its authenticated health
             # reports the attached Agent's profile and current GPU observation.
             device = health.get('device')
@@ -2699,10 +2713,8 @@ class LabBridgeAdapter:
                 age = None
             if age is not None and (profile := device.get('profile')):
                 live = 0 <= age <= DEVICE_TTL_S
-                deliveries = queue_body.get('deliveries') if queue_status == 200 else None
-                depth = None
-                if isinstance(deliveries, list) and all(isinstance(row, dict) and 'state' in row for row in deliveries):
-                    depth = sum(row['state'] == 'requested' for row in deliveries)
+                depth = (sum(row['state'] == 'requested' for row in receipts)
+                         if all('state' in row for row in receipts) else None)
                 targets = [dict(target_id=profile, profile=profile, enabled=True, reachable=True, ready=live)]
                 devices[profile] = dict(profile=profile, state=('busy' if device['busy'] else 'idle') if live else 'stale',
                                         queue_depth=depth)
@@ -2718,10 +2730,10 @@ class LabBridgeAdapter:
             if device.get('profile') not in (None, profile):
                 device = {}
             state = 'offline'
-            if target['enabled'] and target['reachable'] and target['ready']:
+            if target_id not in unavailable and target['enabled'] and target['reachable'] and target['ready']:
                 if device.get('state') == 'busy':
                     state = 'busy'
-                elif device.get('state') == 'idle' or (raw_devices is None and not device and target.get('advertised')):
+                elif device.get('state') == 'idle' or (receipts_only and not device and target.get('advertised')):
                     state = 'ready'
             depth = device.get('queue_depth')
             rows.append({
@@ -2971,7 +2983,9 @@ class LabBridgeAdapter:
         shared = set()
         assignments = {}
         for job in pending:
-            if not isinstance(job, dict) or not isinstance(job.get('request_id'), str):
+            if (not isinstance(job, dict) or not isinstance(job.get('request_id'), str)
+                    or any(job.get(k) is not None and not isinstance(job[k], str)
+                           for k in ('target_id', 'target_affinity'))):
                 return {}, {}
             if (job.get('target_id') is None and job.get('state') in ('queued', 'blocked')
                     and job.get('target_affinity') not in seen):

@@ -110,3 +110,30 @@ passed 512 tests locally. The 19 other external worker tests, three HTTP cases
 and three desktop and credential regression checks passed together. The broader
 integration selection above with `test_windows_desktop_compat.py` passed 549
 checks before moving the three HTTP cases.
+
+## Desktop authentication and queue validation on 2026-12-22
+
+On PR #531 at `1bf7de6d4` with the local changes, AC2 covers a writable
+desktop using a separate Factory operator credential. It checks both
+credential sources, file precedence, launch cookie isolation and origin
+rejection. Discovery now checks the same device queue as the Lab workbench.
+A missing or malformed queue cannot make an advertised device appear ready.
+A dedicated mailbox can still supply a live heartbeat and receipt history.
+
+On Linux with Python 3.12, Node 22 and Chromium, the candidate applied
+cleanly alongside #520 at `458116562` and the local #439 changes on M2
+`1071f242d`. The Factory CI test selection passed 536 tests. In the
+frontend directory, `npm ci`, `npm run test:cockpit-day5` (21 passed)
+and `npm run build` succeeded. With the built SPA, 256 tests passed using
+
+```bash
+COCKPIT_TEST_BUILT_SPA=1 python -m pytest \
+  tests/factory/test_{windows_desktop_compat,cockpit_tailnet_server,cockpit_device_queue,bluezone_external_worker,bluezone_wave_dispatch}.py \
+  tests/factory/test_{lab_diagnostic_source,spark_diagnostic_runners,multi_user_parallel_runs,cdr_build_streaming,installers_and_lab_bootstrap}.py
+```
+
+The replay and unattended frontend modules passed four local checks after
+shortening the temporary Unix socket path. The opt-in paid Bluezone test
+was skipped. A separate integration with #527 at `98ae23bc7` applied
+cleanly and passed 24 authentication and compatibility checks. The live
+paired GPU run and CI on the updated branch remain open.

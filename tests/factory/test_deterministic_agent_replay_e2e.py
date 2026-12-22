@@ -529,6 +529,40 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
         assert len(nodes[0]['evidence_ids']) == 3
 
 
+def test_desktop_launch_returns_verified_report(tmp_path, monkeypatch, request):
+    from http.client import HTTPConnection
+    import secrets
+    import shlex
+    import socket
+
+    from deploy.factory import cockpit_desktop, lab_agent_bootstrap
+
+    # Set the operator credential before the isolated Factory starts.
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', secrets.token_urlsafe(32))
+    _, root = request.getfixturevalue('replay_cockpit')
+
+    def connect(connection):
+        assert (connection.host, connection.port) == ('factory.test', 19210)
+        connection.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.sock.settimeout(connection.timeout)
+        connection.sock.connect(str(tmp_path / 'sock'))
+
+    def exercise(app, parser):
+        origin = 'http://127.0.0.1:5175'
+        with TestClient(app, base_url=origin, headers={'Origin': origin}) as client:
+            assert client.get(RUNS).status_code == 401
+            assert client.get('/', params={'launch_token': app.state.desktop_launch_token}).is_success
+            campaign_id = _submit_replay(client, PROMPT)
+            _assert_report(client, _campaign(client, campaign_id), root)
+        return 0
+
+    monkeypatch.setattr(HTTPConnection, 'connect', connect)
+    monkeypatch.setattr(cockpit_desktop, '_serve', exercise)
+    command = lab_agent_bootstrap.connect_command({'studio_url': 'http://factory.test:19210'})
+    assert cockpit_desktop.main(shlex.split(command)[1:]) == 0
+
+
 def test_exhaustion_surfaces_native_terminal_error(replay_cockpit):
     from jiuwenswarm.factory import scheduler
     from jiuwenswarm.factory.store import Store

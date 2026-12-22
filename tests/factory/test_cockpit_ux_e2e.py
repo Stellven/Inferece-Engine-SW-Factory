@@ -1389,6 +1389,45 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
         context.close()
 
 
+@pytest.mark.parametrize("status,code,guidance", [
+    (401, "desktop_factory_auth", r"HTTP 401.*COCKPIT_OPERATOR_TOKEN_FILE.*restart"),
+    (502, "desktop_factory_unreachable", r"HTTP 502.*Factory address and network.*run status"),
+])
+def test_issue_472_desktop_factory_errors(browser, cockpit_client, status, code, guidance):
+    from playwright.sync_api import expect
+
+    backend = OfflineCockpit(cockpit_client)
+    submissions = []
+
+    def serve(route):
+        request = route.request
+        path = urlsplit(request.url).path
+        if path == RUNS and request.method == "POST":
+            submissions.append(request.post_data_json)
+        elif path not in ("/api/factory/cockpit/models", "/api/factory/cockpit/snapshot"):
+            return backend.route(route)
+        route.fulfill(status=status, json={"code": code, "detail": "private-upstream-diagnostic"})
+
+    with browser.new_context() as context:
+        context.route("**/*", serve)
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        page.goto(OFFLINE_ORIGIN)
+        expect(page.get_by_test_id("optimize-server-error-banner")).to_contain_text(re.compile(guidance))
+        page.get_by_test_id("optimize-start-btn").click()
+        expect(page.get_by_test_id("optimize-error-banner")).to_contain_text(re.compile(guidance))
+        expect(page.locator("body")).not_to_contain_text("private-upstream-diagnostic")
+        assert len(submissions) == 1
+
+        page.get_by_test_id("cockpit-nav-factory").click()
+        page.get_by_role("button", name="1. Intent (Contract)", exact=True).click()
+        page.get_by_test_id("factory-runs-wave-intake-prompt").fill(PROMPT)
+        page.get_by_test_id("factory-runs-continuous-run-submit").click()
+        expect(page.get_by_test_id("factory-runs-wave-intake-feedback")).to_contain_text(re.compile(guidance))
+        expect(page.locator("body")).not_to_contain_text("private-upstream-diagnostic")
+        assert len(submissions) == 2 and submissions[-1]["prompt"] == PROMPT
+
+
 @pytest.mark.parametrize("width,height", VIEWPORTS.values())
 def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width, height):
     from playwright.sync_api import expect

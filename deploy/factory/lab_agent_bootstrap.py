@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Thread
+from urllib.parse import urlsplit
 
 from jiuwenswarm.factory import lab_http
 from jiuwenswarm.factory.file_lock import exclusive_file_lock
@@ -248,9 +249,24 @@ def check(state: Path, config: dict) -> dict[str, str]:
     return _read_tokens(state)
 
 
+def _studio_url(value: object) -> str:
+    # The output is pasted into a POSIX shell or PowerShell (and sometimes a .cmd wrapper).
+    # Allow literal DNS/IPv4 hosts and simple path prefixes, never shell syntax or credentials.
+    if isinstance(value, str) and re.fullmatch(
+        r'https?://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?', value,
+    ):
+        parsed = urlsplit(value)
+        if ('..' not in value and parsed.hostname != '0.0.0.0'
+                and parsed.port != 0 and '.' not in parsed.path.split('/')):
+            return value.rstrip('/')
+    raise ValueError('Use an HTTP(S) Factory URL with a hostname or IPv4 address and no credentials, query or fragment.')
+
+
 def connect_command(config: dict) -> str:
     if not isinstance(config, dict):
         raise ValueError('Invalid Lab config. Run --init to regenerate it.')
+    if 'studio_url' in config:
+        return f"factory-cockpit --thin-client --studio-url {_studio_url(config['studio_url'])} --allow-writes"
     host, port = config.get('connect_host'), config.get('port')
     _validate_address(host, port)
     return f'factory-cockpit --lab-url http://{host}:{port}'
@@ -314,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--host', help='Mailbox bind address for --init (default: 127.0.0.1).')
     parser.add_argument('--port', type=int, help='Mailbox port for --init (default: 8790).')
     parser.add_argument('--connect-host', help='Address to advertise for --init when it differs from --host.')
+    parser.add_argument('--studio-url', help='Linux Factory address to save on --init or override for --print-connect-cmd.')
     parser.add_argument('--target-profile', help='Target Lab profile for --init (e.g. bluezone-sm89 or spark-gb10).')
     parser.add_argument('--gpu-lock-dir', type=Path, help='Shared GPU lock directory for --init (defaults to FACTORY_GPU_LOCK_DIR or ~/.local/share/lab-loop/gpu-locks).')
     parser.add_argument('--cpu-only', action='store_true', help='Initialize without GPU execution.')
@@ -322,8 +339,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--init', action='store_true', help='Provision the state directory without starting.')
     mode.add_argument('--check', action='store_true', help='Check installed state and GPU inventory without starting.')
-    mode.add_argument('--print-connect-cmd', action='store_true', help='Print the laptop launcher command.')
-    parser.add_argument('--show-token', action='store_true', help='Also print the Factory bearer token with the connect command.')
+    mode.add_argument('--print-connect-cmd', action='store_true',
+                      help='Print the Factory launcher or, without a Studio URL, a Lab inspection command.')
+    parser.add_argument('--show-token', action='store_true', help='Also print the bearer token for direct Lab inspection.')
     args = parser.parse_args(argv)
     if os.name == 'nt':
         parser.error('lab_agent_bootstrap requires a POSIX/Linux target GPU host.')
@@ -335,8 +353,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--host, --port, --connect-host, --target-profile, --gpu-lock-dir, --cpu-only and --reset-native-env are install settings. Use --init.')
     if args.show_token and not args.print_connect_cmd:
         parser.error('--show-token requires --print-connect-cmd')
+    if args.studio_url is not None and not (args.init or args.print_connect_cmd):
+        parser.error('--studio-url requires --init or --print-connect-cmd')
     state = args.state_dir.expanduser().resolve()
     try:
+        studio_url = _studio_url(args.studio_url) if args.studio_url is not None else None
         if args.init:
             host = args.host if args.host is not None else '127.0.0.1'
             port = args.port if args.port is not None else 8790
@@ -361,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_lock_dir=str(gpu_lock_dir),
                 gpu_uuids=gpus,
             )
+            if studio_url:
+                config['studio_url'] = studio_url
             if target_profile == 'bluezone-sm89':
                 replacements = {
                     key: value
@@ -373,14 +396,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f'Lab Agent initialized at {state}')
             start = shlex.join([sys.executable, '-m', 'deploy.factory.lab_agent_bootstrap', '--state-dir', str(state)])
             print(f'\nStart the Lab Agent\ncd -- {shlex.quote(str(REPO_ROOT))} && {start}')
-            print(f'\nConnect from your laptop\n{connect_command(config)}')
+            if 'studio_url' in config:
+                print('\nSubmit waves from your laptop through the Linux Factory')
+            else:
+                print('\nInspect the Lab from your laptop (read-only). '
+                      'For waves, use --print-connect-cmd --studio-url FACTORY_URL.')
+            print(connect_command(config))
             return 0
 
         path = state / 'config.json'
         if not path.is_file():
             raise ValueError(f'Lab config is missing at {path}. Run the installer or --init first.')
         config = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(config, dict):
+            raise ValueError('Invalid Lab config. Run --init to regenerate it.')
         if args.print_connect_cmd:
+            if studio_url:
+                config['studio_url'] = studio_url
+            if args.show_token and 'studio_url' in config:
+                parser.error('The Lab bearer token cannot authenticate a Factory desktop session.')
             print(connect_command(config))
             if args.show_token:
                 print(_read_tokens(state)['factory'])

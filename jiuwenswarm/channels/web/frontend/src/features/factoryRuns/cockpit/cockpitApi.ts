@@ -1094,6 +1094,26 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
   return value as unknown as CockpitSnapshot;
 }
 
+// Only desktop proxy errors carry these codes. Never expose an upstream response as guidance.
+class DesktopFactoryError extends Error {}
+
+function checkDesktopFactoryError(status: number, code: unknown) {
+  if (status === 401 && code === 'desktop_factory_auth') {
+    throw new DesktopFactoryError(
+      'Factory authentication failed (HTTP 401). Check COCKPIT_OPERATOR_TOKEN_FILE and restart the desktop.',
+    );
+  }
+  if (status === 502 && code === 'desktop_factory_unreachable') {
+    throw new DesktopFactoryError(
+      'Could not reach the Factory (HTTP 502). Check the Factory address and network, then check run status before resubmitting.',
+    );
+  }
+}
+
+export function desktopFactoryMessage(error: unknown, fallback: string): string {
+  return error instanceof DesktopFactoryError ? error.message : fallback;
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
@@ -1103,14 +1123,9 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const errBody = (await resp.json()) as { detail?: string; error?: string };
-      detail = errBody.detail || errBody.error || detail;
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new Error(detail);
+    const body = await resp.json().catch(() => null) as { code?: string; detail?: string; error?: string } | null;
+    checkDesktopFactoryError(resp.status, body?.code);
+    throw new Error(body?.detail || body?.error || `HTTP ${resp.status}`);
   }
   return (await resp.json()) as T;
 }
@@ -1506,6 +1521,7 @@ export const cockpitApi = {
       body: JSON.stringify(payload),
     });
     const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
+      code?: string;
       detail?: string | { code?: string; message?: string };
       error?: string;
     };
@@ -1513,6 +1529,7 @@ export const cockpitApi = {
       return { ok: true, status: resp.status, campaign: body };
     }
     // The launcher maps known rejection codes to guidance without showing server diagnostics.
+    checkDesktopFactoryError(resp.status, body?.code);
     const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
     const message = typeof body.detail === 'object' ? body.detail?.message : undefined;
     return {

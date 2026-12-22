@@ -191,8 +191,11 @@ def create_cockpit_app(
         if not queue_token or not all('!' <= c <= '~' for c in queue_token):
             raise ValueError('Invalid Lab queue token file')
 
+    # A writable thin desktop authenticates locally with its launch cookie.
+    # Its configured operator credential belongs to the fixed upstream Factory.
+    desktop_upstream = bool(session_operator and remote_cockpit_proxy and studio)
     operator_token = ''
-    if not read_only and not session_operator and (
+    if not read_only and (not session_operator or desktop_upstream) and (
         os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
@@ -348,6 +351,8 @@ def create_cockpit_app(
                 if key.lower() not in {'origin', 'referer'}
             }
             fwd_headers['origin'] = upstream_origin
+            if desktop_upstream and expected_auth is not None:
+                fwd_headers['authorization'] = 'Basic ' + expected_auth.decode('ascii')
         try:
             if request.method.upper() == 'GET':
                 status_code, resp_headers, body = await asyncio.to_thread(
@@ -367,7 +372,18 @@ def create_cockpit_app(
                     req_body,
                 )
         except (OSError, http.client.HTTPException) as exc:
+            if desktop_upstream and not read_only:
+                return JSONResponse(status_code=502, content={
+                    'code': 'desktop_factory_unreachable',
+                    'detail': 'Cannot reach the Linux Factory. Check the Studio URL and network, then check run status before retrying.',
+                })
             raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
+        if desktop_upstream and not read_only and status_code == 401:
+            # The upstream challenge cannot be satisfied from the browser's local session.
+            return JSONResponse(status_code=401, content={
+                'code': 'desktop_factory_auth',
+                'detail': 'The Factory requires operator access. Check COCKPIT_OPERATOR_TOKEN_FILE and restart the desktop.',
+            })
         response = Response(content=body, status_code=status_code)
         for key, value in resp_headers:
             response.headers.append(key, value)

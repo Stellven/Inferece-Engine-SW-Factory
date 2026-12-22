@@ -39,5 +39,3 @@ rollback:
 acceptance:
   type: correctness
 modifies_region: [W.checkpoint_layout, W.expert_precision, W.pack_layout, M.conversion_memory]
-regime:
-  requires_opt_in: true

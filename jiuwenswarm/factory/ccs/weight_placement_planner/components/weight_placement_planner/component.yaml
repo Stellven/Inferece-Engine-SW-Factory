@@ -56,7 +56,3 @@ rollback:
   source: Unset LLAMA_PLACEMENT_PLAN to bypass. Revert only the owned change if source rollback is required.
   image: Restore the last admitted stock image and environment for the pinned contract.
 acceptance: {type: prerequisite}
-regime:
-  axis: D
-  memory_regime: out_of_core
-  exact_parity: true

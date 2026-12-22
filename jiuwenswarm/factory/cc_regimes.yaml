@@ -1,0 +1,74 @@
+# Declarative architectural regime metadata for sealed capability capsules.
+# Kept outside jiuwenswarm/factory/ccs/*/ so sealed CC release SHA-256 hashes remain unchanged.
+# Fields (all optional; defaults: axis=null, memory_regime=any, model_topology=any,
+# exact_parity=null, requires_opt_in=false):
+regimes:
+  # Axis C: compute / kernel / fusion optimizations (beneficial across memory regimes)
+  backend.build_cuda_decode_optimizer:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+  backend.build_mamba_block_fuser:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+  backend.build_moe_block_fuser:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+  backend.build_between_kernel_fuser:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+  backend.build_quantized_matmul_kernel:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+  backend.build_cuda_graph_pipeline:
+    axis: C
+    memory_regime: any
+    exact_parity: true
+
+  # Axis R: resident-regime speculative decoding / rollback optimizations
+  decode.build_speculative_decoder:
+    axis: R
+    memory_regime: resident
+    exact_parity: true
+  runtime.build_mamba_spec_rollback:
+    axis: R
+    memory_regime: resident
+    exact_parity: true
+  runtime.build_draft_spec_decode:
+    axis: R
+    memory_regime: resident
+    exact_parity: true
+
+  # Axis D: out-of-core / host-device data movement & residency optimizations
+  engine.build_expert_weight_cache:
+    axis: D
+    memory_regime: out_of_core
+    exact_parity: true
+  engine.build_expert_residency_preloader:
+    axis: D
+    memory_regime: out_of_core
+    exact_parity: true
+  routing.build_expert_demand_predictor:
+    axis: D
+    memory_regime: out_of_core
+    exact_parity: true
+  placement.build_weight_placement_planner:
+    axis: D
+    memory_regime: out_of_core
+    exact_parity: true
+  engine.build_host_expert_store:
+    axis: D
+    memory_regime: out_of_core
+    exact_parity: true
+
+  # Opt-in converters / weight-pack tooling (not selected on plain improve prompts)
+  weights.build_muse_nvfp4_reader:
+    requires_opt_in: true
+  weights.build_weight_pack_compiler:
+    requires_opt_in: true
+  weights.build_expert_precision_bank:
+    requires_opt_in: true

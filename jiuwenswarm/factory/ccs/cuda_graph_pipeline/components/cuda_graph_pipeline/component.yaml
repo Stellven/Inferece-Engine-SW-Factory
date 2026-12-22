@@ -17,7 +17,3 @@ configuration:
     - q2k-gateup-iq2xs-down
     - selective-mxfp4-gateup
     - selective-mxfp4-down
-regime:
-  axis: C
-  memory_regime: any
-  exact_parity: true

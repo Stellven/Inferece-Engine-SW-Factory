@@ -96,6 +96,22 @@ def _normalize_regime(raw) -> dict:
     return regime
 
 
+_REGIMES_SIDECAR = Path(__file__).with_name('cc_regimes.yaml')
+
+
+def _load_sidecar_regimes(digest=None) -> dict[str, dict]:
+    if not _REGIMES_SIDECAR.is_file():
+        return {}
+    raw = _REGIMES_SIDECAR.read_bytes()
+    if digest is not None:
+        digest.update(b'cc_regimes.yaml\0' + raw)
+    data = yaml.safe_load(raw) or {}
+    entries = data.get('regimes') if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {str(cid): spec for cid, spec in entries.items() if isinstance(spec, dict)}
+
+
 def _component(folder):
     """The builder specification of a capsule, or None. One builder component per capsule."""
     found = []
@@ -116,13 +132,14 @@ def _component(folder):
                 supported_host=(spec.get('supported') or {}).get('host') or {},
                 activation_env=(spec.get('configuration') or {}).get('env') or {},
                 acceptance_type=(spec.get('acceptance') or {}).get('type'),
-                regime=_normalize_regime(spec.get('regime'))))
+                regime=_normalize_regime(spec.get('regime')) if isinstance(spec.get('regime'), dict) else None))
     return found[0] if len(found) == 1 else None
 
 
 def _read_catalog(roots, qualified=()):
     atlas = _atlas_kinds(roots)
     capsules, seen, digest = {}, {}, hashlib.sha256()
+    sidecar_regimes = _load_sidecar_regimes(digest)
     pins = dict(qualified)
     sources = [(Path(root), None) for root in roots]
     sources.extend((Path(pin['folder']), pin) for _, pin in qualified)
@@ -163,11 +180,12 @@ def _read_catalog(roots, qualified=()):
             builder = bool(component) and 'verify' in capabilities
             # Realizable capsules can own an arm directly: builders (diff) or tool compilers (verify_pack).
             realizable = builder or ('verify_pack' in capabilities)
-            regime = (
-                _normalize_regime(declaration.get('regime'))
-                if isinstance(declaration.get('regime'), dict)
-                else _normalize_regime(component.get('regime') if component else None)
-            )
+            if isinstance(declaration.get('regime'), dict):
+                regime = _normalize_regime(declaration.get('regime'))
+            elif component and isinstance(component.get('regime'), dict):
+                regime = component['regime']
+            else:
+                regime = _normalize_regime(sidecar_regimes.get(declaration['id']))
             capsules[declaration['id']] = dict(
                 id=declaration['id'], version=str(declaration.get('version', '')), folder=manifest.parent.name,
                 path=str(manifest.parent.resolve()),

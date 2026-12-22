@@ -48,7 +48,3 @@ acceptance:
   type: prerequisite
 modifies_region: [L3, M.expert_weight_range, M.read_request, M.readiness, M.memory_budget]
 quantities: [prediction.hits, prediction.actual, prediction.recall_at_k, readiness.ready_bytes_predicted, readiness.wasted_async_bytes]
-regime:
-  axis: D
-  memory_regime: out_of_core
-  exact_parity: true

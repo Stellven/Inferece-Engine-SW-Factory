@@ -180,7 +180,13 @@ def _route(store, task_id, capability, packet, inputs):
                 _node = next((n for n in plan_get(_host, task_id)['nodes'] if n['node_id'] == inputs['node_id']), None)
                 _prelim = preliminary_for(_task, _node, _contracts(_host, _task)) if _node else None
                 if isinstance(_prelim, dict):
-                    proposal = dict(proposal)
+                    # Expand only the binding-only shape, before preview and admission diverge.
+                    # A full proposal that weakens a criterion must still reach the validator as supplied.
+                    if set(proposal) == {'ccs'}:
+                        from .node_finalize import draft_final
+                        proposal = dict(draft_final(_prelim), ccs=proposal['ccs'])
+                    else:
+                        proposal = dict(proposal)
                     _obj = proposal.get('objective')
                     if _prelim.get('objective') and (not isinstance(_obj, str) or not _obj.strip() or len(_obj) > 300):
                         proposal['objective'] = _prelim['objective']

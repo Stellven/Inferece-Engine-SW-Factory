@@ -177,6 +177,7 @@ def _scheduler_model_brief(payload, receipt_id):
     capsules = brief.get('capsules') or {}
     sections = {
         'latest_operator_note': brief.get('latest_operator_note'),
+        'source_access': brief.get('source_access'),
         'slots': preliminary.get('slots'),
         'bounds': preliminary.get('bounds'),
         'failure': {key: failure[key] for key in ('failed_check', 'reason', 'issues', 'capsule_findings')
@@ -319,6 +320,31 @@ def _handoff_allows(packet, arguments):
     names = packet['checks'].get(output) if isinstance(output, str) else None
     return bool(names) and inputs.get('candidates') == {
         name: {'checkout': packet['checkout']} for name in names}
+
+
+async def _git_head_commit(checkout):
+    """Return current git HEAD SHA for checkout, or '' if unavailable."""
+    if not checkout:
+        return ''
+    try:
+        process = await asyncio.create_subprocess_exec(
+            'git', '--no-optional-locks', 'rev-parse', 'HEAD',
+            cwd=checkout, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return ''
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), 5)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return ''
+    return stdout.decode('utf-8', errors='replace').strip() if process.returncode == 0 else ''
 
 
 async def _has_working_diff(checkout):
@@ -468,6 +494,30 @@ async def _run(request, mcp_path, role, events, settings):
     env.update(server.get('env', {}))
     if role == 'actor' and 'factory_turn' in request.params:
         env['FACTORY_TURN'] = str(request.params['factory_turn'])
+    receipt_dir = (
+        env.get('FACTORY_RECEIPT_DIR')
+        or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
+        or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
+    )
+    if receipt_dir and env.get('FACTORY_TASK_ID'):
+        task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
+        receipt_dir = Path(receipt_dir) / task_scope
+    discovery_carryover = ''
+    if role == 'actor' and receipt_dir:
+        from .actor_source_tools import (
+            DISCOVERY_HEAD_ENV,
+            DISCOVERY_LEDGER_ENV,
+            format_discovery_carryover,
+        )
+        node_scope = hashlib.sha256(
+            f"{env.get('FACTORY_TASK_ID', '')}:{env.get('FACTORY_NODE_ID', '')}".encode()
+        ).hexdigest()[:24]
+        ledger_path = Path(receipt_dir) / 'source-discovery' / f'{node_scope}.json'
+        env[DISCOVERY_LEDGER_ENV] = str(ledger_path)
+        head_commit = await _git_head_commit(env.get('FACTORY_WORKSPACE'))
+        if head_commit:
+            env[DISCOVERY_HEAD_ENV] = head_commit
+            discovery_carryover = format_discovery_carryover(ledger_path, head_commit=head_commit)
     params = StdioServerParameters(command=server['command'], args=server['args'], env=env,
                                    cwd=env['FACTORY_WORKSPACE'])
     instructions = (f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
@@ -475,11 +525,23 @@ async def _run(request, mcp_path, role, events, settings):
         'compilation, image assembly and execution. For source custody, do not build or run inference in '
         'Factory. For an explicitly compiled handoff, use the admitted artifact and existing launch settings. '
         'Do not add hooks to a delivery. Hand off each verified candidate as soon as it is ready. '
-        'Use cc_call to invoke capabilities. A node brief already lists its bound actor_kits, including '
-        'capabilities and materials. Use cc_list for missing catalog information. On a repair, start '
-        'from the specific checker finding and cited source location in the retained checkout. Read '
-        'the kit material relevant to that finding. Use the source workbench to '
-        'inspect or edit source when it is authorized. Keep artifacts, checks and decisions in the Factory store.')
+        'Use cc_call to invoke capabilities. Keep artifacts, checks and decisions in the Factory store.')
+    if role == 'scheduler':
+        instructions += (
+            ' You decide bindings. The actor performs source inspection and edits. First call '
+            'factory.scheduler.brief with node_id. For an initial ccs slot, choose eligible capsules '
+            'using the brief. Call factory.scheduler.propose immediately once the choice is clear. '
+            'Send inputs.node_id, inputs.rationale and inputs.final containing ONLY the ccs key, '
+            'e.g. {"ccs":[{"cc":"<eligible id>","outputs":["<output name>"],"checker":{"tools":[]}}]}. '
+            'Keep required checker tools and pins. The host inherits the remaining draft fields. '
+            'Never copy the draft for a binding-only decision. Other edits require a full final. '
+            'Read only missing evidence using IDs from the brief. Do not repeat identical reads.')
+    else:
+        instructions += (
+            ' A node brief already lists its bound actor_kits, including capabilities and materials. '
+            'Use cc_list for missing catalog information. On a repair, start from the specific checker '
+            'finding and cited source location in the retained checkout. Read the kit material relevant '
+            'to that finding. Use the source workbench to inspect or edit source when it is authorized.')
     if role == 'actor':
         instructions += (f' Your assigned Factory workspace is {Path(env["FACTORY_WORKSPACE"]).resolve()}. '
                          'Use the host-captured diff identity from node check receipts for checker claims. '
@@ -490,6 +552,8 @@ async def _run(request, mcp_path, role, events, settings):
                          'and publish it by path via factory.evidence.publish(type="artifact", '
                          'record={"path": "<relative_or_abs_path>", "media_type": "text/markdown"}), then cite '
                          'the returned artifact_id in observations or node_check refs.')
+        if discovery_carryover:
+            instructions += '\n\n' + discovery_carryover
     query = request.params['query']
     packet = _handoff_packet(query, env) if role == 'actor' else None
     from .deep_agent_runtime import SCHEDULER_HARD_BUDGET
@@ -500,7 +564,7 @@ async def _run(request, mcp_path, role, events, settings):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
-            if role in {'actor', 'scheduler'}:
+            if role == 'actor':
                 instructions += (' Batch independent read-only tool calls (cc_source_find, cc_describe, '
                                  'source_workbench.read, scheduler.capsule, evidence.read) in parallel within a single turn. '
                                  'Stop exploratory searches as soon as the pinned profile and target edit sites are confirmed, '
@@ -521,14 +585,6 @@ async def _run(request, mcp_path, role, events, settings):
                 instructions += (' If a repair supplies a retained Source Workbench input, inspect its origin '
                                  'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
                                  'and path. On a stale preimage, inspect and reconcile the existing edits.')
-            receipt_dir = (
-                env.get('FACTORY_RECEIPT_DIR')
-                or (str(Path(env['FACTORY_HOME']) / 'tool-receipts') if env.get('FACTORY_HOME') else None)
-                or (str(Path(env['CC_STORE']) / 'tool-receipts') if env.get('CC_STORE') else None)
-            )
-            if receipt_dir and env.get('FACTORY_TASK_ID'):
-                task_scope = hashlib.sha256(env['FACTORY_TASK_ID'].encode()).hexdigest()
-                receipt_dir = Path(receipt_dir) / task_scope
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,

@@ -35,8 +35,10 @@ import uuid
 import yaml
 
 from .redact import sanitize
-from . import ai_planner, footage, model_catalog, requirements as req
+from . import ai_planner, footage, intent_prompt, model_catalog, requirements as req
 from .variant_matrix import parse_dimension_shape, parse_dimension_spec
+
+build_delta_prompt = intent_prompt.build_delta_prompt
 
 ROUNDS = 3
 
@@ -1049,29 +1051,43 @@ def build_prompt(
     chunked_docs: bool = False,
     past_context: str | None = None,
     include_static_refs: bool = True,
+    compact_static_refs: bool = False,
+    evicted_tool_summaries: list[str] | None = None,
 ) -> str:
     parts: list[str] = []
     if include_static_refs:
-        base = ontology_root(onto)
-        skill_text = (base / 'compiler' / 'SKILL.md').read_text(encoding='utf-8')
-        checks_text = (base / 'compiler' / 'references' / 'checks.yaml').read_text(encoding='utf-8')
-        dec_schema = (base / 'compiler' / 'references' / 'decision.schema.json').read_text(encoding='utf-8')
-        parts.extend([
-            skill_text.strip(),
-            '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
-            '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
-        ])
+        if compact_static_refs:
+            refs = intent_prompt.load_reference_bundle(onto, chunked_docs=chunked_docs)
+            parts.extend([
+                refs['skill'].strip(),
+                f'{intent_prompt._HEADER_CHECKS}\n```yaml\n{refs["checks"].strip()}\n```',
+                f'{intent_prompt._HEADER_DECISION_SCHEMA}\n```json\n{refs["decision_schema"].strip()}\n```',
+            ])
+        else:
+            base = ontology_root(onto)
+            skill_text = (base / 'compiler' / 'SKILL.md').read_text(encoding='utf-8')
+            checks_text = (base / 'compiler' / 'references' / 'checks.yaml').read_text(encoding='utf-8')
+            dec_schema = (base / 'compiler' / 'references' / 'decision.schema.json').read_text(encoding='utf-8')
+            parts.extend([
+                skill_text.strip(),
+                '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
+                '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
+            ])
+    ground_projected = intent_prompt.project_ground_headless(ground_yaml_text, inspected_types_yaml)
     parts.extend([
-        '## Grounding Packet (ground.yaml)\n```yaml\n' + ground_yaml_text.strip() + '\n```',
+        '## Grounding Packet (ground.yaml)\n```yaml\n' + ground_projected.strip() + '\n```',
         '## Verbatim Candidate Node Type Definitions (`intent_compile.py type`)\n```yaml\n'
         + inspected_types_yaml.strip() + '\n```',
     ])
     if chunked_docs:
         base = ontology_root(onto)
         schema = base / 'compiler' / 'references' / 'resource-digest.schema.json'
-        parts.append('## Resource Digest Schema (references/resource-digest.schema.json)\n' + schema.read_text('utf-8'))
+        digest_text = intent_prompt.compact_json_schema(schema.read_text('utf-8'))
+        parts.append('## Resource Digest Schema (references/resource-digest.schema.json)\n' + digest_text)
     if past_context and past_context.strip():
         parts.append(past_context.strip())
+    if evicted_tool_summaries:
+        parts.append(intent_prompt.format_eviction_notice(evicted_tool_summaries))
     if tool_context:
         parts.extend(tool_context)
     if feedback:
@@ -1664,12 +1680,26 @@ def default_model_invoke():
         return ai_planner.codex_invoke
 
 
-async def _invoke_model_once(model_fn, user_prompt: str, system_prompt: str) -> Any:
-    """Invoke ``model_fn`` passing ``caller_label='Intent Compiler'`` when targeting ``ai_planner._jiuwen_replan_invoke``."""
+async def _invoke_model_once(
+    model_fn,
+    user_prompt: str,
+    system_prompt: str,
+    *,
+    session_id: str | None = None,
+    is_delta: bool = False,
+) -> Any:
+    """Invoke ``model_fn`` passing ``caller_label='Intent Compiler'`` when targeting ``ai_planner._jiuwen_replan_invoke``,
+    and ``session_id`` / ``is_delta`` only for strict opt-in session-capable adapters."""
+    kwargs: dict[str, Any] = {}
+    if session_id is not None:
+        kwargs['session_id'] = session_id
+        kwargs['is_delta'] = is_delta
     if model_fn is ai_planner._jiuwen_replan_invoke:
         params = inspect.signature(model_fn).parameters
         if 'caller_label' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return await model_fn(user_prompt, system_prompt, caller_label='Intent Compiler')
+            kwargs['caller_label'] = 'Intent Compiler'
+    if kwargs:
+        return await model_fn(user_prompt, system_prompt, **kwargs)
     return await model_fn(user_prompt, system_prompt)
 
 
@@ -2204,14 +2234,19 @@ def _tool_result(kind, summary, ok, output, *, scrub: Callable[[Any], Any] = pub
     return call, clean_out
 
 
-def _append_tool_context(context, message):
-    marker = '\n[Tool context truncated. Request a smaller range for omitted text.]'
-    if len(message) > MAX_TOOL_CONTEXT_CHARS:
-        message = message[:MAX_TOOL_CONTEXT_CHARS - len(marker)] + marker
-    context.append(message)
+def _append_tool_context(
+    context: list[str],
+    message: str,
+    evicted_summaries: list[str] | None = None,
+) -> None:
+    clamped = intent_prompt.clamp_tool_message(message, limit=MAX_TOOL_CONTEXT_CHARS)
+    context.append(clamped)
     while len(context) > 1 and sum(map(len, context)) + 2 * (len(context) - 1) > MAX_TOOL_CONTEXT_CHARS:
         evict_idx = 1 if len(context) > 2 and context[0].startswith('## User resource notes') else 0
-        context.pop(evict_idx)
+        removed = context.pop(evict_idx)
+        if evicted_summaries is not None:
+            first = removed.splitlines()[0].strip() if removed else 'tool output'
+            evicted_summaries.append(first.removeprefix('## Tool result — ').strip()[:80] or 'tool output')
 
 
 def _run_tool(
@@ -2818,6 +2853,9 @@ async def compile_intent(
         system_prompt: str,
         round_state: dict[str, Any],
         round_number: int,
+        *,
+        session_id: str | None = None,
+        is_delta: bool = False,
     ) -> dict[str, Any]:
         for attempt in range(max_transient_retries + 1):
             _check_cancelled()
@@ -2825,7 +2863,13 @@ async def compile_intent(
             call_recorded = False
             invoked_ok = False
             try:
-                reply = await _invoke_model_once(model_fn, user_prompt, system_prompt)
+                reply = await _invoke_model_once(
+                    model_fn,
+                    user_prompt,
+                    system_prompt,
+                    session_id=session_id,
+                    is_delta=is_delta,
+                )
                 invoked_ok = True
             except Exception as exc:
                 tracker.record_call(round_state, None, duration_s=time.monotonic() - call_t0)
@@ -2851,7 +2895,14 @@ async def compile_intent(
                     tracker.record_call(round_state, None, duration_s=time.monotonic() - call_t0)
                     call_recorded = True
             elapsed = time.monotonic() - call_t0
-            if not isinstance(reply, dict) or not isinstance(reply.get('text'), str):
+            if not isinstance(reply, dict):
+                tracker.record_call(round_state, None, duration_s=elapsed)
+                raise ModelReplyError(
+                    f'Model adapter returned {type(reply).__name__}; '
+                    'expected a dict with a string "text" field'
+                )
+            allow_reset_empty = session_id is not None and bool(reply.get('session_reset'))
+            if not isinstance(reply.get('text'), str) and not allow_reset_empty:
                 tracker.record_call(round_state, None, duration_s=elapsed)
                 raise ModelReplyError(
                     f'Model adapter returned {type(reply).__name__}; '
@@ -3122,6 +3173,13 @@ async def compile_intent(
             onto=onto,
             **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
         )
+        returned_initial = list(intent_prompt.extracted_type_definitions(inspected_yaml))
+        if returned_initial:
+            candidate_types = [tid for tid in candidate_types if tid in returned_initial] + [
+                tid for tid in returned_initial if tid not in candidate_types
+            ]
+        elif not inspected_yaml.strip():
+            candidate_types = []
         _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
         run.emit(
             'intent.types_inspected',
@@ -3146,10 +3204,11 @@ async def compile_intent(
         run.update(request_id=request_id)
 
         feedback: dict[str, Any] | None = None
-        tool_context = []
+        tool_context: list[str] = []
+        evicted_tool_summaries: list[str] = []
         if notes:
             record['resource_notes'] = notes
-            _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True))
+            _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True), evicted_tool_summaries)
         chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
         if chunked_docs and rounds > 0:
             pre_reads = await _run_in_thread(
@@ -3160,13 +3219,19 @@ async def compile_intent(
                 run.emit('intent.doc_read', task_id=request_id, round=0, call=call)
                 if call.get('ok'):
                     note_body = output.strip() or str(call.get('output_preview') or '')
-                    _append_tool_context(tool_context, f"## Pre-read Tier-1 document — {call['args_summary']}\n{note_body}")
+                    _append_tool_context(tool_context, f"## Pre-read Tier-1 document — {call['args_summary']}\n{note_body}", evicted_tool_summaries)
             run.save_record(record)
         menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
         events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
         system_prompt = build_system_prompt(onto=onto) if rounds > 0 else ''
         if rounds > 0:
             invoke = invoke or default_model_invoke()
+        session_capable = rounds > 0 and intent_prompt.invoke_supports_session(invoke)
+        # Distinct per-compile session ID so sequential or concurrent runs on identically named dirs never collide.
+        session_id = f'ic-{uuid.uuid4().hex}'
+        session_established = False
+        pending_tool_messages: list[str] = []
+        pending_inspected_chunks: list[str] = []
 
         for number in range(1, rounds + 1):
             folder = run.round_dir(number)
@@ -3181,20 +3246,72 @@ async def compile_intent(
             parse_err: str | None = None
             try:
                 for turn in range(MAX_TOOL_TURNS_PER_ROUND + 1):
-                    prompt = build_prompt(
-                        ground_text,
-                        inspected_yaml,
-                        onto=onto,
-                        feedback=feedback,
-                        tool_context=tool_context,
-                        chunked_docs=chunked_docs,
-                        past_context=eff_past_context or None,
-                        include_static_refs=False,
-                    )
-                    _write(folder / ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt'), prompt)
-                    reply = await _invoke_with_retry(invoke, prompt, system_prompt, round_state, number)
-                    reply_text = reply['text']
-                    _write(folder / 'reply.txt', reply_text)
+                    turn_tool_messages = list(pending_tool_messages)
+                    turn_inspected_chunks = list(pending_inspected_chunks)
+                    pending_tool_messages = []
+                    pending_inspected_chunks = []
+                    delta_retried = False
+                    while True:
+                        is_delta = session_capable and session_established
+                        if is_delta:
+                            prompt = build_delta_prompt(
+                                new_tool_messages=turn_tool_messages,
+                                new_inspected_yaml='\n---\n'.join(turn_inspected_chunks),
+                                feedback=feedback if turn == 0 else None,
+                                include_previous_yaml=False,
+                                tool_char_limit=MAX_TOOL_CONTEXT_CHARS,
+                            )
+                        else:
+                            prompt = build_prompt(
+                                ground_text,
+                                inspected_yaml,
+                                onto=onto,
+                                feedback=feedback,
+                                tool_context=tool_context,
+                                chunked_docs=chunked_docs,
+                                past_context=eff_past_context or None,
+                                include_static_refs=False,
+                                evicted_tool_summaries=evicted_tool_summaries,
+                            )
+                        prompt_name = (
+                            ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt')
+                            if not delta_retried
+                            else ('prompt-retry.txt' if turn == 0 else f'prompt-{turn}-retry.txt')
+                        )
+                        _write(folder / prompt_name, prompt)
+                        reply = await _invoke_with_retry(
+                            invoke,
+                            prompt,
+                            system_prompt,
+                            round_state,
+                            number,
+                            session_id=session_id if session_capable else None,
+                            is_delta=is_delta,
+                        )
+                        reply_raw = reply.get('text')
+                        reset_flag = bool(reply.get('session_reset'))
+                        # Empty text + session_reset=True on a delta turn means "not consumed; retry cold once".
+                        if (
+                            session_capable
+                            and (is_delta or delta_retried)
+                            and reset_flag
+                            and (not isinstance(reply_raw, str) or not reply_raw.strip())
+                        ):
+                            if delta_retried:
+                                raise ModelReplyError('Model adapter requested session_reset with empty text after cold retry')
+                            delta_retried = True
+                            session_established = False
+                            continue
+                        if not isinstance(reply_raw, str):
+                            raise ModelReplyError(
+                                f'Model adapter returned {type(reply).__name__}; '
+                                'expected a dict with a string "text" field'
+                            )
+                        if session_capable:
+                            session_established = not reset_flag
+                        reply_text = reply_raw
+                        break
+                    _write(folder / ('reply.txt' if turn == 0 else f'reply-{turn}.txt'), reply_text)
                     action = _tool_action(reply_text)
                     if not action:
                         dec_yaml, dec_doc, _, parse_err = parse_decision_reply(reply_text)
@@ -3213,16 +3330,20 @@ async def compile_intent(
                         round_calls.append(call)
                         record['tool_calls'].append(call)
                         if call['kind'] == 'inspect_types' and call['ok'] and output.strip():
-                            inspected_yaml += '\n---\n' + output.strip()
-                            _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                            chunk_txt = output.strip()
+                            returned_ids = list(intent_prompt.extracted_type_definitions(chunk_txt))
+                            if returned_ids:
+                                inspected_yaml += '\n---\n' + chunk_txt
+                                pending_inspected_chunks.append(chunk_txt)
+                                _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                                candidate_types = list(dict.fromkeys([*candidate_types, *returned_ids]))
+                                record['inspected_types'] = candidate_types
                         else:
                             note_body = output.strip() or str(call.get('output_preview') or '')
-                            _append_tool_context(tool_context, f"## Tool result — {call['kind']} ({call['args_summary']})\n{note_body}")
+                            msg = f"## Tool result — {call['kind']} ({call['args_summary']})\n{note_body}"
+                            _append_tool_context(tool_context, msg, evicted_tool_summaries)
+                            pending_tool_messages.append(intent_prompt.clamp_tool_message(msg, limit=MAX_TOOL_CONTEXT_CHARS))
                         run.emit(events[call['kind']], task_id=request_id, round_num=number, **call)
-                    if action[0] == 'inspect_types' and results[0][0]['ok']:
-                        ids = action[1] if isinstance(action[1], list) else [action[1]]
-                        candidate_types = list(dict.fromkeys([*candidate_types, *ids]))
-                        record['inspected_types'] = candidate_types
                     record['telemetry'] = tracker.summary()
                     run.save_record(record)
             except Exception as exc:
@@ -3278,13 +3399,26 @@ async def compile_intent(
 
             # Ensure request_id in decision matches meta.json request_id
             if dec_doc.get('request_id') != request_id:
-                dec_yaml = re.sub(
+                dec_doc['request_id'] = request_id
+                updated_yaml, replaced = re.subn(
                     r'^request_id:\s*.*$',
                     f'request_id: {request_id}',
                     dec_yaml,
                     count=1,
                     flags=re.M,
                 )
+                if replaced:
+                    dec_yaml = updated_yaml
+                elif re.search(r'^schema:\s*.*$', dec_yaml, flags=re.M):
+                    dec_yaml = re.sub(
+                        r'^(schema:\s*.*)$',
+                        rf'\1\nrequest_id: {request_id}',
+                        dec_yaml,
+                        count=1,
+                        flags=re.M,
+                    )
+                else:
+                    dec_yaml = f'request_id: {request_id}\n{dec_yaml}'
 
             _write(folder / 'decision.yaml', dec_yaml)
             _write(run.directory / 'decision.yaml', dec_yaml)
@@ -3296,23 +3430,36 @@ async def compile_intent(
                 for p in ((dec_doc.get('scope') or {}).get('parts') or [])
                 if isinstance(p, dict) and p.get('node_type')
             ]
-            unseen = [nt for nt in used_parts if nt not in candidate_types]
+            unseen = [nt for nt in dict.fromkeys(used_parts) if nt not in candidate_types and (not menu or nt in menu)]
             if unseen:
-                candidate_types = list(dict.fromkeys([*candidate_types, *unseen]))
-                inspected_yaml = await _run_in_thread(
+                extra_yaml = await _run_in_thread(
                     inspect_node_types,
-                    candidate_types,
+                    unseen,
                     onto=onto,
                     **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
                 )
-                _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-                record['inspected_types'] = list(candidate_types)
+                returned_unseen: list[str] = []
+                if extra_yaml.strip():
+                    extra_txt = extra_yaml.strip()
+                    returned_unseen = [
+                        tid for tid in intent_prompt.extracted_type_definitions(extra_txt) if tid in unseen
+                    ]
+                    if returned_unseen:
+                        inspected_yaml = (
+                            inspected_yaml.strip() + '\n---\n' + extra_txt
+                            if inspected_yaml.strip() else extra_txt
+                        )
+                        pending_inspected_chunks.append(extra_txt)
+                        _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                if returned_unseen:
+                    candidate_types = list(dict.fromkeys([*candidate_types, *returned_unseen]))
+                    record['inspected_types'] = list(candidate_types)
                 run.emit(
                     'intent.types_inspected',
                     task_id=request_id,
                     round_num=number,
                     reason='auto_scope_parts',
-                    newly_added=unseen,
+                    newly_added=returned_unseen,
                     inspected_types=list(candidate_types),
                     inspected_yaml_sha256=_sha(inspected_yaml),
                 )

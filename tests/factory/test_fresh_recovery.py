@@ -39,7 +39,7 @@ def _park(root, campaign, iteration, spec):
     cid = campaign['campaign_id']
     directory = root / wave.wave_id(cid, iteration)
     directory.mkdir()
-    (root / '.gui-wave.lock').touch()
+    (root / f'.gui-wave-{directory.name}.lock').touch()
     packet = dict(spec, campaign_id=cid, wave_id=directory.name, parent=None)
     wave.write_json(directory / 'wave-request.json', packet)
     wave.write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': spec['dimension_shape']})
@@ -159,6 +159,15 @@ def ready_worker(*args):
     return nullcontext(SimpleNamespace(process=SimpleNamespace(poll=lambda: None)))
 
 
+def test_recovery_shares_the_dispatch_lock_only_with_its_own_wave(paused):
+    other = wave.wave_id(paused.cid, 2)
+    confirmation = recovery.preview(paused.root, paused.cid)
+    with exclusive_file_lock(paused.root / f'.gui-wave-{other}.lock'):
+        claim = recovery.claim(paused.root, confirmation, launch=ready_worker)
+        with claim.locks, pytest.raises(RuntimeError, match='Another Cockpit worker owns the wave lab'):
+            paused.executor.run(paused.campaign, 1, {}, wave.BUILTIN_WORKER)
+
+
 @pytest.mark.parametrize('paused', ['2x1x1', '8x1x8'], indirect=True)
 def test_operator_recovers_one_matching_task_after_restart(paused, monkeypatch):
     item = paused
@@ -208,7 +217,7 @@ def test_stale_or_busy_checkpoint_cannot_release(paused, monkeypatch, bad):
              'request': item.directory / 'wave-request.json', 'start': item.start,
              'qualification': item.directory / 'qualification/lab/stock.json',
              'graph': item.home / 'planner_handoff/graph.json', 'session': item.home / 'sessions' / f'{TASK}.state.json'}
-    locks = {'wave-lock': item.root / '.gui-wave.lock', 'attempt-lock': paths['request'],
+    locks = {'wave-lock': item.root / f'.gui-wave-{item.directory.name}.lock', 'attempt-lock': paths['request'],
              'controller-lock': item.home / 'controller.lock'}
     if bad in paths:
         with paths[bad].open('ab') as stream:

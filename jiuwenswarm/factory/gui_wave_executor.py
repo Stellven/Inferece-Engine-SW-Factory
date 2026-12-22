@@ -176,6 +176,11 @@ def wave_id(campaign_id, iteration):
     return value
 
 
+def wave_lock_path(directory):
+    """Normal dispatch and recovery must contend for the same per-wave lease."""
+    return directory.parent / f'.gui-wave-{directory.name}.lock'
+
+
 def campaign_report(directory, campaign_id, digest):
     """Return only the Lab report pinned by this wave and campaign."""
     path = directory / 'lab-report.json'
@@ -396,7 +401,8 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        lease = nullcontext(recovery.wave_lock) if recovery else (self.root / '.gui-wave.lock').open('a')
+        lock_path = wave_lock_path(directory)
+        lease = nullcontext(recovery.wave_lock) if recovery else lock_path.open('a')
         with lease as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -433,7 +439,7 @@ class WaveExecutor:
             release = spec.get('release_gate')
             if recovery:
                 child, log, timeout = recovery.worker.process, recovery.worker.log, recovery.worker.timeout
-                fresh_recovery.check_lease(lock.fileno(), self.root / '.gui-wave.lock')
+                fresh_recovery.check_lease(lock.fileno(), lock_path)
                 fresh_recovery.check_lease(owner.fileno(), request)
                 recovery.worker.gate.sendall(fresh_recovery.digest(recovery.receipt).encode('ascii'))
             else:
@@ -1312,7 +1318,7 @@ def _prune_cdr_build_cache(cache_root, keep_names, *, max_entries=_MAX_CDR_CACHE
         stale.with_suffix('.lock').unlink(missing_ok=True)
 
 
-def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False):
+def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False, on_ready=None):
     """Reuse Lab build receipts across waves and stage one app per source in this wave."""
     from functools import partial
     from . import cdr_fast_build, lab_build
@@ -1350,16 +1356,21 @@ def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, 
         keep_names.add(name)
         cache = cache_root / name
         sources[row['id']] = partial(stage, row, cache)
-    results = cdr_fast_build.build_unique_sources_parallel(
-        sources, cache_root=cache_root, max_workers=workers,
-    )['builds']
     errors = {}
-    for key, row in owners.items():
-        result = results[row['id']]
+    keys = {row['id']: key for key, row in owners.items()}
+
+    def completed(source_id, result):
+        key = keys[source_id]
         if result['ok']:
-            compiled[key] = row['id'], result['receipt']
+            compiled[key] = source_id, result['receipt']
         else:
             errors[key] = result['error']
+        if on_ready is not None:
+            on_ready(key, result)
+
+    cdr_fast_build.build_unique_sources_parallel(
+        sources, cache_root=cache_root, max_workers=workers, on_result=completed,
+    )
     _prune_cdr_build_cache(cache_root, keep_names)
     return errors
 
@@ -1468,7 +1479,7 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
     )
     if not enabled:
         return False
-    count = spec.get('deliveries_per_run')
+    count = spec.get('deliveries_budget', spec.get('deliveries_per_run'))
     try:
         count_int = int(count) if count is not None else 0
     except (TypeError, ValueError):
@@ -1485,7 +1496,8 @@ def _should_use_compact_combine_cdr(spec, shape=None) -> bool:
             matrix_total = int(shape.get('C') or 1) * int(shape.get('D') or 1) * int(shape.get('R') or 1)
         except (TypeError, ValueError):
             matrix_total = 0
-    return count_int > 4 or matrix_total > 4
+    # The smoke wave must exercise the same opted-in path as a larger sweep.
+    return count_int > 1 or matrix_total > 1
 
 
 def _build_objective(

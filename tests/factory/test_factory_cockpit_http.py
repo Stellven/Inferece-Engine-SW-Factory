@@ -1952,3 +1952,59 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_continuous_runs_does_not_hijack_quant_or_kv_fields_into_fresh_bluezone(monkeypatch):
+    """Issue #510 (B1): POST /continuous-runs with weight_quant/kv_cache routes to start_continuous_run;
+    fresh-bluezone dispatch remains strictly on /continuous-runs/fresh-bluezone with operator auth."""
+    from unittest.mock import Mock
+    from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FRESH_BLUEZONE_ROUTE
+
+    app = FastAPI()
+
+    @app.middleware('http')
+    async def _test_operator_auth(request, call_next):
+        if request.headers.get('X-Test-Operator') == '1':
+            request.state.cockpit_operator_authenticated = True
+        return await call_next(request)
+
+    service = attach_cockpit_routes(
+        app,
+        lab_adapter=LabBridgeAdapter(manager_url='', token=''),
+        rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+    )
+    normal_start = Mock(return_value={'ok': True, 'route': 'continuous_run'})
+    fresh_start = Mock(return_value={'ok': True, 'route': 'fresh_bluezone'})
+    monkeypatch.setattr(service, 'start_continuous_run', normal_start)
+    monkeypatch.setattr(service, 'start_fresh_bluezone', fresh_start)
+
+    client = TestClient(app)
+    ok_origin = {'Origin': 'http://testserver'}
+    payload = {
+        'prompt': 'Optimize decode throughput with exact parity',
+        'target_profile': 'bluezone-sm89',
+        'weight_quant': 'Q4_K_M',
+        'kv_cache': 'f16',
+    }
+
+    res = client.post('/api/factory/cockpit/continuous-runs', json=payload, headers=ok_origin)
+    assert res.status_code == 200
+    assert res.json() == {'ok': True, 'route': 'continuous_run'}
+    normal_start.assert_called_once_with(payload)
+    fresh_start.assert_not_called()
+
+    # Fresh-Bluezone route still enforces _check_fresh_operator (denied without operator auth or bad Origin)
+    denied = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers=ok_origin)
+    assert denied.status_code == 403
+    bad_origin = client.post(
+        FRESH_BLUEZONE_ROUTE,
+        json=payload,
+        headers={'Origin': 'https://evil.example', 'X-Test-Operator': '1'},
+    )
+    assert bad_origin.status_code == 403
+    fresh_start.assert_not_called()
+
+    allowed = client.post(FRESH_BLUEZONE_ROUTE, json=payload, headers={**ok_origin, 'X-Test-Operator': '1'})
+    assert allowed.status_code == 200
+    assert allowed.json() == {'ok': True, 'route': 'fresh_bluezone'}
+    fresh_start.assert_called_once_with(payload)

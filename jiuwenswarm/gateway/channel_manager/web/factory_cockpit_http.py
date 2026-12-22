@@ -853,9 +853,6 @@ def attach_cockpit_routes(
         if prepare is not None:
             release = await call(prepare, payload)
             return await call(resolved_service.start_continuous_run, payload, release)
-        if {'weight_quant', 'kv_cache'} & payload.keys():
-            _check_fresh_operator(request)
-            return await call(resolved_service.start_fresh_bluezone, payload)
         return await call(resolved_service.start_continuous_run, payload)
 
     @app.post(PREFIX + '/campaign-recovery')

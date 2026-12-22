@@ -21,16 +21,47 @@ ACTOR_UNAVAILABLE = 'actor_turn_unavailable'
 FILE = 'PAUSE.md'
 
 
-def records(host, task_id):
+def records(host, task_id, *, include_settled=False):
     rows = host._db.execute('SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
                             (task_id, KIND))
-    return [dict(json.loads(values), obs_id=obs_id) for obs_id, values in rows]
+    out = [dict(json.loads(values), obs_id=obs_id) for obs_id, values in rows]
+    if include_settled:
+        return out
+    return [row for row in out if row.get('action') != 'pause_settled']
+
+
+def _resolve_active(rows):
+    """Resolve the active pause record (with settled checkpoint metadata if settled) from chronological rows."""
+    active = None
+    settled_rec = None
+    for row in rows:
+        action = row.get('action')
+        if action == 'pause':
+            active = dict(row)
+            active.setdefault('state', 'requested')
+            active['settled'] = False
+            settled_rec = None
+        elif action == 'pause_settled':
+            if active is not None and (not row.get('pause') or row.get('pause') == active.get('obs_id')):
+                settled_rec = row
+                active = dict(active)
+                active['state'] = 'settled'
+                active['settled'] = True
+                active['settled_at'] = row.get('at')
+                active['settled_by'] = row.get('by')
+                active['settled_obs_id'] = row.get('obs_id')
+                if row.get('checkpoint') is not None:
+                    active['checkpoint'] = row.get('checkpoint')
+        elif action == 'resume':
+            active = None
+            settled_rec = None
+    return active, settled_rec
 
 
 def current(host, task_id):
-    """The pause record in force, or None."""
-    found = records(host, task_id)
-    return found[-1] if found and found[-1]['action'] == 'pause' else None
+    """The pause record in force (with settled metadata if settled), or None."""
+    active, _ = _resolve_active(records(host, task_id, include_settled=True))
+    return active
 
 
 def current_in(data):
@@ -39,7 +70,17 @@ def current_in(data):
     rows = [dict(r['values'], obs_id=r['obs_id']) for r in data.get('observations', [])
             if r.get('kind') == KIND and r.get('task_id', task_id) == task_id]
     rows.sort(key=lambda r: r.get('at', 0))
-    return rows[-1] if rows and rows[-1]['action'] == 'pause' else None
+    active, _ = _resolve_active(rows)
+    return active
+
+
+def status(host, task_id):
+    """Structured pause lifecycle status: none | requested | settled."""
+    active, settled_rec = _resolve_active(records(host, task_id, include_settled=True))
+    if active is None:
+        return {'state': 'none', 'pause': None, 'settled': None}
+    state = 'settled' if active.get('settled') else 'requested'
+    return {'state': state, 'pause': active, 'settled': settled_rec}
 
 
 def describe(record):
@@ -86,10 +127,27 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
         now = current(host, task_id)
         if now:
             return dict(now, already=True)
-        record = _record(host, task_id, dict(action='pause', reason=reason.strip(), by=by, at=time.time(),
-                                             cancel_jobs=bool(cancel_jobs)))
+        record = _record(host, task_id, dict(action='pause', state='requested', reason=reason.strip(), by=by,
+                                             at=time.time(), cancel_jobs=bool(cancel_jobs)))
     _write(host, task_id, record)
     return record
+
+
+def settle(host, task_id, *, pause_id=None, by='controller', checkpoint=None):
+    """Record that the controller cleanly parked at a settled checkpoint for the active pause."""
+    with host._transaction():
+        active, settled_rec = _resolve_active(records(host, task_id, include_settled=True))
+        if active is None:
+            return None
+        target_pause = pause_id or active['obs_id']
+        if target_pause != active['obs_id']:
+            return None
+        if settled_rec is not None and (not settled_rec.get('pause') or settled_rec.get('pause') == target_pause):
+            return dict(settled_rec, already=True)
+        values = dict(action='pause_settled', state='settled', pause=target_pause, by=by, at=time.time())
+        if checkpoint is not None:
+            values['checkpoint'] = checkpoint
+        return _record(host, task_id, values)
 
 
 def resume(host, task_id, reason='', by='operator'):

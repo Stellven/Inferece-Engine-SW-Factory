@@ -624,6 +624,8 @@ def pending(host, task, node, closing=False):
 
     ``closing``: the node is being marked done now; also require the frozen dispatch binding current and the
     checked candidate unchanged."""
+    if _direct_combine_cdr_receipt(host, task['task_id'], node, node.get('evidence_ids') or ()):
+        return None
     strict = closing or node.get('state') != 'done'
     context, reason = _context(host, task, node, strict)
     if context is None:
@@ -726,6 +728,34 @@ def running_problem(host, task, node):
     return None
 
 
+def _direct_combine_cdr_receipt(host, task_id, node, evidence_ids):
+    """Return the obs_id when a bound combine_cdr node cites a host-verified direct_combine_cdr observation.
+
+    SCHEDULER DOCTRINE (anti-fragility):
+    - Host-direct combine_cdr already runs scheduler.select_cdr_wave.verify and composes unique
+      source trees deterministically (0 LLM turns). Only host-recorded observations with
+      host_run.by == 'controller' satisfy this gate, so agents cannot forge closure.
+    - pending(), gate(), and accepted_entries() MUST agree on this receipt so downstream
+      deliver nodes never fail bind_dispatch with 'lacks its current passing checks'.
+    """
+    from .scheduler_direct import is_direct_cdr_node
+
+    if not is_direct_cdr_node(node) or not evidence_ids or not hasattr(host, 'read'):
+        return None
+    for eid in evidence_ids:
+        try:
+            row = host.read(task_id, eid)
+        except NotFound:
+            continue
+        if (isinstance(row, dict)
+                and row.get('kind') == 'direct_combine_cdr'
+                and (row.get('host_run') or {}).get('by') == 'controller'
+                and (row.get('values') or {}).get('node_id') == node.get('node_id')
+                and int((row.get('values') or {}).get('selected_count') or 0) > 0):
+            return eid
+    return None
+
+
 def gate(host, task_id, before, after):
     """Refuse a patch that marks a checked node done without its passing checks, or sets a preliminary-contracted
     node running without its admitted final."""
@@ -735,6 +765,8 @@ def gate(host, task_id, before, after):
         previous = (before.get(key) or {}).get('state')
         if node['state'] == 'done' and previous != 'done':
             if custody_receipt(host, task, node, node['evidence_ids']):
+                continue
+            if _direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids']):
                 continue
             reason = pending(host, task, node, closing=True)
             if reason:
@@ -810,11 +842,27 @@ def accepted_entries(host, task_id, node, output):
     task = host.get_task(task_id)
     if node['state'] != 'done' or pending(host, task, node):
         raise CheckError(f'Node {node["node_id"]} lacks its current passing checks')
+    if direct_obs := _direct_combine_cdr_receipt(host, task_id, node, node.get('evidence_ids') or ()):
+        return [dict(output=output, obs_id=direct_obs, passed=True, kind='direct_combine_cdr',
+                     node_verdict=direct_obs, cc_signoffs={}, candidate_digest=direct_obs)]
     if 'ccs' in (node.get('check') or {}):
         parts, verdict, _ = _decision_state(host, task_id, node)
         if output not in verdict['candidates']:
             raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {output}')
-        receipt, = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
+        unverified = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
+        if len(unverified) == 1:
+            receipt = unverified[0]
+        else:
+            # SCHEDULER DOCTRINE: cdr_patch_input=true intentionally omits the redundant
+            # verifier-free measurement copy (#546). Never unpack [unverified] unconditionally;
+            # resolve the verified source_workbench (or first verified) measurement instead.
+            verified = [c for c in verdict['measurements'] if c['output'] == output]
+            if not verified:
+                raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted measurement for {output}')
+            receipt = next(
+                (c for c in verified if c['entry'].get('verifier') == 'factory.source_workbench.verify_change'),
+                verified[0],
+            )
         covering = {cc: p['obs_id'] for cc, p in parts.items() if output in p['candidates']}
         return [dict(receipt, node_verdict=verdict['obs_id'], cc_signoffs=covering,
                      candidate_digest=verdict['candidates'][output])]
@@ -1791,8 +1839,10 @@ def _subject(host, task_id, kind, inputs):
     if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
         raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
     if kind == 'diff':
-        if not inputs.get('checkout') or 'refs' in inputs:
+        if not inputs.get('checkout'):
             raise CheckError('A diff candidate requires a checkout')
+        if inputs.get('refs'):
+            raise CheckError('A diff candidate accepts checkout (not refs); pass supporting evidence_ids at the top level')
         path = inputs.get('diff_path')
         _, base = _diff_base(host, host.get_task(task_id), inputs['checkout'])
         data = Path(path).read_bytes() if path else working_diff(inputs['checkout'], base=base)
@@ -2474,6 +2524,8 @@ class NodeChecks:
             for container in (inputs, inputs.get('refs')):
                 if isinstance(container, dict) and {'source_claims', 'workbench'} & container.keys():
                     raise CheckError(source_check_evidence.CLAIM_LOCATION)
+            if node.get('kind') == 'inspect' and node.get('node_contract'):
+                subject['inputs'] = self._inspection_inputs(task, node, binding['digest'], inputs)
         snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes
@@ -2592,9 +2644,15 @@ class NodeChecks:
         """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
         task_id = task['task_id']
         values.update(session_id=uuid.uuid4().hex, decided_by='host', deterministic=True)
+        # A native diff check already captures and pins the patch in _start_diff.
+        # Do not run a second, verifier-free copy of that same measurement.
+        cdr_patch = 'cdr_patch_input=true' in (context['final'].get('briefing') or {}).get('facts', ())
+        verified_diffs = {row['name'] for row in tool_entries(context['check']) if row['kind'] == 'diff'} if cdr_patch else set()
         for out in context['check']['outputs']:
             name = out['name']
             if name not in subjects:
+                continue
+            if out['kind'] == 'diff' and name in verified_diffs and req['output'] == 'node':
                 continue
             inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
             measure = self._measure(task, node, context, out, **inputs)
@@ -2698,7 +2756,10 @@ class NodeChecks:
                     os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() in ('1', 'true', 'yes')
                     or os.getenv('FACTORY_FAST_VERIFICATION', '').strip().lower() in ('1', 'true', 'yes')
                 )
-                if packet is not None and fast_verification:
+                # Routine matrix patches use the host path above. If a patch still
+                # asks for review, a global speed setting cannot supply that verdict.
+                cdr_patch = 'cdr_patch_input=true' in (context['final'].get('briefing') or {}).get('facts', ())
+                if packet is not None and fast_verification and not cdr_patch:
                     values['session_id'] = uuid.uuid4().hex
                     values['packet_sha256'] = _sha(packet)
                     values['deterministic'] = True
@@ -2746,13 +2807,31 @@ class NodeChecks:
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
                     if source_review:
-                        values['agent_reply'] = dict(verdict=reply['verdict'],
-                            rules=[dict(status=row['status']) for row in reply['rules']])
-                        if not passed:
+                        audit_id = values['source_checker_audit']['artifact_id']
+                        declared_rules = []
+                        for row in reply.get('rules', ()):
+                            if not isinstance(row, dict):
+                                continue
+                            status = row['status']
+                            rule_name = row.get('rule')
+                            entry = {'status': status}
+                            if isinstance(rule_name, str) and rule_name.strip():
+                                entry['rule'] = rule_name
+                            declared_rules.append(entry)
+                            if status != 'pass' and isinstance(rule_name, str) and rule_name.strip():
+                                values['findings'].append(dict(
+                                    severity='blocker' if status == 'fail' else 'warning',
+                                    what=f'Source review rule {status}: {rule_name}',
+                                    rule=rule_name,
+                                    status=status,
+                                    evidence=audit_id,
+                                ))
+                        values['agent_reply'] = dict(verdict=reply['verdict'], rules=declared_rules)
+                        if not passed and not any(f.get('severity') == 'blocker' for f in values['findings']):
                             values['findings'].append(dict(severity='blocker',
                                 what=('Supply additional source evidence for the incomplete review.' if inconclusive
                                       else 'Recheck the submitted source claims against the authenticated receipts.'),
-                                evidence=values['source_checker_audit']['artifact_id']))
+                                evidence=audit_id))
                         reply = dict(findings=[], rules=[])
                     else:
                         values['agent_reply'] = reply
@@ -4008,8 +4087,11 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        # SCHEDULER DOCTRINE: Auto-supply host-pinned facts (base_commit from request['head'])
+        # to ANY diff verifier whose takes declares them — never force LLM retries to echo
+        # host-known hashes. Keep `workbench` bound for checkout isolation below.
         workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
-        if workbench and 'base_commit' in takes:
+        if 'base_commit' in takes and request.get('head'):
             inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:
             # Capped workers have a separate job directory. The verified store blob is the same
@@ -4332,6 +4414,37 @@ class NodeChecks:
             raise CheckError('refs.evidence_ids must list the records this output consists of')
         self.store.validate_evidence(task['task_id'], ids)
         return dict(evidence_ids=ids)
+
+    def _inspection_inputs(self, task, node, binding, inputs):
+        """Resolve receipt aliases before hashing. Never change a signed candidate.
+
+        Actors should spend turns on source work. A redundant receipt is bookkeeping,
+        and a missing link needs a corrected submission, not another inspection.
+        """
+        refs = inputs.get('refs')
+        ids = refs.get('evidence_ids') if isinstance(refs, dict) else None
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            return inputs
+        host = getattr(self.store, '_store', self.store)
+        task_id = task['task_id']
+        parents = self._evidence_parents(host, task_id, node['node_id'], binding,
+                                         set(ids), _later(host, task_id, node))
+        if not parents:
+            return inputs
+        # Preserve the order of existing roots so a duplicate child anywhere
+        # in the list gives the same digest as the parent-only submission.
+        roots = list(dict.fromkeys(parents.get(i, i) for i in ids if parents.get(i) not in ids))
+        normalized = dict(refs, evidence_ids=roots)
+        try:
+            self._linked_evidence(task, node, normalized, binding=binding)
+        except EvidenceLinkError as exc:
+            if exc.details['stale_ids'] or not set(parents.values()).intersection(ids):
+                return inputs
+            valid = [i for i in roots if i not in exc.details['unlinked_ids']]
+            raise CheckError(f'{exc}. Resubmit this check with refs.evidence_ids={json.dumps(valid)} '
+                             'if these records support the claim. Link any required file to its observation. '
+                             'Reuse the inspection.') from exc
+        return dict(inputs, refs=normalized)
 
     def _linked_evidence(self, task, node, refs, *, binding=None):
         """A host-judged evidence output: the records exist and, for a contracted node, each belongs to this node

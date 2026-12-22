@@ -494,7 +494,7 @@ os._exit(0)
         started, = campaign['wave_attempts']
         assert started['status'] == 'running' and started['stage'] == 'planner'
         with pytest.raises(RuntimeError, match='owns the wave lab'):
-            WaveExecutor(tmp_path).run({'campaign_id': 'crun-123456789abc'}, 1, {}, [])
+            WaveExecutor(tmp_path).run({'campaign_id': campaign['campaign_id']}, 1, {}, [])
     finally:
         (wave / 'release').touch()
 

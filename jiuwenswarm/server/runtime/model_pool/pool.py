@@ -8,6 +8,7 @@ active default), and optionally fail over on quota exhaustion.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from pathlib import Path
@@ -650,13 +651,13 @@ class ModelPoolService:
                 )
             svc = self._get_codex_service()
             try:
-                reply = await svc.invoke_governed(
-                    prompt,
-                    model=target_model,
-                    system=system,
-                    timeout_s=timeout_s,
-                    deny_native_tools=deny_native_tools,
-                )
+                # The built-in Codex governed service enforces tool isolation internally.
+                # Match factory_api for adapters declaring the extra switch. Never retry a
+                # TypeError after dispatch: the provider may already have accepted the turn.
+                options = dict(model=target_model, system=system, timeout_s=timeout_s)
+                if 'deny_native_tools' in inspect.signature(svc.invoke_governed).parameters:
+                    options['deny_native_tools'] = deny_native_tools
+                reply = await svc.invoke_governed(prompt, **options)
                 self._codex_quota_status = 'ok'
                 self._codex_last_error = None
                 return reply

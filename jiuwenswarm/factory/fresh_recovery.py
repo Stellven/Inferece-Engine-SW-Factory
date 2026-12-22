@@ -235,7 +235,7 @@ def recovery_inputs(directory, request):
 
 def claim(root, confirmation, *, launch):
     """Verify again under the wave, attempt, Controller, GPU and SQLite write leases."""
-    from .gui_wave_executor import _gpu_ids, gpu_locks
+    from .gui_wave_executor import _gpu_ids, gpu_locks, wave_lock_path
 
     cid = confirmation['campaign_id']
     checked, campaign, request, directory, ledger = _inspect(root, cid)
@@ -246,7 +246,7 @@ def claim(root, confirmation, *, launch):
     task = checked['task_id']
     _, _, receipt_path = _paths(root, cid)
     with ExitStack() as locks:
-        paths = [root / '.gui-wave.lock', directory / 'wave-request.json', home / 'controller.lock']
+        paths = [wave_lock_path(directory), directory / 'wave-request.json', home / 'controller.lock']
         streams = []
         for path in paths:
             stream = locks.enter_context(file(path).open('rb'))

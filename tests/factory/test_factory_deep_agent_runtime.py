@@ -31,6 +31,37 @@ def test_build_factory_deep_agent_mounts_deep_agent_and_rails_for_all_roles():
         assert FactoryDecisionWrapUpRail in rail_types
 
 
+@pytest.mark.parametrize('role', ['scheduler', 'actor'])
+def test_native_window_compacts_old_parallel_results_without_extra_model_calls(role):
+    from openjiuwen.core.context_engine import ToolResultWindowProcessor
+    from openjiuwen.core.foundation.llm import ToolMessage
+    from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
+
+    agent, rails = build_factory_deep_agent(role=role, api_key='unused', base_url='http://localhost/v1',
+                                          model_name='test', system_prompt='test')
+    rail = next(r for r in rails if isinstance(r, ContextProcessorRail))
+    rail.init(agent)
+    config = dict(agent.react_agent._config.context_processors)['ToolResultWindowProcessor']
+    window = ToolResultWindowProcessor(config)
+
+    class History(list):
+        def get_messages(self):
+            return list(self)
+
+        def set_messages(self, messages):
+            self[:] = messages
+
+    messages = [ToolMessage(name='cc_call', tool_call_id=str(i), content=str(i) + 'x' * 8000)
+                for i in range(12)]
+    history = History(messages[:9])
+    _, batch = asyncio.run(window.on_add_messages(history, messages[9:]))
+    visible = history + batch
+    assert [m.tool_call_id for m in visible] == [m.tool_call_id for m in messages]
+    assert visible[-6:] == messages[-6:]
+    assert all(len(m.content) < 1000 for m in visible[:-6])
+    assert len(messages[0].content) == 8001
+
+
 @pytest.mark.parametrize('shape', ['dict', 'list', 'string'])
 def test_receipt_compaction_rail_bounds_400kb_check_packet_preserving_verdict_and_errors(shape):
     packet = {

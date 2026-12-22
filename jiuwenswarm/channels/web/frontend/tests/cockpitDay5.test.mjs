@@ -1105,3 +1105,124 @@ test('Cockpit Model Settings route and provider summary helpers support Codex + 
   assert.equal(isProviderOAuthEnabled({ ...snap.providers.gemini, oauth_enabled: true }), true);
   assert.equal(isProviderOAuthEnabled(snap.providers.codex), true);
 });
+
+test('issue #510 (T4): simple results require explicit parity+stage1 proof and never fabricate Granite fallback', () => {
+  const snapshotWithUnverified = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-missing-cand',
+          target_profile: 'bluezone-sm89',
+          model: 'unknown',
+          stock_baseline_decode: 200.0,
+          best_decode_tok_s: 320.0,
+          best_speedup_x: 1.6,
+          best_candidate_id: 'cand-missing',
+          candidates: [],
+          updated_at_iso: '2026-12-21T10:00:00Z',
+        },
+        {
+          wave_id: 'w-undef-flags',
+          target_profile: 'bluezone-sm89',
+          model: '',
+          stock_baseline_decode: 200.0,
+          best_decode_tok_s: 280.0,
+          best_speedup_x: 1.4,
+          best_candidate_id: 'cand-undef',
+          candidates: [{ id: 'cand-undef', decode_tok_s: 280.0 }],
+          updated_at_iso: '2026-12-21T11:00:00Z',
+        },
+        {
+          wave_id: 'w-stage1-false',
+          target_profile: 'bluezone-sm89',
+          model: 'LiquidAI LFM2.5-24B-A2B',
+          stock_baseline_decode: 110.0,
+          best_decode_tok_s: 165.0,
+          best_speedup_x: 1.5,
+          best_candidate_id: 'cand-s1-false',
+          candidates: [{ id: 'cand-s1-false', decode_tok_s: 165.0, parity: true, stage1: false }],
+          updated_at_iso: '2026-12-21T12:00:00Z',
+        },
+      ],
+    },
+  };
+
+  const best = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89');
+  assert.ok(best);
+  assert.equal(best.parityVerified, false);
+  assert.equal(best.modelLabel, 'Unlabeled model');
+  assert.notEqual(best.modelLabel, 'IBM Granite-4.0-H-Tiny');
+
+  const recent = extractRecentSimpleImprovements(snapshotWithUnverified, 'bluezone-sm89', 4);
+  assert.equal(recent.length, 3);
+  assert.equal(recent[0].modelLabel, 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(recent[0].parityVerified, false);
+  assert.equal(recent[1].modelLabel, 'Unlabeled model');
+  assert.equal(recent[1].parityVerified, false);
+  assert.equal(recent[2].modelLabel, 'Unlabeled model');
+  assert.equal(recent[2].parityVerified, false);
+
+  // Selected-model scoping prevents showing another model's wave, while matching catalog ID + vendor-prefixed label
+  const scopedNone = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'IBM Granite-4.0-H-Tiny');
+  assert.equal(scopedNone, null);
+  assert.equal(extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', 'unknown'), null);
+  assert.equal(extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', '///'), null);
+  const scopedLfm = extractBestSimpleResult(snapshotWithUnverified, 'bluezone-sm89', ['model/lfm2.5-24b-a2b', 'LiquidAI LFM2.5-24B-A2B']);
+  assert.ok(scopedLfm);
+  assert.equal(scopedLfm.modelLabel, 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(scopedLfm.parityVerified, false);
+
+  const vendorPrefixedSnap = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-granite-short',
+          target_profile: 'bluezone-sm89',
+          model: 'Granite-4.0-H-Tiny',
+          stock_baseline_decode: 295.0,
+          best_decode_tok_s: 586.0,
+          best_speedup_x: 1.99,
+          best_candidate_id: 'cand-g1',
+          candidates: [{ id: 'cand-g1', decode_tok_s: 586.0, parity: true, stage1: true }],
+        },
+      ],
+    },
+  };
+  const matchedGranite = extractBestSimpleResult(vendorPrefixedSnap, 'bluezone-sm89', ['model/granite-4.0-h-tiny', 'IBM Granite-4.0-H-Tiny']);
+  assert.ok(matchedGranite);
+  assert.equal(matchedGranite.afterTokS, 586.0);
+  assert.equal(matchedGranite.parityVerified, true);
+
+  // Family alias ("MiMo" <-> "model/mimo-v2.6-flash-mopd") matches while distinct suffix-sharing models do NOT collide
+  const crossModelSnap = {
+    cdr_waves: {
+      waves: [
+        {
+          wave_id: 'w-mimo',
+          target_profile: 'spark-gb10',
+          model: 'MiMo',
+          stock_baseline_decode: 40.0,
+          best_decode_tok_s: 64.0,
+          best_speedup_x: 1.6,
+          best_candidate_id: 'cand-m1',
+          candidates: [{ id: 'cand-m1', decode_tok_s: 64.0, parity: true, stage1: true }],
+        },
+        {
+          wave_id: 'w-qwen-distill',
+          target_profile: 'bluezone-sm89',
+          model: 'Distill-Qwen3-8B',
+          stock_baseline_decode: 100.0,
+          best_decode_tok_s: 150.0,
+          best_speedup_x: 1.5,
+          best_candidate_id: 'cand-q1',
+          candidates: [{ id: 'cand-q1', decode_tok_s: 150.0, parity: true, stage1: true }],
+        },
+      ],
+    },
+  };
+  const matchedMimo = extractBestSimpleResult(crossModelSnap, 'spark-gb10', ['model/mimo-v2.6-flash-mopd', 'MiMo-V2.6-Flash-MOPD']);
+  assert.ok(matchedMimo);
+  assert.equal(matchedMimo.afterTokS, 64.0);
+  const noSuffixCollision = extractBestSimpleResult(crossModelSnap, 'bluezone-sm89', ['model/qwen3-8b', 'Qwen3-8B']);
+  assert.equal(noSuffixCollision, null);
+});

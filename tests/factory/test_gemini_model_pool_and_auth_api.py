@@ -515,5 +515,13 @@ time.sleep(30)
     assert 'example.com' not in json.dumps(done)
 
 
+def test_codex_pool_matches_real_governed_signature(tmp_path):
+    from unittest.mock import create_autospec
+    from jiuwenswarm.server.runtime.codex_subscription.service import SubscriptionService
 
-
+    service = create_autospec(SubscriptionService, instance=True)
+    service.invoke_governed.return_value = {'text': 'ok', 'identity': {'effective': 'gpt-6.2-sol'}}
+    pool = ModelPoolService(tmp_path / 'pool', codex_service=service)
+    reply = asyncio.run(pool.invoke_governed('check', model='gpt-6.2-sol', system='text only', timeout_s=30))
+    assert reply['text'] == 'ok'
+    service.invoke_governed.assert_awaited_once_with('check', model='gpt-6.2-sol', system='text only', timeout_s=30)

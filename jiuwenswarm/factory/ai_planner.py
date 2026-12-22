@@ -76,7 +76,7 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
      * Multi-pack comparison routes: inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults.
-9. Respect selection.residency_regime: prefer axis C+R capsules when regime is "resident", and axis D+R capsules when regime is "out_of_core".
+9. Respect selection.residency_regime: prefer axis C+R capsules when regime is "resident", and axis D+R capsules when regime is "out_of_core". On open-means waves, give sibling integrate steps distinct axis-aligned feature/parts (e.g., compute vs data vs runtime) so they bind complementary CCs across axes.
 10. When ranking open_means_candidates for short or open-ended prompts, weigh each candidate's prior evidence (state, measured_waves, median_tok_s_delta, best_speedup, build/parity pass rates) and avoid archive or rsi_repair releases."""
 
 
@@ -1726,6 +1726,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         'plan_id': run.directory.name,
         'contract_sha256': contract_dig,
         'graph_sha256': outputs['graph.json'],
+        'residency_regime': (selection or {}).get('residency_regime'),
         'cc_bindings': cc_bindings,
         'delivery_routes': delivery_routes,
         **({'lifecycle_offers': selection['lifecycle_offers']}
@@ -1768,6 +1769,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         contract_digest=contract_dig,
         producer=producer,
         consumer=consumer,
+        residency_regime=(selection or {}).get('residency_regime'),
         steps=[n['node_id'] for n in compiled['node_contracts']['nodes']],
         warnings=effective_warnings,
         nodes=len(compiled['node_contracts']['nodes']),

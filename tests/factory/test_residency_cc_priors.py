@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import json
 
-from jiuwenswarm.factory import ai_planner, plan_catalog, plan_select, targets
+from jiuwenswarm.factory import ai_planner, plan_catalog, plan_ir, plan_select, targets
 
 
 def _base_open_means_task(*, target_name: str, model_name: str, vram_gb: float | None = None,
@@ -166,9 +166,9 @@ def test_plain_prompt_resident_vs_out_of_core_and_speculative_decoder_not_blocke
     assert 'weights.build_weight_pack_compiler' not in res_rows
     assert 'weights.build_expert_precision_bank' not in res_rows
 
-    # Resident boosts C+R and suppresses out_of_core D relative to out_of_core regime.
+    # Resident boosts C+R (+3.0) and memory_regime=resident (+2.0), and suppresses out_of_core D (-3.0 vs +3.0).
     assert res_rows['decode.build_speculative_decoder']['score'] == (
-        ooc_rows['decode.build_speculative_decoder']['score'] + 3.0
+        ooc_rows['decode.build_speculative_decoder']['score'] + 5.0
     )
     assert res_rows['engine.build_host_expert_store']['score'] == (
         ooc_rows['engine.build_host_expert_store']['score'] - 6.0
@@ -275,3 +275,120 @@ def test_scorecard_priors_attach_shrink_and_penalize():
 def test_ai_planner_rules_reference_residency_and_priors():
     assert 'selection.residency_regime' in ai_planner.RULES
     assert 'prior' in ai_planner.RULES
+    assert 'feature/parts' in ai_planner.RULES
+
+
+def test_resolve_ir_axis_aware_sibling_diversification_and_residency_observability():
+    cat = plan_catalog.reload()
+    task = _base_open_means_task(
+        target_name='spark-gb10',
+        model_name='generic-dense-8b',
+        vram_gb=8.0,
+        request='Speed up decode throughput',
+    )
+    sel = plan_select.context(task, cat)
+    assert sel['cc_resolution']['residency_regime']['regime'] == 'resident'
+
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'steps': [
+            {
+                'id': 'inspect_engine',
+                'kind': 'inspect',
+                'objective': 'Inspect target engine layout.',
+                'depends_on': [],
+            },
+            {
+                'id': 'integrate_compute',
+                'kind': 'integrate',
+                'feature': 'compute-optimization',
+                'parts': ['cuda-decode'],
+                'objective': 'Optimize quantized compute kernels.',
+                'depends_on': ['inspect_engine'],
+            },
+            {
+                'id': 'integrate_runtime',
+                'kind': 'integrate',
+                'feature': 'runtime-optimization',
+                'parts': ['cuda-decode'],
+                'objective': 'Optimize decode runtime behavior.',
+                'depends_on': ['inspect_engine'],
+            },
+            {
+                'id': 'combine',
+                'kind': 'merge',
+                'objective': 'Combine compute and runtime changes.',
+                'depends_on': ['integrate_compute', 'integrate_runtime'],
+            },
+            {
+                'id': 'build_candidate',
+                'kind': 'build',
+                'objective': 'Build merged candidate.',
+                'depends_on': ['combine'],
+            },
+            {
+                'id': 'deliver',
+                'kind': 'deliver',
+                'objective': 'Deliver candidate.',
+                'depends_on': ['build_candidate'],
+            },
+        ],
+    }
+
+    _, resolution, problems = plan_ir.resolve_ir(ir, sel, catalog=cat)
+    assert problems == []
+    assert resolution['residency_regime']['regime'] == 'resident'
+
+    by_step = {b['step_id']: b for b in resolution['step_bindings']}
+    compute_ccs = by_step['integrate_compute']['resolved_primary_ccs']
+    runtime_ccs = by_step['integrate_runtime']['resolved_primary_ccs']
+    assert len(compute_ccs) == 1
+    assert len(runtime_ccs) == 1
+    assert compute_ccs[0] != runtime_ccs[0]
+    assert cat['capsules'][compute_ccs[0]]['regime']['axis'] == 'C'
+    assert cat['capsules'][runtime_ccs[0]]['regime']['axis'] == 'R'
+
+
+def test_exact_parity_and_resident_memory_regime_scoring_boosts():
+    task = _base_open_means_task(
+        target_name='spark-gb10',
+        model_name='generic-dense-8b',
+        vram_gb=8.0,
+        request='Speed up decode throughput',
+    )
+
+    def _fake_cand(cid: str, *, axis: str, memory_regime: str, exact_parity: bool) -> dict:
+        return {
+            'capsule': cid,
+            'unit': cid.split('.')[-1],
+            'kind': 'builder',
+            'features': {
+                'name_match': 0.5,
+                'acceptance': 'performance',
+                'hardware': {'match': True, 'detail': 'ok'},
+            },
+            'regime': {
+                'axis': axis,
+                'memory_regime': memory_regime,
+                'exact_parity': exact_parity,
+                'requires_opt_in': False,
+            },
+        }
+
+    cands = [
+        _fake_cand('synth.build_alpha', axis='C', memory_regime='any', exact_parity=False),
+        _fake_cand('synth.build_beta', axis='C', memory_regime='any', exact_parity=True),
+        _fake_cand('synth.build_gamma', axis='C', memory_regime='resident', exact_parity=False),
+        _fake_cand('synth.build_delta', axis='C', memory_regime='resident', exact_parity=True),
+    ]
+    profiles = {c['capsule']: {'head_tokens': set(), 'identity_tokens': set(), 'declared_model_families': ()} for c in cands}
+    ranked = plan_select._rank_open_means_candidates(
+        task,
+        cands,
+        profiles,
+        residency={'regime': 'resident'},
+    )
+    scores = {r['capsule']: r['score'] for r in ranked}
+    assert scores['synth.build_beta'] == round(scores['synth.build_alpha'] + 1.0, 2)
+    assert scores['synth.build_gamma'] == round(scores['synth.build_alpha'] + 2.0, 2)
+    assert scores['synth.build_delta'] == round(scores['synth.build_alpha'] + 3.0, 2)

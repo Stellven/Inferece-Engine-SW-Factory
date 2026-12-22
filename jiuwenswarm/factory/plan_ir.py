@@ -142,11 +142,42 @@ def _match_helper_for_step(step: dict, catalog_capsules: dict, selection: dict) 
     return bound
 
 
+_AXIS_KEYWORDS: tuple[tuple[str, frozenset[str]], ...] = (
+    ('C', frozenset({'compute', 'kernel', 'fuser', 'matmul'})),
+    ('D', frozenset({'data', 'cache', 'residency', 'placement', 'prefetch'})),
+    ('R', frozenset({'runtime', 'speculative', 'draft', 'rollback'})),
+)
+
+
+def _step_preferred_axis(step: dict) -> str | None:
+    """Infer preferred optimization axis ('C', 'D', 'R') from generic step semantics."""
+    if not isinstance(step, dict):
+        return None
+    raw_needs = step.get('needs') if isinstance(step.get('needs'), list) else []
+    sources = (
+        str(step.get('feature') or ''),
+        str(step.get('id') or '').replace('_', ' '),
+        ' '.join(str(x) for x in raw_needs if isinstance(x, str)),
+        str(step.get('objective') or ''),
+    )
+    for text in sources:
+        toks = _match_tokens(text)
+        if not toks:
+            continue
+        for axis, kws in _AXIS_KEYWORDS:
+            if toks & kws:
+                return axis
+    return None
+
+
 def _match_open_means_part(
     part: str,
     step: dict,
     open_means_cands: list[dict],
     by_cap: dict[str, dict],
+    *,
+    preferred_axis: str | None = None,
+    used_primaries: set[str] | None = None,
 ) -> str | None:
     """Resolve an exact eligible CC ID or a semantic hint ranked for open means."""
     from .plan_select import _PART_DOMAIN_SYNONYMS
@@ -170,14 +201,20 @@ def _match_open_means_part(
         return part_clean
     if '.' in part_clean:
         return None  # An explicit CC ID must match exactly.
-    pool = [oc for oc in open_means_cands if isinstance(oc, dict) and _eligible(oc)]
-    if not pool:
+    all_eligible = [oc for oc in open_means_cands if isinstance(oc, dict) and _eligible(oc)]
+    if not all_eligible:
         return None
 
-    # 1. Exact unit match
-    for oc in pool:
-        if part_low == str(oc.get('unit') or '').lower():
-            return oc['capsule']
+    used = used_primaries or set()
+    axis_pool = (
+        [oc for oc in all_eligible if (oc.get('regime') or {}).get('axis') == preferred_axis]
+        if preferred_axis else []
+    )
+    pool = axis_pool if axis_pool else all_eligible
+
+    def _prefer_unused(cands: list[dict]) -> list[dict]:
+        unused = [oc for oc in cands if oc['capsule'] not in used]
+        return unused if unused else cands
 
     raw_needs = step.get('needs') if isinstance(step.get('needs'), list) else []
     step_toks = _match_tokens(' '.join([
@@ -197,44 +234,72 @@ def _match_open_means_part(
             ' '.join(str(nt).replace('-', ' ') for nt in (oc.get('node_types') or [])),
         ]))
 
-    # 2. Exact node_type match among ranked open-means candidates
-    nt_matches = [
-        oc for oc in pool
-        if part_low in {str(nt).lower() for nt in (oc.get('node_types') or [])}
-    ]
-    if nt_matches:
-        if len(nt_matches) == 1:
-            return nt_matches[0]['capsule']
-        best_oc = max(
-            nt_matches,
-            key=lambda oc: (len(step_toks & _cand_tokens(oc)), float(oc.get('score') or 0.0)),
-        )
-        return best_oc['capsule']
-
-    # 3. Domain-synonym / token match against ranked open-means candidates
     part_toks = _match_tokens(part_low.replace('-', ' ').replace('_', ' '))
     syn_toks = set(_PART_DOMAIN_SYNONYMS.get(part_low, set()))
     query_toks = part_toks | syn_toks
-    best_cid, best_key = None, (0, -1.0)
-    for oc in pool:
-        ctoks = _cand_tokens(oc)
-        part_hits = len(query_toks & ctoks)
-        if part_hits == 0:
-            continue
-        step_hits = len(step_toks & ctoks)
-        key = (part_hits * 3 + step_hits, float(oc.get('score') or 0.0))
-        if key > best_key:
-            best_key = key
-            best_cid = oc['capsule']
-    return best_cid
+
+    def _best_in_pool(cands: list[dict]) -> str | None:
+        # 1. Exact unit match
+        unit_matches = [oc for oc in cands if part_low == str(oc.get('unit') or '').lower()]
+        if unit_matches:
+            return _prefer_unused(unit_matches)[0]['capsule']
+
+        # 2. Exact node_type match among ranked open-means candidates
+        nt_matches = [
+            oc for oc in cands
+            if part_low in {str(nt).lower() for nt in (oc.get('node_types') or [])}
+        ]
+        if nt_matches:
+            pick_from = _prefer_unused(nt_matches)
+            if len(pick_from) == 1:
+                return pick_from[0]['capsule']
+            best_oc = max(
+                pick_from,
+                key=lambda oc: (len(step_toks & _cand_tokens(oc)), float(oc.get('score') or 0.0)),
+            )
+            return best_oc['capsule']
+
+        # 3. Domain-synonym / token match against ranked open-means candidates
+        best_cid, best_key = None, (0, 0, -1.0)
+        for oc in cands:
+            ctoks = _cand_tokens(oc)
+            part_hits = len(query_toks & ctoks)
+            if part_hits == 0:
+                continue
+            step_hits = len(step_toks & ctoks)
+            is_unused = 1 if oc['capsule'] not in used else 0
+            key = (part_hits * 3 + step_hits, is_unused, float(oc.get('score') or 0.0))
+            if key > best_key:
+                best_key = key
+                best_cid = oc['capsule']
+        return best_cid
+
+    matched_cid = _best_in_pool(pool)
+    if matched_cid:
+        return matched_cid
+
+    # When preferred_axis is set and the part token only matches a CC on a different axis,
+    # diversify by selecting the highest-scoring eligible candidate on preferred_axis
+    # (preferring one not already used by a sibling integrate step).
+    if axis_pool and len(axis_pool) < len(all_eligible) and _best_in_pool(all_eligible) is not None:
+        pick_from = _prefer_unused(axis_pool)
+        best_oc = max(pick_from, key=lambda oc: (float(oc.get('score') or 0.0), oc['capsule']))
+        return best_oc['capsule']
+    return None
 
 
-def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], list[str]]:
+def _match_primary_for_step(
+    step: dict,
+    selection: dict,
+    *,
+    used_primaries: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Resolve primary builder/tool CC(s) for a decoupled step using ``parts``/``needs``/``feature``."""
     cc_res = selection.get('cc_resolution') or {}
     part_to_cap = cc_res.get('part_to_capsule') or {}
     open_means = bool(selection.get('open_means') or cc_res.get('open_means'))
     open_means_cands = [c for c in (cc_res.get('open_means_candidates') or []) if isinstance(c, dict)]
+    preferred_axis = _step_preferred_axis(step) if open_means else None
     unchanged_parts = {
         *(str(p) for p in (selection.get('relied_on_parts') or []) if isinstance(p, str) and p),
         *(str(p) for p in (selection.get('acted_through_parts') or []) if isinstance(p, str) and p),
@@ -295,7 +360,14 @@ def _match_primary_for_step(step: dict, selection: dict) -> tuple[list[str], lis
                     f'only changed parts {sorted(part_to_cap)} take code integration'
                 )
         elif open_means:
-            cid = _match_open_means_part(part, step, open_means_cands, by_cap)
+            cid = _match_open_means_part(
+                part,
+                step,
+                open_means_cands,
+                by_cap,
+                preferred_axis=preferred_axis,
+                used_primaries=used_primaries,
+            )
             if cid:
                 if cid not in matched:
                     matched.append(cid)
@@ -393,6 +465,7 @@ def resolve_ir(ir, selection, catalog=None):
     step_bindings: list[dict] = []
     resolved_primaries: list[tuple[str, str]] = []
     seen_primaries: set[str] = set()
+    used_primaries: set[str] = set()
 
     if isinstance(steps_raw, list):
         for step in steps_raw:
@@ -407,13 +480,15 @@ def resolve_ir(ir, selection, catalog=None):
                 primaries = [c for c in bound if isinstance(c, str) and c in offered]
                 helpers = [c for c in bound if isinstance(c, str) and c not in offered]
             else:
-                primaries, p_errs = _match_primary_for_step(step, selection)
+                primaries, p_errs = _match_primary_for_step(step, selection, used_primaries=used_primaries)
                 problems.extend(p_errs)
                 helpers = _match_helper_for_step(step, catalog_capsules, selection)
                 # For tool compiler steps resolved under build, add engine.precision_lab if present
                 if skind == 'build' and primaries and 'engine.precision_lab' in catalog_capsules:
                     helpers = ['engine.precision_lab']
                 bound = list(dict.fromkeys([*primaries, *helpers]))
+            if skind == 'integrate':
+                used_primaries.update(primaries)
             if skind == 'integrate' and step.get('workspace', 'write') == 'write':
                 workbench = catalog_capsules.get(SOURCE_WORKBENCH) or {}
                 if SOURCE_WORKBENCH_CHECK not in (workbench.get('checker') or []):
@@ -534,6 +609,7 @@ def resolve_ir(ir, selection, catalog=None):
             else ('open_means_task_driven' if open_means else 'decoupled_task_driven')
         ),
         'open_means': open_means,
+        'residency_regime': selection.get('residency_regime'),
         'hints_ignored': True,
         'part_resolutions': list(cc_res.get('resolved') or []),
         'part_to_capsule': dict(cc_res.get('part_to_capsule') or {}),

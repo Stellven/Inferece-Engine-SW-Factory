@@ -664,11 +664,15 @@ def _rank_open_means_candidates(
         if residency_mode == 'resident':
             if axis in {'C', 'R'}:
                 score += 3.0
+            if mem_regime == 'resident':
+                score += 2.0
             if mem_regime == 'out_of_core':
                 score -= 3.0
         elif residency_mode == 'out_of_core':
             if axis == 'D' or mem_regime == 'out_of_core':
                 score += 3.0
+        if regime.get('exact_parity') is True:
+            score += 1.0
 
         prior = _scorecard_prior(cid, cc_lifecycle, lifecycle_releases)
         if prior is not None:
@@ -920,6 +924,7 @@ def resolve_task_ccs(
         'selection_mode': 'open_means' if open_means else 'task_driven',
         'no_code_change': pure_build,
         'open_means': open_means,
+        'residency_regime': residency,
         'hints_ignored': True,
         'resolved': resolved,
         'resolved_capsules': list(dict.fromkeys(r['capsule'] for r in resolved)),

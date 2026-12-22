@@ -1981,8 +1981,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     None,
                 )
             if feedback:
-                evidence_id = 'gui:' + kernel_profile.FILE
-                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE
+                kp_file = getattr(gui_kernel_profile, 'FILE', 'kernel-profile.json')
+                evidence_id = 'gui:' + kp_file
+                evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kp_file
                 evidence = evidence_path.read_bytes()
                 if hashlib.sha256(evidence).hexdigest() != parent['kernel_profile']['sha256']:
                     raise ValueError('Parent profile changed during preparation')

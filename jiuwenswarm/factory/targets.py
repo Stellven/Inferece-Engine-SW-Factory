@@ -187,6 +187,55 @@ def _lookup_catalog_vram_gb(task_input: dict, target_profile: str | None) -> flo
                 total_bytes = _positive_float(pspec.get('total_bytes'))
                 if total_bytes is not None:
                     return total_bytes / (1024.0 ** 3)
+
+    # Fallback: query live discovered/registered models via model_catalog (covers hosts
+    # whose pack-catalog.json entries leave total_bytes unpinned until local GGUF discovery).
+    try:
+        discovered = model_catalog.build_model_catalog()
+    except Exception:
+        return None
+    models_list = discovered.get('models') if isinstance(discovered, dict) else None
+    if not isinstance(models_list, list):
+        return None
+    for mentry in models_list:
+        if not isinstance(mentry, dict):
+            continue
+        mkeys = set()
+        for field in ('model_id', 'id', 'name', 'label'):
+            val = mentry.get(field)
+            if val:
+                norm = str(val).strip().lower()
+                mkeys.add(norm)
+                if norm.startswith('model/'):
+                    mkeys.add(norm[len('model/'):])
+        packs = mentry.get('packs') if isinstance(mentry.get('packs'), list) else []
+        for p in packs:
+            if isinstance(p, dict):
+                for field in ('pack_id', 'id', 'label'):
+                    val = p.get(field)
+                    if val:
+                        mkeys.add(str(val).strip().lower())
+        if not any(c in mkeys for c in candidates):
+            continue
+        sizes: list[float] = []
+        for p in packs:
+            if not isinstance(p, dict):
+                continue
+            sgb = _positive_float(p.get('size_gb'))
+            if sgb is None:
+                tb = _positive_float(p.get('total_bytes'))
+                if tb is not None:
+                    sgb = tb / (1024.0 ** 3)
+            if sgb is not None:
+                sizes.append(sgb)
+        if sizes:
+            # Prefer a pack matching any quant hint in candidates, else conservative max.
+            for p in packs:
+                if isinstance(p, dict) and p.get('quant') and str(p['quant']).strip().lower() in candidates:
+                    sgb = _positive_float(p.get('size_gb'))
+                    if sgb is not None:
+                        return sgb
+            return max(sizes)
     return None
 
 

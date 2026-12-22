@@ -1000,7 +1000,7 @@ def problems(ir, selection, catalog=None):
                                 found.append(
                                     'steps: matrix_wave=true terminal deliver step must depend on the combine_cdr merge step'
                                 )
-                        if not priority:
+                        if not ir.get('priority'):
                             integrate_ids = {s.get('id') for s in integrate_steps if isinstance(s.get('id'), str)}
                             chained = [
                                 s.get('id') for s in integrate_steps

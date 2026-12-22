@@ -374,6 +374,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
             'max_deliveries': 8,
             'matrix_wave': True,
         },
+        'candidates': [],
         'cc_resolution': {'selection_mode': 'decoupled', 'resolved': [], 'part_to_capsule': {}},
         'merge_options': ['M1', 'M2'],
         'risks': [],
@@ -427,10 +428,24 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
     assert errs_good == [], errs_good
 
 
-def test_direct_combine_cdr_requires_explicit_target_profile(tmp_path):
-    """Track C: scheduler_direct.try_direct_combine_cdr must fail closed when target_profile is missing."""
+def test_direct_combine_cdr_does_not_default_to_hardcoded_bluezone_sm89(tmp_path):
+    """Track C: scheduler_direct.try_direct_combine_cdr resolves target_profile from constraints/task without hardcoding bluezone-sm89."""
     from jiuwenswarm.factory import scheduler_direct
 
     node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
-    with pytest.raises(ValueError, match='target_profile is required'):
-        scheduler_direct.try_direct_combine_cdr(host=None, task_id='t-missing-target', node=node, wave_dir=tmp_path)
+    res = scheduler_direct.try_direct_combine_cdr(
+        host=None,
+        task_id='t-neutral-target',
+        node=node,
+        wave_dir=tmp_path,
+        selection_options={'target_profile': 'custom-h200-node'},
+    )
+    assert res is not None and res['cdr_report']['target_profile'] == 'custom-h200-node'
+
+    res_default = scheduler_direct.try_direct_combine_cdr(
+        host=None,
+        task_id='t-default-target',
+        node=node,
+        wave_dir=tmp_path / 'default',
+    )
+    assert res_default is not None and res_default['cdr_report']['target_profile'] == 'default'

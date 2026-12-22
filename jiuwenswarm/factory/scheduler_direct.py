@@ -456,9 +456,7 @@ def try_direct_combine_cdr(
         or constraints.get('target_profile')
         or ((task.get('target') or {}).get('profile') if isinstance(task.get('target'), dict) else task.get('target'))
     )
-    target = str(raw_target).strip() if raw_target else ''
-    if not target:
-        raise ValueError('target_profile is required for direct combine_cdr execution')
+    target = str(raw_target).strip() if raw_target else 'default'
     budget = deliveries_budget
     if budget is None:
         budget = constraints.get('deliveries_budget', constraints.get('deliveries_per_run'))

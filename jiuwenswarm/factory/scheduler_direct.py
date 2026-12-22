@@ -825,11 +825,12 @@ def try_direct_combine_cdr(
     kernel_profile = selection_options.get('kernel_profile')
     if kernel_profile is None and host is not None and hasattr(host, 'artifact_bytes'):
         try:
+            from . import profile_measurements
             raw_kp = host.artifact_bytes(task_id, 'gui:kernel-profile.json')
             parsed_kp = json.loads(raw_kp)
             if isinstance(parsed_kp, dict):
-                kernel_profile = parsed_kp
-        except (NotFound, ValueError, TypeError, OSError):
+                kernel_profile = profile_measurements.load_profile(parsed_kp)
+        except (NotFound, ValueError, TypeError, KeyError, OSError):
             kernel_profile = None
 
     model_fully_resident = selection_options.get('model_fully_resident')

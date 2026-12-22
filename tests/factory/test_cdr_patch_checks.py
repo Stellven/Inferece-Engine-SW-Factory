@@ -184,9 +184,19 @@ def test_try_direct_combine_cdr_hydrates_live_context_and_records_predictor_cont
         )
         kp = {
             'schema': 'factory.kernel-profile/1',
+            'profiler_tier': 'tier3a_nsys',
             'bottleneck_class': 'memory_bw',
-            'achieved_bw_gb_s': 650.0,
-            'top_kernels': [{'name': 'ggml_cuda_mmvq', 'pct_of_decode': 52.0}],
+            'provenance': {'target_profile': 'bluezone-sm89', 'decode_window_us': 1000.0},
+            'recommended_cc_targets': [],
+            'top_kernels': [
+                {
+                    'name': 'ggml_cuda_mmvq',
+                    'op_type': 'MUL_MAT',
+                    'calls_per_tok': 1.0,
+                    'total_us': 520.0,
+                    'pct_of_decode': 52.0,
+                },
+            ],
         }
         kp_path = tmp_path / 'kp.json'
         kp_path.write_text(json.dumps(kp), encoding='utf-8')

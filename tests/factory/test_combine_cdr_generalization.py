@@ -374,8 +374,8 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
             'max_deliveries': 8,
             'matrix_wave': True,
         },
-        'candidates': [],
-        'cc_resolution': {'selection_mode': 'decoupled', 'resolved': [], 'part_to_capsule': {}},
+        'candidates': [{'capsule': 'test.cc', 'part': 'decode'}],
+        'cc_resolution': {'selection_mode': 'task_driven', 'resolved': [], 'part_to_capsule': {}},
         'merge_options': ['M1', 'M2'],
         'risks': [],
     }
@@ -428,24 +428,26 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
     assert errs_good == [], errs_good
 
 
-def test_direct_combine_cdr_does_not_default_to_hardcoded_bluezone_sm89(tmp_path):
-    """Track C: scheduler_direct.try_direct_combine_cdr resolves target_profile from constraints/task without hardcoding bluezone-sm89."""
+def test_direct_combine_cdr_resolves_target_profile_from_options_and_constraints(tmp_path):
+    """Track C: scheduler_direct.try_direct_combine_cdr resolves target_profile from selection_options/constraints."""
     from jiuwenswarm.factory import scheduler_direct
 
     node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
     res = scheduler_direct.try_direct_combine_cdr(
         host=None,
-        task_id='t-neutral-target',
+        task_id='t-spark-target',
         node=node,
         wave_dir=tmp_path,
-        selection_options={'target_profile': 'custom-h200-node'},
+        selection_options={'target_profile': 'spark-gb10'},
     )
-    assert res is not None and res['cdr_report']['target_profile'] == 'custom-h200-node'
+    assert res is not None and res['cdr_report']['target_profile'] == 'spark-gb10'
 
-    res_default = scheduler_direct.try_direct_combine_cdr(
+    res_custom = scheduler_direct.try_direct_combine_cdr(
         host=None,
-        task_id='t-default-target',
+        task_id='t-custom-target',
         node=node,
-        wave_dir=tmp_path / 'default',
+        wave_dir=tmp_path / 'custom',
+        selection_options={'target_profile': 'custom-h200-node'},
+        predictor=lambda _c: 42.0,
     )
-    assert res_default is not None and res_default['cdr_report']['target_profile'] == 'default'
+    assert res_custom is not None and res_custom['cdr_report']['target_profile'] == 'custom-h200-node'

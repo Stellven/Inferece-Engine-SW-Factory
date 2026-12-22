@@ -110,15 +110,17 @@ def _object(path):
 
 
 def runtime_launch(runtime):
+    from . import bluezone_screen, scheduler_direct
     from .capability_capsules.speculative_decode_suite.run import configuration
 
-    if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'speculation'}:
+    if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'env', 'speculation'}:
         raise ValueError('Invalid Bluezone runtime settings')
-    switches = runtime.get('switches', {})
-    if (not isinstance(switches, dict) or switches.keys() - RUNTIME_SWITCHES
-            or any(type(value) is not bool for value in switches.values())):
-        raise ValueError('Bluezone runtime switches must be allowlisted booleans')
-    env = {name: str(int(enabled)) for name, enabled in switches.items()}
+    _, env = bluezone_screen.launch(
+        {key: runtime[key] for key in ('switches', 'env') if key in runtime},
+    )
+    for key in env:
+        if any(tok in key for tok in scheduler_direct._OPT_OUT_OR_DEBUG_TOKENS):
+            raise ValueError(f'Disallowed Bluezone opt-out or debug runtime environment variable: {key}')
     if 'speculation' not in runtime:
         return [], env
     spec = runtime['speculation']
@@ -126,7 +128,11 @@ def runtime_launch(runtime):
             or 'batch' not in spec or spec.get('mode') not in ('ngram-mod', 'ngram-cache', 'ngram-simple', 'ngram-map-k')):
         raise ValueError('Bluezone allows bounded self-speculation through the ngram modes')
     selected = configuration(**spec)
-    return selected['argv'], dict(env, **selected['env'])
+    for key, value in selected['env'].items():
+        if key in env and env[key] != value:
+            raise ValueError('Conflicting Bluezone speculation environment')
+        env[key] = value
+    return selected['argv'], env
 
 
 def _build_pin(source, binary, evidence):

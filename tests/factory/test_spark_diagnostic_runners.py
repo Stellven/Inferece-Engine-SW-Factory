@@ -172,6 +172,33 @@ def test_variance_excludes_warmup_and_reports_samples_median_and_range(monkeypat
         assert row["sample_count"] == 5 and max(row["samples"]) < 1000
 
 
+def test_variance_uses_recorded_timing_precision_and_accepts_legacy_rounding(monkeypatch):
+    from jiuwenswarm.factory.lab_observed_report import _check_probe
+
+    timings = [0.100049, 0.200049, 0.300049]
+    request = Mock(side_effect=[
+        dict(decode_tps=95.5, client_ttft_ms=None, server_prompt_eval_ms=t, total_request_duration_ms=t + 1)
+        for t in [999.0, *timings]
+    ])
+    monkeypatch.setattr(adapter, "_run_completion_request", request)
+    test = {"id": "repeat_variance", "params": {"repeats": 3}}
+    result = _run_preset(test["id"], params=test["params"])
+    metric = result["metrics"]["server_prompt_eval_cv_pct"]
+    assert metric["samples"] == [0.1, 0.2, 0.3]
+    assert metric["value"] == 50.0
+    _check_probe(test, result, {})
+
+    # Older workers summarized raw timings before rounding the stored runs.
+    legacy = adapter._summarize_samples(timings)
+    assert legacy["cv_pct"] == 49.9878
+    result["stats"]["server_prompt_eval_ms"] = legacy
+    metric["value"] = legacy["cv_pct"]
+    _check_probe(test, result, {})
+    metric["value"] = legacy["cv_pct"] = 49.0
+    with pytest.raises(ValueError, match="variance"):
+        _check_probe(test, result, {})
+
+
 def test_failed_warmup_skips_repeats_without_losing_baseline_or_other_probe(monkeypatch, streaming_sample):
     baseline = {
         **streaming_sample,

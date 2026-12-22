@@ -644,19 +644,11 @@ def _run_server_diagnostics(
                 diag_n_predict = params.get("n_predict", 32)
                 prompt = params.get("prompt") or prompts[0]
                 runs = []
-                decodes, client_ttfts, server_prompts, totals = [], [], [], []
                 # A baseline request may use a different prompt or output budget.
                 request = partial(_run_completion_request, port, prompt, diag_n_predict, stream=stream, timeout=120.0)
                 request()  # Warm up once under the measurement settings.
                 for idx in range(repeats):
                     sample = request()
-                    if sample["decode_tps"] is not None:
-                        decodes.append(sample["decode_tps"])
-                    if sample["client_ttft_ms"] is not None:
-                        client_ttfts.append(sample["client_ttft_ms"])
-                    if sample["server_prompt_eval_ms"] is not None:
-                        server_prompts.append(sample["server_prompt_eval_ms"])
-                    totals.append(sample["total_request_duration_ms"])
                     runs.append({
                         "repeat": idx,
                         "decode_tps": sample["decode_tps"],
@@ -664,10 +656,14 @@ def _run_server_diagnostics(
                         "server_prompt_eval_ms": round(sample["server_prompt_eval_ms"], 4) if sample["server_prompt_eval_ms"] is not None else None,
                         "total_request_duration_ms": round(sample["total_request_duration_ms"], 4),
                     })
-                dec_stats = _summarize_samples(decodes)
-                c_ttft_stats = _summarize_samples(client_ttfts)
-                s_prompt_stats = _summarize_samples(server_prompts)
-                tot_stats = _summarize_samples(totals)
+                # Summarize the stored observations so the Manager can reproduce every CV.
+                def summary(key):
+                    return _summarize_samples([run[key] for run in runs if run[key] is not None])
+
+                dec_stats = summary("decode_tps")
+                c_ttft_stats = summary("client_ttft_ms")
+                s_prompt_stats = summary("server_prompt_eval_ms")
+                tot_stats = summary("total_request_duration_ms")
                 metrics = {}
                 if dec_stats["cv_pct"] is not None:
                     metrics["decode_rate_cv_pct"] = {

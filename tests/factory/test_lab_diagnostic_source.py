@@ -198,6 +198,8 @@ def _post_report(manager, record, agent, result, files):
     ("repeat_variance", "completed", "repeats", 0),
     ("repeat_variance", "completed", "row_sample", 0),
     ("repeat_variance", "completed", "run_sample", 0),
+    ("repeat_variance", "completed", "forged_decode_cv", 0),
+    ("repeat_variance", "completed", "forged_timing_cv", 0),
     ("long_context_probe", "completed", None, 5),
     ("long_context_probe", "completed", "status_only", 0),
     ("prefill_sweep", "completed", None, 4),
@@ -242,6 +244,19 @@ def test_linked_evidence_at_worker_collection_and_rebuild(lab, tmp_path, monkeyp
             diagnostic["params"]["repeats"] += 1
         elif change == "run_sample":
             diagnostic["runs"][0]["server_prompt_eval_ms"] += 1
+        elif change in ("forged_decode_cv", "forged_timing_cv"):
+            # All three summaries agree, but the recorded repeats do not support the value.
+            if change == "forged_decode_cv":
+                name, series = "decode_rate_cv_pct", "decode_tokens_per_second"
+                assert diagnostic["metrics"][name]["value"] == 0.0
+            else:
+                name, series = "server_prompt_eval_cv_pct", "server_prompt_eval_ms"
+                assert diagnostic["metrics"][name]["value"] == 50.0
+            diagnostic["metrics"][name]["value"] = diagnostic["stats"][series]["cv_pct"] = 42.0
+            rows = json.loads(files["measurement-record.json"].read_text())
+            row = next(r for r in rows["measurements"] if r["original_metric"] == name)
+            row["value"] = 42.0
+            files["measurement-record.json"].write_text(json.dumps(rows))
         elif change == "not_run":
             diagnostic["status"] = "not_run"
         files["diagnostics.json"].write_text(json.dumps(evidence))

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import statistics
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -360,6 +361,34 @@ _VARIANCE_SERIES = {
 }
 
 
+def _matches_repeat_cv(values, claimed, *, timing):
+    """Recompute sample CV using the worker's retained precision and rounding."""
+    if (len(values) < 2 or type(claimed) not in (float, int) or not math.isfinite(claimed)
+            or claimed < 0 or claimed != round(claimed, 4)
+            or any(type(x) not in (float, int) or not math.isfinite(x) or x < 0 for x in values)):
+        return False
+    mean = statistics.mean(values)
+    if mean <= 0:
+        return False
+    stdev = statistics.stdev(values)
+    if claimed == round(stdev / mean * 100.0, 4):
+        return True
+    if not timing:
+        return False
+
+    # Older workers rounded each timing to 4 decimals *after* computing its CV.
+    # The mean can shift by half a unit. Centering cannot increase the L2
+    # error, so the sample deviation can shift by at most sqrt(n/(n-1)) units.
+    half_unit = 0.00005
+    n = len(values)
+    delta = half_unit * math.sqrt(n / (n - 1))
+    low = max(0.0, stdev - delta) / (mean + half_unit) * 100
+    high = 100 * math.sqrt(n)  # maximum possible CV for nonnegative samples
+    if mean > half_unit:
+        high = min(high, (stdev + delta) / (mean - half_unit) * 100)
+    return round(low, 4) <= claimed <= round(high, 4)
+
+
 def _check_probe(test, result, loop):
     """Check the worker's effective settings and the samples behind each claimed metric."""
     probe, params = test['id'], test.get('params', {})
@@ -424,8 +453,11 @@ def _check_probe(test, result, loop):
         else:
             series, key = _VARIANCE_SERIES[name]
             stats = result['stats'][series]
-            samples = [round(run[key], 4) for run in runs if run[key] is not None]
-            if (metric['aggregation'] != 'cv_pct' or len(samples) < 2
+            values = [run[key] for run in runs if run[key] is not None]
+            if not _matches_repeat_cv(values, metric['value'], timing=key.endswith('_ms')):
+                raise ValueError('variance coefficient differs from its measured repeats')
+            samples = [round(float(x), 4) for x in values]
+            if (metric['aggregation'] != 'cv_pct'
                     or not _same(samples, metric['samples']) or not _same(samples, stats['samples'])
                     or not _same(stats['count'], len(samples)) or not _same(stats['cv_pct'], metric['value'])):
                 raise ValueError('variance metric differs from its measured repeats')

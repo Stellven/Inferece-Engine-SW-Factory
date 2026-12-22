@@ -115,3 +115,24 @@ the same CPU engine and synthetic model. Linked requests
 `labreq-7fbc48229fcd5fb1483fbbee` and `labreq-e04d788f7992fdf7794ad22a`
 retained the three timings and five measured runs. GitHub CI on the
 updated branch and a real agent wave through Bluezone still need verification.
+
+## Repeat variance verification on 2026-12-22
+
+On PR #439 at `48abcc33e` with the local changes, the worker computes
+timing summaries from the stored runs. Collection and index rebuild now
+recalculate the sample coefficient of variation from the runs. They reject
+a 42% claim for three identical decode rates even when the metric, stats
+and measurement record agree. A timing-only rounding bound preserves
+reports from older workers that rounded timings after computing the CV.
+
+On Linux with Python 3.12, the focused command below passed 62 tests.
+Both V4 local CPU cases passed with the synthetic model, once with
+notifications disabled and once with the local webhook fixture enabled.
+
+```bash
+python -m pytest tests/factory/test_{lab_diagnostic_source,spark_diagnostic_runners}.py
+```
+
+The Factory CI test selection also passed 536 tests on M2 `1071f242d`
+with #520 at `458116562` and the local #531 changes. The Bluezone GPU
+wave and GitHub CI on the updated branch remain unverified.

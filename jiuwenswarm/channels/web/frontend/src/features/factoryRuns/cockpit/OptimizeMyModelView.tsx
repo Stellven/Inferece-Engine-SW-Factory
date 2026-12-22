@@ -15,6 +15,7 @@ import {
 import {
   cockpitApi,
   type CockpitModelCatalogPayload,
+  type CockpitModelEntry,
   type ContinuousRunCampaign,
   type ModelProvidersSnapshot,
 } from './cockpitApi';
@@ -54,6 +55,36 @@ const QUICK_PROMPTS = [
   'Run a deep optimization on Granite for maximum throughput',
 ];
 
+export function resolvePlanForTargetSwitch(
+  prev: SimpleOptimizationPlan,
+  models: CockpitModelEntry[],
+  nextTarget: HardwareProfileId,
+  goalManuallyEdited = false,
+  targetLabel?: string,
+): SimpleOptimizationPlan {
+  const nextDefault = defaultSimplePlan(models, nextTarget);
+  const currentEntry = models.find((m) => m.model_id === prev.modelId);
+  const isCurrentCompatible = Boolean(
+    currentEntry &&
+      (currentEntry.compatible_targets.length === 0 || currentEntry.compatible_targets.includes(nextTarget)),
+  );
+  const modelId = isCurrentCompatible ? prev.modelId : nextDefault.modelId;
+  const modelLabel = isCurrentCompatible ? (currentEntry?.label ?? prev.modelLabel) : nextDefault.modelLabel;
+  const hwLabel = targetLabel || SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === nextTarget)?.shortLabel || nextTarget;
+  const goal = goalManuallyEdited
+    ? prev.goal
+    : isCurrentCompatible
+      ? `Speed up ${modelLabel} on ${hwLabel} while keeping exact output accuracy.`
+      : nextDefault.goal;
+  return {
+    ...prev,
+    targetProfile: nextTarget,
+    modelId,
+    modelLabel,
+    goal,
+  };
+}
+
 export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
@@ -76,6 +107,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
 
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
+  const [goalManuallyEdited, setGoalManuallyEdited] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [startFromBest, setStartFromBest] = useState(true);
@@ -225,14 +257,13 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   );
 
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
-    const nextDefault = defaultSimplePlan(catalog?.models ?? [], nextTarget);
-    setPlan((prev) => ({
-      ...prev,
-      targetProfile: nextTarget,
-      modelId: nextDefault.modelId,
-      modelLabel: nextDefault.modelLabel,
-      goal: nextDefault.goal,
-    }));
+    const nextHwLabel =
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.short_name ||
+      (catalog?.targets ?? []).find((t) => t.target_profile === nextTarget)?.label ||
+      undefined;
+    setPlan((prev) =>
+      resolvePlanForTargetSwitch(prev, catalog?.models ?? [], nextTarget, goalManuallyEdited, nextHwLabel),
+    );
     setLaunchError(null);
   };
 
@@ -898,7 +929,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
               <textarea
                 rows={2}
                 value={plan.goal}
-                onChange={(e) => setPlan((prev) => ({ ...prev, goal: e.target.value }))}
+                onChange={(e) => {
+                  setGoalManuallyEdited(true);
+                  setPlan((prev) => ({ ...prev, goal: e.target.value }));
+                }}
                 data-testid="optimize-goal-input"
                 style={{
                   padding: '9px 11px',
@@ -917,7 +951,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                 <button
                   key={q}
                   type="button"
-                  onClick={() => setPlan((prev) => ({ ...prev, goal: q }))}
+                  onClick={() => {
+                    setGoalManuallyEdited(true);
+                    setPlan((prev) => ({ ...prev, goal: q }));
+                  }}
                   style={{
                     border: '1px solid #e2e8f0',
                     background: '#f8fafc',

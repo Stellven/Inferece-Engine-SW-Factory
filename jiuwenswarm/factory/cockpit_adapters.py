@@ -4569,6 +4569,40 @@ class ContinuousRunController:
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
+
+        raw_dim_schedule = payload.get('dimension_schedule')
+        dimension_schedule: list[Any] | None = None
+        if raw_dim_schedule is not None:
+            if not isinstance(raw_dim_schedule, (list, tuple)) or len(raw_dim_schedule) == 0:
+                raise ValueError('dimension_schedule must be a non-empty list of shapes')
+            parsed_dims: list[Any] = []
+            for entry in raw_dim_schedule:
+                if isinstance(entry, str):
+                    s = entry.strip()
+                    if not s:
+                        raise ValueError('dimension_schedule entries must be non-empty')
+                    parsed_dims.append(s)
+                elif isinstance(entry, dict) and entry:
+                    parsed_dims.append(dict(entry))
+                else:
+                    raise ValueError('dimension_schedule entries must be shape strings or objects')
+            dimension_schedule = parsed_dims
+
+        raw_deliv_schedule = payload.get('deliveries_schedule')
+        deliveries_schedule: list[int] | None = None
+        if raw_deliv_schedule is not None:
+            if not isinstance(raw_deliv_schedule, (list, tuple)) or len(raw_deliv_schedule) == 0:
+                raise ValueError('deliveries_schedule must be a non-empty list of integers')
+            parsed_delivs: list[int] = []
+            for entry in raw_deliv_schedule:
+                if isinstance(entry, bool) or isinstance(entry, float):
+                    raise ValueError('deliveries_schedule entries must be integers')
+                try:
+                    val = int(entry)
+                except (TypeError, ValueError):
+                    raise ValueError('deliveries_schedule entries must be integers') from None
+                parsed_delivs.append(max(1, min(128, val)))
+            deliveries_schedule = parsed_delivs
         from .kernel_profile import policy
         profile_options = {key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
                            if key in payload}
@@ -4618,18 +4652,26 @@ class ContinuousRunController:
             from .release_gate.contract import SHAPE, GateError, campaign_id as release_id, validate_submission
             validate_submission(payload)
             dimension_shape = dict(SHAPE)
+            dimension_schedule = None
+            deliveries_schedule = None
             if self.release_campaigns is None:
                 raise GateError('pending', 'release_cockpit_unconfigured')
             campaign_id = release_id(release_gate['m2_sha'])
         iterations: list[dict[str, Any]] = []
         for idx in range(1, iterations_k + 1):
             pw = initial_parent if idx == 1 else ('latest' if carry_over_best else initial_parent)
+            iter_dim = (dimension_schedule[min(idx - 1, len(dimension_schedule) - 1)]
+                        if dimension_schedule else dimension_shape)
+            iter_deliv = (deliveries_schedule[min(idx - 1, len(deliveries_schedule) - 1)]
+                          if deliveries_schedule else deliveries_per_run)
             iterations.append({
                 'iteration': idx,
                 'status': 'pending',
                 'parent_winner': pw,
                 'resolved_parent_winner': initial_parent if idx == 1 else None,
-                'deliveries_budget': deliveries_per_run,
+                'dimension_shape': iter_dim,
+                'deliveries_per_run': iter_deliv,
+                'deliveries_budget': iter_deliv,
                 'intent_id': None,
                 'best_candidate_id': None,
                 'best_decode_tok_s': None,
@@ -4645,9 +4687,11 @@ class ContinuousRunController:
             'prompt': prompt,
             'target_profile': target_profile,
             'dimension_shape': dimension_shape,
+            **({'dimension_schedule': dimension_schedule} if dimension_schedule else {}),
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
-            'total_deliveries_budget': iterations_k * deliveries_per_run,
+            **({'deliveries_schedule': deliveries_schedule} if deliveries_schedule else {}),
+            'total_deliveries_budget': sum(it['deliveries_budget'] for it in iterations),
             **({'weight_quant': weight_quant} if weight_quant else {}),
             **({'kv_cache': kv_cache} if kv_cache else {}),
             **({'model_id': model_id} if model_id else {}),
@@ -4795,6 +4839,15 @@ class ContinuousRunController:
 
                 it = camp['iterations'][idx - 1]
                 resuming = it['status'] == 'awaiting_lifecycle'
+                dim_schedule = camp.get('dimension_schedule')
+                deliv_schedule = camp.get('deliveries_schedule')
+                iter_dim = (dim_schedule[min(idx - 1, len(dim_schedule) - 1)]
+                            if dim_schedule else camp['dimension_shape'])
+                iter_deliv = (deliv_schedule[min(idx - 1, len(deliv_schedule) - 1)]
+                              if deliv_schedule else camp['deliveries_per_run'])
+                it['dimension_shape'] = iter_dim
+                it['deliveries_per_run'] = iter_deliv
+                it['deliveries_budget'] = iter_deliv
                 parent_token = camp['initial_parent_winner'] if idx == 1 else ('latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 resolved_parent = camp['initial_parent_winner'] if idx == 1 else (latest_winner or 'latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 it['status'] = 'running'
@@ -4820,8 +4873,8 @@ class ContinuousRunController:
                     'iterations_k': camp['iterations_k'],
                     'prompt': camp['prompt'],
                     'target_profile': camp['target_profile'],
-                    'dimension_shape': camp['dimension_shape'],
-                    'deliveries_per_run': camp['deliveries_per_run'],
+                    'dimension_shape': iter_dim,
+                    'deliveries_per_run': iter_deliv,
                     **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
                     **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
                     **({'model_id': camp['model_id']} if camp.get('model_id') else {}),

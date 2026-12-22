@@ -1213,3 +1213,119 @@ test('issue #510 (T4): simple results require explicit parity+stage1 proof and n
   const noSuffixCollision = extractBestSimpleResult(crossModelSnap, 'bluezone-sm89', ['model/qwen3-8b', 'Qwen3-8B']);
   assert.equal(noSuffixCollision, null);
 });
+
+test('OptimizeMyModelView preserves compatible model_id and custom edited goal when switching Target Machine', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, rmSync } = await import('node:fs');
+  const { join, resolve } = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+
+  const cacheDir = resolve('node_modules/.cache/cockpit-day5');
+  mkdirSync(cacheDir, { recursive: true });
+  const outfile = join(cacheDir, 'OptimizeMyModelView.test.mjs');
+  try {
+    execFileSync(
+      process.platform === 'win32' ? 'npx.cmd' : 'npx',
+      [
+        'esbuild',
+        'src/features/factoryRuns/cockpit/OptimizeMyModelView.tsx',
+        '--bundle',
+        '--packages=external',
+        '--platform=node',
+        '--format=esm',
+        '--loader:.css=empty',
+        '--define:import.meta.env.VITE_API_BASE=undefined',
+        `--outfile=${outfile}`,
+      ],
+      { stdio: 'pipe', shell: process.platform === 'win32' },
+    );
+    const { resolvePlanForTargetSwitch } = await import(pathToFileURL(outfile).href);
+    const models = [
+      {
+        model_id: 'model/granite-4.0-h-tiny',
+        label: 'IBM Granite-4.0-H-Tiny',
+        architecture: 'hybrid-moe',
+        source: 'pack_catalog',
+        compatible_targets: ['bluezone-sm89', 'spark-gb10'],
+        packs: [],
+      },
+      {
+        model_id: 'model/lfm2.5-24b-a2b',
+        label: 'LFM2.5-24B-A2B',
+        architecture: 'hybrid-moe',
+        source: 'pack_catalog',
+        compatible_targets: ['bluezone-sm89', 'spark-gb10'],
+        packs: [],
+      },
+      {
+        model_id: 'model/universal-custom',
+        label: 'Universal Custom',
+        architecture: 'dense',
+        source: 'local_gguf',
+        compatible_targets: [],
+        packs: [],
+      },
+      {
+        model_id: 'model/bluezone-only',
+        label: 'Bluezone Only Model',
+        architecture: 'dense',
+        source: 'local_gguf',
+        compatible_targets: ['bluezone-sm89'],
+        packs: [],
+      },
+    ];
+
+    // 1. Compatible model stays selected when switching target machine
+    const selectedLfm = {
+      targetProfile: 'bluezone-sm89',
+      modelId: 'model/lfm2.5-24b-a2b',
+      modelLabel: 'LFM2.5-24B-A2B',
+      goal: 'Speed up LFM2.5-24B-A2B on Bluezone 2x RTX 4080 SUPER while keeping exact output accuracy.',
+      preserveParity: true,
+      budgetId: 'quick',
+    };
+    const switchedCompatible = resolvePlanForTargetSwitch(selectedLfm, models, 'spark-gb10', false);
+    assert.equal(switchedCompatible.targetProfile, 'spark-gb10');
+    assert.equal(switchedCompatible.modelId, 'model/lfm2.5-24b-a2b');
+    assert.equal(switchedCompatible.modelLabel, 'LFM2.5-24B-A2B');
+    assert.match(switchedCompatible.goal, /DGX Spark GB10/);
+
+    // 2. Model with empty compatible_targets is treated as compatible and preserved
+    const selectedUniversal = {
+      ...selectedLfm,
+      modelId: 'model/universal-custom',
+      modelLabel: 'Universal Custom',
+    };
+    const switchedUniversal = resolvePlanForTargetSwitch(selectedUniversal, models, 'spark-gb10', false);
+    assert.equal(switchedUniversal.modelId, 'model/universal-custom');
+    assert.equal(switchedUniversal.modelLabel, 'Universal Custom');
+
+    // 3. Manually edited goal text is preserved across target switch
+    const customGoal = 'Keep decode latency under 8ms with zero parity regressions';
+    const switchedCustomGoal = resolvePlanForTargetSwitch(
+      { ...selectedLfm, goal: customGoal },
+      models,
+      'spark-gb10',
+      true,
+    );
+    assert.equal(switchedCustomGoal.modelId, 'model/lfm2.5-24b-a2b');
+    assert.equal(switchedCustomGoal.goal, customGoal);
+
+    // 4. Incompatible model falls back to the first compatible model for the new target
+    const selectedBzOnly = {
+      ...selectedLfm,
+      modelId: 'model/bluezone-only',
+      modelLabel: 'Bluezone Only Model',
+    };
+    const switchedIncompatible = resolvePlanForTargetSwitch(selectedBzOnly, models, 'spark-gb10', false);
+    assert.notEqual(switchedIncompatible.modelId, 'model/bluezone-only');
+    assert.equal(switchedIncompatible.targetProfile, 'spark-gb10');
+    assert.ok(
+      models
+        .find((m) => m.model_id === switchedIncompatible.modelId)
+        .compatible_targets.includes('spark-gb10'),
+    );
+  } finally {
+    rmSync(outfile, { force: true });
+  }
+});

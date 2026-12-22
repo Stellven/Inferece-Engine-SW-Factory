@@ -123,8 +123,7 @@ def _archived_source_identity(host, task_id, measurement):
     import hashlib
     import os
     import subprocess
-    import re
-import tempfile
+    import tempfile
 
     checkout, base, digest = (measurement.get(key) for key in ('checkout', 'head', 'diff_sha256'))
     if not (checkout and base and digest and measurement.get('key')):

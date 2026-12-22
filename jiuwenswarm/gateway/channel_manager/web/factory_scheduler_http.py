@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import re
 import sqlite3
+import statistics
 from pathlib import Path
 import time
 from typing import Any
@@ -102,6 +105,690 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding='utf-8'))
     except ValueError:
         return None
+
+
+_PHASE_RE = re.compile(r'(?:^|[^a-z0-9])(cold|warm)(?=$|[^a-z0-9])', re.IGNORECASE)
+_SUPPORTED_STATISTICS = frozenset({'median', 'mean', 'min', 'max', 'single', 'ratio'})
+
+
+def _clean_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else None
+    return None
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _number_error(value: Any) -> str:
+    if isinstance(value, bool):
+        return 'boolean'
+    if isinstance(value, (int, float)):
+        return 'non_finite'
+    return 'non_numeric'
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return 'NaN'
+        return 'Infinity' if value > 0 else '-Infinity'
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _condition_phase(request: str, test_id: str) -> str | None:
+    for raw in (request, test_id):
+        if raw:
+            match = _PHASE_RE.search(raw)
+            if match:
+                return match.group(1).lower()
+    return None
+
+
+def _condition_of(request: str, test_id: str) -> str:
+    phase = _condition_phase(request, test_id)
+    return phase if phase is not None else test_id
+
+
+def _load_contract_metadata(
+    store: Any,
+    folder: Path,
+    tid: str,
+    package_id: str | None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    candidates: list[dict[str, Any]] = []
+    handoff_contract = _read_json(folder / 'planner_handoff' / 'contract.json')
+    if isinstance(handoff_contract, dict):
+        candidates.append(handoff_contract)
+    if package_id:
+        try:
+            pkg = json.loads(store.artifact_bytes(tid, f'lab-package:{package_id}').decode('utf-8'))
+            doc = (pkg.get('contract') or {}).get('document') if isinstance(pkg, dict) else None
+            if isinstance(doc, dict):
+                candidates.append(doc)
+        except Exception:  # noqa: BLE001
+            pass
+
+    ref_arm: dict[str, Any] = {'arm': None, 'source': 'none'}
+    metric_specs: dict[str, dict[str, Any]] = {}
+    for doc in candidates:
+        if ref_arm['arm'] is None:
+            comp = doc.get('comparison') if isinstance(doc.get('comparison'), dict) else {}
+            comp_ref = _clean_str(comp.get('reference')) or _clean_str(comp.get('base')) or _clean_str(comp.get('baseline'))
+            corr_ref = _clean_str(((doc.get('correctness') or {}).get('reference') or {}).get('arm')) if isinstance(doc.get('correctness'), dict) else None
+            arms = doc.get('arms') if isinstance(doc.get('arms'), list) else []
+            base_arm = next((_clean_str(a.get('id')) for a in arms if isinstance(a, dict) and a.get('role') == 'baseline' and _clean_str(a.get('id'))), None)
+            if comp_ref:
+                ref_arm = {'arm': comp_ref, 'source': 'contract comparison'}
+            elif corr_ref:
+                ref_arm = {'arm': corr_ref, 'source': 'contract correctness reference'}
+            elif base_arm:
+                ref_arm = {'arm': base_arm, 'source': 'contract arm with role baseline'}
+
+        measurement = doc.get('measurement') if isinstance(doc.get('measurement'), dict) else {}
+        primary = _clean_str(measurement.get('primary'))
+        raw_metrics = measurement.get('metrics') if isinstance(measurement.get('metrics'), dict) else {}
+        for mid, spec in raw_metrics.items():
+            if not isinstance(mid, str) or not mid.strip() or not isinstance(spec, dict):
+                continue
+            if mid in metric_specs:
+                continue
+            better = spec.get('better') if spec.get('better') in ('lower', 'higher') else None
+            metric_specs[mid] = {
+                'unit': _clean_str(spec.get('unit')),
+                'better': better,
+                'primary': mid == primary,
+            }
+    return ref_arm, metric_specs
+
+
+def _resolve_wave_links(
+    store: Any,
+    tid: str,
+    meta: dict[str, Any],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    links: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+
+    def _add_entry(raw: Any, source: str) -> None:
+        if not isinstance(raw, dict):
+            return
+        entry_sched = _clean_str(raw.get('scheduler_task_id'))
+        if entry_sched is not None and entry_sched != tid:
+            return
+        wave_tid = _clean_str(raw.get('wave_task_id')) or _clean_str(raw.get('bluezone_wave_task'))
+        if not wave_tid or wave_tid == tid:
+            return
+        rec = {
+            'wave_task_id': wave_tid,
+            'scheduler_task_id': tid,
+            'scheduler_run_id': _clean_str(raw.get('scheduler_run_id')) or _clean_str(raw.get('run_id')),
+            'batch_id': _clean_str(raw.get('batch_id')),
+            'attempt_id': _clean_str(raw.get('attempt_id')),
+            'plan_id': _clean_str(raw.get('plan_id')),
+            'intent_id': _clean_str(raw.get('intent_id')),
+            'contract_sha256': _clean_str(raw.get('contract_sha256')),
+            'package_id': _clean_str(raw.get('package_id')),
+            'request_id': _clean_str(raw.get('request_id')),
+            'source': source,
+        }
+        key = (rec['wave_task_id'], rec['scheduler_task_id'], rec['attempt_id'], rec['batch_id'], rec['package_id'], rec['request_id'])
+        if key not in seen:
+            seen.add(key)
+            links.append(rec)
+
+    def _ingest_container(container: dict[str, Any], source: str, *, check_task_id: bool) -> None:
+        owner_tid = _clean_str(container.get('scheduler_task_id'))
+        if check_task_id and owner_tid is None:
+            owner_tid = _clean_str(container.get('task_id'))
+        if owner_tid is not None and owner_tid != tid:
+            return
+        declared_ids = container.get('scheduler_task_ids')
+        if isinstance(declared_ids, list):
+            clean_ids = {_clean_str(item) for item in declared_ids}
+            clean_ids.discard(None)
+            if clean_ids and tid not in clean_ids:
+                return
+        for field in ('wave_task_links', 'bluezone_wave_links', 'scheduler_task_links'):
+            entries = container.get(field)
+            if isinstance(entries, list):
+                for entry in entries:
+                    _add_entry(entry, source)
+        single_wave = _clean_str(container.get('wave_task_id')) or _clean_str(container.get('bluezone_wave_task'))
+        if single_wave:
+            has_sched_scope = (
+                check_task_id
+                or owner_tid == tid
+                or (isinstance(declared_ids, list) and tid in {_clean_str(item) for item in declared_ids})
+            )
+            if has_sched_scope:
+                _add_entry({**container, 'wave_task_id': single_wave}, source)
+
+    if isinstance(meta, dict):
+        _ingest_container(meta, 'meta', check_task_id=True)
+
+    task_row = store._db.execute('SELECT constraints FROM tasks WHERE task_id=?', (tid,)).fetchone()
+    if task_row and task_row[0]:
+        try:
+            constraints = json.loads(task_row[0])
+            if isinstance(constraints, dict):
+                _ingest_container(constraints, 'task_constraints', check_task_id=True)
+        except ValueError:
+            pass
+
+    link_obs = store._db.execute(
+        "SELECT obs_id, \"values\" FROM observations WHERE task_id=? AND kind IN ('lab_dispatch', 'bluezone_wave_link', 'wave_link', 'lab_request') ORDER BY created DESC, rowid DESC",
+        (tid,),
+    ).fetchall()
+    for obs_id, raw_val in link_obs:
+        try:
+            val = json.loads(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(val, dict):
+            # A Bluezone dispatch receipt carries task_id=<wave_task_id>, so bind via scheduler_task_id/links.
+            _ingest_container(val, f'observation:{obs_id}', check_task_id=False)
+
+    linked_ids = list(dict.fromkeys(rec['wave_task_id'] for rec in links))
+    return linked_ids, links
+
+
+def _check_report_binding(
+    obs_task_id: str,
+    tid: str,
+    links: list[dict[str, Any]],
+    lval: dict[str, Any],
+    *,
+    expected_release: str | None,
+    expected_contract_sha: str | None,
+    expected_attempt: str | None,
+    expected_package: str | None,
+    expected_request: str | None,
+) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    declared_sched = _clean_str(lval.get('scheduler_task_id'))
+    if declared_sched is not None and declared_sched != tid:
+        reasons.append(f'scheduler_task_id mismatch: report={declared_sched}, expected={tid}')
+    declared_sched_ids = lval.get('scheduler_task_ids')
+    if isinstance(declared_sched_ids, list):
+        clean_ids = {_clean_str(item) for item in declared_sched_ids}
+        clean_ids.discard(None)
+        if clean_ids and tid not in clean_ids:
+            reasons.append(f'scheduler_task_ids excludes {tid}')
+    declared_links = lval.get('scheduler_task_links')
+    if isinstance(declared_links, list) and declared_links:
+        matched_link = any(
+            isinstance(item, dict)
+            and _clean_str(item.get('scheduler_task_id')) == tid
+            and (obs_task_id == tid or _clean_str(item.get('wave_task_id')) == obs_task_id)
+            for item in declared_links
+        )
+        if not matched_link:
+            reasons.append(f'scheduler_task_links does not bind ({obs_task_id}, {tid})')
+
+    matching_links = [item for item in links if item['wave_task_id'] == obs_task_id]
+    if obs_task_id != tid:
+        if not matching_links:
+            reasons.append(f'unlinked foreign task_id={obs_task_id}')
+        declared_wave = _clean_str(lval.get('wave_task_id'))
+        if declared_wave is not None and declared_wave != obs_task_id:
+            reasons.append(f'wave_task_id mismatch: report={declared_wave}, expected={obs_task_id}')
+
+    report_release = _clean_str(lval.get('release_digest'))
+    if expected_release is not None and report_release != expected_release:
+        reasons.append(f'release_digest mismatch: report={report_release}, expected={expected_release}')
+
+    report_contract_sha = _clean_str(lval.get('contract_sha256'))
+    if expected_contract_sha is not None and report_contract_sha is not None and report_contract_sha != expected_contract_sha:
+        reasons.append(f'contract_sha256 mismatch: report={report_contract_sha}, expected={expected_contract_sha}')
+
+    report_attempt = _clean_str(lval.get('attempt_id'))
+    if expected_attempt is not None and report_attempt != expected_attempt:
+        reasons.append(f'attempt_id mismatch: report={report_attempt}, expected={expected_attempt}')
+    elif obs_task_id != tid and matching_links:
+        link_attempts = {item['attempt_id'] for item in matching_links if item.get('attempt_id')}
+        if link_attempts and report_attempt not in link_attempts:
+            reasons.append(f'linked wave attempt_id mismatch: report={report_attempt}, expected={sorted(link_attempts)}')
+
+    report_pkg = _clean_str(lval.get('package_id'))
+    if expected_package is not None and report_pkg != expected_package:
+        reasons.append(f'package_id mismatch: report={report_pkg}, expected={expected_package}')
+    report_req = _clean_str(lval.get('request_id'))
+    if expected_request is not None and report_req != expected_request:
+        reasons.append(f'request_id mismatch: report={report_req}, expected={expected_request}')
+
+    return not reasons, reasons
+
+
+def _report_summary(obs_task_id: str, obs_id: str, created: Any, lval: dict[str, Any], *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    problems = [str(p) for p in (lval.get('problems') or [])] if isinstance(lval.get('problems'), list) else []
+    summary = {
+        'evidence_id': obs_id,
+        'task_id': obs_task_id,
+        'created': _json_safe(created),
+        'valid': lval.get('valid') is True,
+        'verdict': _clean_str(lval.get('verdict')),
+        'outcome': _clean_str(lval.get('outcome')),
+        'request_id': _clean_str(lval.get('request_id')),
+        'package_id': _clean_str(lval.get('package_id')),
+        'release_digest': _clean_str(lval.get('release_digest')),
+        'attempt_id': _clean_str(lval.get('attempt_id')),
+        'problems': problems,
+    }
+    if extra:
+        summary.update(extra)
+    return summary
+
+
+def _evaluate_result_row(ritem: dict[str, Any], index: int) -> dict[str, Any]:
+    test_id = _clean_str(ritem.get('test_id')) or f'row-{index}'
+    arm = _clean_str(ritem.get('arm')) or 'default'
+    request = _clean_str(ritem.get('request')) or ''
+    condition = _condition_of(request, test_id)
+    metric = _clean_str(ritem.get('metric')) or ''
+    unit = _clean_str(ritem.get('unit')) or ''
+    declared_stat = _clean_str(ritem.get('statistic'))
+
+    invalid_reasons: list[str] = []
+    has_explicit_value = 'value' in ritem and ritem.get('value') is not None
+    explicit_value: float | None = None
+    if has_explicit_value:
+        explicit_value = _finite_number(ritem.get('value'))
+        if explicit_value is None:
+            invalid_reasons.append(f"value is {_number_error(ritem.get('value'))}")
+
+    raw_samples = ritem.get('samples')
+    samples_list = raw_samples if isinstance(raw_samples, list) else None
+    valid_samples: list[float] = []
+    if samples_list is not None:
+        for s_idx, item in enumerate(samples_list):
+            num = _finite_number(item)
+            if num is None:
+                invalid_reasons.append(f'sample[{s_idx}] is {_number_error(item)}')
+            else:
+                valid_samples.append(num)
+    elif raw_samples is not None:
+        invalid_reasons.append('samples is not a list')
+
+    interval_raw = ritem.get('interval')
+    interval_out: Any = None
+    if isinstance(interval_raw, dict):
+        parsed_interval = {k: _finite_number(interval_raw.get(k)) for k in ('low', 'high', 'level')}
+        if any(v is None for v in parsed_interval.values()):
+            invalid_reasons.append('interval contains invalid numeric bound')
+            interval_out = _json_safe(interval_raw)
+        else:
+            interval_out = parsed_interval
+    elif interval_raw is not None:
+        invalid_reasons.append('interval is not an object')
+        interval_out = _json_safe(interval_raw)
+
+    value: float | None = None
+    value_source = 'missing'
+    status = 'missing'
+    effective_stat = declared_stat or ('median' if samples_list else 'single')
+    statistic_source = 'declared' if declared_stat else ('default_median' if samples_list else 'reported')
+
+    if invalid_reasons:
+        status = 'invalid'
+        value_source = 'invalid'
+        value = None
+    elif has_explicit_value and explicit_value is not None:
+        status = 'valid'
+        value_source = 'reported'
+        value = explicit_value
+        if declared_stat and declared_stat not in _SUPPORTED_STATISTICS:
+            status = 'invalid'
+            value_source = 'invalid'
+            value = None
+            invalid_reasons.append(f'unsupported statistic {declared_stat!r}')
+    elif samples_list is not None and valid_samples:
+        stat = declared_stat or 'median'
+        effective_stat = stat
+        statistic_source = 'declared' if declared_stat else 'default_median'
+        if stat == 'median':
+            value = float(statistics.median(valid_samples))
+            status = 'valid'
+            value_source = 'derived'
+        elif stat == 'mean':
+            value = float(statistics.fmean(valid_samples))
+            status = 'valid'
+            value_source = 'derived'
+        elif stat == 'min':
+            value = float(min(valid_samples))
+            status = 'valid'
+            value_source = 'derived'
+        elif stat == 'max':
+            value = float(max(valid_samples))
+            status = 'valid'
+            value_source = 'derived'
+        elif stat in ('single', 'ratio'):
+            if len(valid_samples) == 1:
+                value = valid_samples[0]
+                status = 'valid'
+                value_source = 'derived'
+            else:
+                status = 'invalid'
+                value_source = 'invalid'
+                invalid_reasons.append(f'{stat} statistic requires exactly 1 sample')
+        else:
+            status = 'invalid'
+            value_source = 'invalid'
+            invalid_reasons.append(f'unsupported statistic {stat!r}')
+
+    return {
+        'key': [test_id, arm, request or condition, metric, unit, effective_stat],
+        'test_id': test_id,
+        'arm': arm,
+        'request': request,
+        'condition': condition,
+        'metric': metric,
+        'unit': unit,
+        'statistic': effective_stat,
+        'statistic_source': statistic_source,
+        'value': value,
+        'reported_value': _json_safe(ritem.get('value')) if has_explicit_value else None,
+        'value_source': value_source,
+        'status': status,
+        'invalid_reasons': invalid_reasons,
+        'samples': _json_safe(samples_list) if samples_list is not None else None,
+        'samples_count': len(samples_list) if samples_list is not None else None,
+        'valid_samples_count': len(valid_samples) if samples_list is not None else None,
+        'interval': interval_out,
+    }
+
+
+def _baseline_match_key(row: dict[str, Any]) -> tuple[str, ...] | None:
+    phase = _condition_phase(row['request'], row['test_id'])
+    if row['request'] or phase:
+        return ('req', row['request'], phase or '', row['metric'], row['unit'], row['statistic'])
+    if row['test_id']:
+        return ('test', row['test_id'], row['metric'], row['unit'], row['statistic'])
+    return None
+
+
+def _attach_comparisons(
+    rows: list[dict[str, Any]],
+    ref_arm: dict[str, Any],
+    metric_specs: dict[str, dict[str, Any]],
+) -> None:
+    baseline_name = ref_arm.get('arm')
+    base_by_key: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    if baseline_name:
+        for row in rows:
+            if row['arm'] == baseline_name and row['status'] == 'valid' and row['value'] is not None:
+                mkey = _baseline_match_key(row)
+                if mkey is not None:
+                    base_by_key.setdefault(mkey, []).append(row)
+
+    for row in rows:
+        spec = metric_specs.get(row['metric']) or {}
+        better = spec.get('better')
+        is_ref = bool(baseline_name and row['arm'] == baseline_name)
+        row['is_reference'] = is_ref
+        row['baseline_arm'] = baseline_name
+        row['better'] = better
+        row['baseline_value'] = None
+        row['delta'] = None
+        row['change_pct'] = None
+        row['speedup_x'] = None
+
+        if is_ref:
+            row['verdict'] = 'reference' if row['status'] == 'valid' else row['status']
+            row['baseline_value'] = row['value']
+            continue
+        if row['status'] != 'valid' or row['value'] is None:
+            row['verdict'] = row['status']
+            continue
+
+        mkey = _baseline_match_key(row)
+        matches = base_by_key.get(mkey, []) if mkey is not None else []
+        if len(matches) != 1:
+            row['verdict'] = 'undetermined'
+            continue
+        base_val = matches[0]['value']
+        val = row['value']
+        row['baseline_value'] = base_val
+        row['delta'] = val - base_val
+        if base_val != 0:
+            row['change_pct'] = (val - base_val) / base_val
+        if base_val > 0 and val > 0:
+            if better == 'lower':
+                row['speedup_x'] = base_val / val
+            elif better == 'higher':
+                row['speedup_x'] = val / base_val
+        if val == base_val:
+            row['verdict'] = 'same'
+        elif better in ('lower', 'higher'):
+            row['verdict'] = 'better' if ((val < base_val) == (better == 'lower')) else 'worse'
+        else:
+            row['verdict'] = 'undetermined'
+
+
+def _build_lab_readback(
+    store: Any,
+    folder: Path,
+    tid: str,
+    meta: dict[str, Any],
+    release_view: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    linked_wave_ids, task_links = _resolve_wave_links(store, tid, meta)
+    query_tids = [tid, *linked_wave_ids]
+    placeholders = ','.join('?' for _ in query_tids)
+    lab_rows = store._db.execute(
+        f'SELECT task_id, obs_id, "values", created FROM observations '
+        f'WHERE task_id IN ({placeholders}) AND kind=? ORDER BY created DESC, rowid DESC',
+        (*query_tids, 'lab_report'),
+    ).fetchall()
+    if not lab_rows:
+        return None
+
+    expected_release = _clean_str((release_view or {}).get('release_digest'))
+    expected_contract_sha = (
+        _clean_str(((release_view or {}).get('contract') or {}).get('sha256'))
+        or _clean_str(meta.get('contract_sha256'))
+    )
+    expected_attempt = _clean_str(meta.get('attempt_id'))
+    expected_package = _clean_str(meta.get('package_id'))
+    expected_request = _clean_str(meta.get('request_id'))
+
+    applicable_valid: list[tuple[str, str, Any, dict[str, Any]]] = []
+    applicable_rejected: list[tuple[str, str, Any, dict[str, Any]]] = []
+    applicable_order: list[tuple[str, str, Any, dict[str, Any]]] = []
+    unmatched_reports: list[dict[str, Any]] = []
+
+    for obs_task_id, obs_id, raw_val, created in lab_rows:
+        try:
+            lval = json.loads(raw_val)
+            if not isinstance(lval, dict):
+                raise ValueError('lab_report values must be a JSON object')
+        except (TypeError, ValueError) as exc:
+            bad = {'valid': False, 'verdict': 'invalid', 'problems': [f'Malformed lab_report JSON: {exc}']}
+            applicable_rejected.append((obs_task_id, obs_id, created, bad))
+            applicable_order.append((obs_task_id, obs_id, created, bad))
+            continue
+
+        matched, mismatch_reasons = _check_report_binding(
+            obs_task_id,
+            tid,
+            task_links,
+            lval,
+            expected_release=expected_release,
+            expected_contract_sha=expected_contract_sha,
+            expected_attempt=expected_attempt,
+            expected_package=expected_package,
+            expected_request=expected_request,
+        )
+        if not matched:
+            unmatched_reports.append(_report_summary(obs_task_id, obs_id, created, lval, extra={'mismatch_reasons': mismatch_reasons}))
+            continue
+
+        applicable_order.append((obs_task_id, obs_id, created, lval))
+        if lval.get('valid') is True:
+            applicable_valid.append((obs_task_id, obs_id, created, lval))
+        else:
+            applicable_rejected.append((obs_task_id, obs_id, created, lval))
+
+    selected = applicable_valid[0] if applicable_valid else (applicable_rejected[0] if applicable_rejected else None)
+    latest_attempt = applicable_order[0] if applicable_order else None
+    rejected_summaries = [_report_summary(t, o, c, v) for t, o, c, v in applicable_rejected]
+    latest_rejected = rejected_summaries[0] if rejected_summaries else None
+    latest_attempt_status = (
+        _report_summary(
+            latest_attempt[0],
+            latest_attempt[1],
+            latest_attempt[2],
+            latest_attempt[3],
+            extra={'differs_from_selected': selected is None or latest_attempt[1] != selected[1] or latest_attempt[0] != selected[0]},
+        )
+        if latest_attempt is not None
+        else None
+    )
+    binding = {
+        'scheduler_task_id': tid,
+        'expected_release_digest': expected_release,
+        'expected_contract_sha256': expected_contract_sha,
+        'expected_attempt_id': expected_attempt,
+        'expected_package_id': expected_package,
+        'expected_request_id': expected_request,
+        'matched': selected is not None,
+    }
+
+    if selected is None:
+        return {
+            'schema': 'factory.lab-report/1',
+            'readback_schema': 'factory.lab-readback/2',
+            'evidence_id': None,
+            'evidence_task_id': None,
+            'created': None,
+            'request_id': None,
+            'package_id': None,
+            'lab_task_id': None,
+            'wave_task_id': None,
+            'scheduler_task_id': tid,
+            'attempt_id': expected_attempt,
+            'linked_wave_task_ids': linked_wave_ids,
+            'task_links': task_links,
+            'binding': binding,
+            'valid': False,
+            'verdict': 'none',
+            'outcome': None,
+            'summary': 'No lab report matched the current task, release, and attempt bindings.' if unmatched_reports else None,
+            'lab': None,
+            'release_digest': expected_release,
+            'admission_id': None,
+            'admitted_image': None,
+            'admitted_executable_sha256': None,
+            'admitted_launch_digest': None,
+            'reference_arm': {'arm': None, 'source': 'none'},
+            'arms': [],
+            'metrics': [],
+            'metric_specs': {},
+            'rows': [],
+            'ambiguous_conditions': False,
+            'per_arm_metrics': {},
+            'results': [],
+            'checks': [],
+            'not_run': [],
+            'problems': [],
+            'latest_attempt_status': latest_attempt_status,
+            'latest_rejected': latest_rejected,
+            'rejected_reports': rejected_summaries,
+            'unmatched_reports': unmatched_reports,
+        }
+
+    obs_task_id, obs_id, created, lval = selected
+    raw_results = lval.get('results') if isinstance(lval.get('results'), list) else []
+    raw_checks = lval.get('checks') if isinstance(lval.get('checks'), list) else []
+    is_valid = lval.get('valid') is True
+    rows: list[dict[str, Any]] = []
+    arm_order: list[str] = []
+    metric_order: list[str] = []
+    for idx, ritem in enumerate(raw_results):
+        if not isinstance(ritem, dict) or not _clean_str(ritem.get('metric')):
+            continue
+        evaluated = _evaluate_result_row(ritem, idx)
+        rows.append(evaluated)
+        if evaluated['arm'] not in arm_order:
+            arm_order.append(evaluated['arm'])
+        if evaluated['metric'] not in metric_order:
+            metric_order.append(evaluated['metric'])
+
+    ref_arm, metric_specs = _load_contract_metadata(store, folder, tid, _clean_str(lval.get('package_id')))
+    _attach_comparisons(rows, ref_arm, metric_specs)
+
+    counts: dict[tuple[str, str], int] = {}
+    for row in rows:
+        pair = (row['arm'], row['metric'])
+        counts[pair] = counts.get(pair, 0) + 1
+    ambiguous = any(count > 1 for count in counts.values())
+    by_arm: dict[str, dict[str, Any]] = {}
+    if not ambiguous:
+        for row in rows:
+            cell: dict[str, Any] = {
+                'value': row['value'],
+                'unit': row['unit'],
+                'test_id': row['test_id'],
+                'samples_count': row['samples_count'],
+            }
+            if row['status'] != 'valid':
+                cell['status'] = row['status']
+                if row['invalid_reasons']:
+                    cell['invalid_reasons'] = row['invalid_reasons']
+            by_arm.setdefault(row['arm'], {})[row['metric']] = cell
+
+    return {
+        'schema': 'factory.lab-report/1',
+        'readback_schema': 'factory.lab-readback/2',
+        'evidence_id': obs_id,
+        'evidence_task_id': obs_task_id,
+        'created': _json_safe(created),
+        'request_id': _clean_str(lval.get('request_id')),
+        'package_id': _clean_str(lval.get('package_id')),
+        'lab_task_id': _clean_str(lval.get('lab_task_id')),
+        'wave_task_id': obs_task_id if obs_task_id != tid else _clean_str(lval.get('wave_task_id')),
+        'scheduler_task_id': tid,
+        'attempt_id': _clean_str(lval.get('attempt_id')) or expected_attempt,
+        'linked_wave_task_ids': linked_wave_ids,
+        'task_links': task_links,
+        'binding': binding,
+        'valid': is_valid,
+        'verdict': _clean_str(lval.get('verdict')) or ('invalid' if not is_valid else None),
+        'outcome': _clean_str(lval.get('outcome')),
+        'summary': lval.get('summary'),
+        'lab': _json_safe(lval.get('lab')),
+        'release_digest': _clean_str(lval.get('release_digest')),
+        'admission_id': _clean_str(lval.get('admission_id')),
+        'admitted_image': _json_safe(lval.get('admitted_image')),
+        'admitted_executable_sha256': _clean_str(lval.get('admitted_executable_sha256')),
+        'admitted_launch_digest': _clean_str(lval.get('admitted_launch_digest')),
+        'reference_arm': ref_arm,
+        'arms': arm_order,
+        'metrics': metric_order,
+        'metric_specs': metric_specs,
+        'rows': rows,
+        'ambiguous_conditions': ambiguous,
+        'per_arm_metrics': by_arm,
+        'results': _json_safe(raw_results),
+        'checks': _json_safe(raw_checks),
+        'not_run': _json_safe(lval.get('not_run') or []),
+        'problems': [str(p) for p in (lval.get('problems') or [])] if isinstance(lval.get('problems'), list) else [],
+        'latest_attempt_status': latest_attempt_status,
+        'latest_rejected': latest_rejected,
+        'rejected_reports': rejected_summaries,
+        'unmatched_reports': unmatched_reports,
+    }
 
 
 class FactorySchedulerService:
@@ -353,71 +1040,8 @@ class FactorySchedulerService:
             except Exception:  # noqa: BLE001
                 release_view = None
 
-        # 2. Lab Measurement (`factory.lab-report/1`)
-        lab_view: dict[str, Any] | None = None
-        lab_row = store._db.execute(
-            'SELECT obs_id, "values", created FROM observations WHERE task_id=? AND kind=? ORDER BY rowid DESC LIMIT 1',
-            (tid, 'lab_report'),
-        ).fetchone()
-        if lab_row is not None:
-            try:
-                lval = json.loads(lab_row[1])
-                raw_results = lval.get('results') or []
-                raw_checks = lval.get('checks') or []
-                arm_order: list[str] = []
-                metric_order: list[str] = []
-                by_arm: dict[str, dict[str, Any]] = {}
-                for ritem in raw_results:
-                    if not isinstance(ritem, dict):
-                        continue
-                    arm = str(ritem.get('arm') or 'default')
-                    metric = str(ritem.get('metric') or '')
-                    if not metric:
-                        continue
-                    if arm not in arm_order:
-                        arm_order.append(arm)
-                    if metric not in metric_order:
-                        metric_order.append(metric)
-                    val_num = ritem.get('value')
-                    samples = ritem.get('samples')
-                    if val_num is None and isinstance(samples, list) and samples:
-                        nums = [float(x) for x in samples if isinstance(x, (int, float))]
-                        if nums:
-                            nums.sort()
-                            val_num = nums[len(nums) // 2]
-                    by_arm.setdefault(arm, {})[metric] = {
-                        'value': val_num,
-                        'unit': ritem.get('unit') or '',
-                        'test_id': ritem.get('test_id'),
-                        'samples_count': len(samples) if isinstance(samples, list) else None,
-                    }
-                lab_view = {
-                    'schema': 'factory.lab-report/1',
-                    'evidence_id': lab_row[0],
-                    'created': lab_row[2],
-                    'request_id': lval.get('request_id'),
-                    'package_id': lval.get('package_id'),
-                    'lab_task_id': lval.get('lab_task_id'),
-                    'valid': bool(lval.get('valid')),
-                    'verdict': lval.get('verdict'),
-                    'outcome': lval.get('outcome'),
-                    'summary': lval.get('summary'),
-                    'lab': lval.get('lab'),
-                    'release_digest': lval.get('release_digest'),
-                    'admission_id': lval.get('admission_id'),
-                    'admitted_image': lval.get('admitted_image'),
-                    'admitted_executable_sha256': lval.get('admitted_executable_sha256'),
-                    'admitted_launch_digest': lval.get('admitted_launch_digest'),
-                    'arms': arm_order,
-                    'metrics': metric_order,
-                    'per_arm_metrics': by_arm,
-                    'results': raw_results,
-                    'checks': raw_checks,
-                    'not_run': lval.get('not_run') or [],
-                    'problems': lval.get('problems') or [],
-                }
-            except Exception:  # noqa: BLE001
-                lab_view = None
+        # 2. Lab Measurement (`factory.lab-report/1` with `factory.lab-readback/2` multidimensional rows)
+        lab_view = _build_lab_readback(store, folder, tid, meta, release_view)
 
         # 3. Terminal Decision (`accepted` / `rejected` / `paused` / `partial` / `running` / `pending`)
         dec_rows = store._db.execute(

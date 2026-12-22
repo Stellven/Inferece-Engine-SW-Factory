@@ -163,6 +163,37 @@ def is_known_pool_model(model: str) -> bool:
     ))
 
 
+def _validate_routing_consistency(
+    default_provider: str,
+    default_model: str,
+    *,
+    agy_enabled: bool,
+) -> str:
+    """Reject contradictory ``default_provider`` vs explicit/family-owned ``default_model`` before prefix stripping."""
+    prov = (default_provider or '').strip().lower()
+    if prov not in ALL_SUPPORTED_PROVIDERS:
+        raise ValueError(f'Unsupported default_provider {default_provider!r}; expected one of {ALL_SUPPORTED_PROVIDERS}.')
+    raw_model = (default_model or '').strip()
+    if not raw_model:
+        raise ValueError('default_model must be a non-empty model identifier.')
+    low = raw_model.lower()
+    if low.startswith('agy/'):
+        inferred = 'agy'
+    elif low.startswith(('gemini/', 'models/gemini', 'auto-gemini')):
+        inferred = 'gemini'
+    elif low.startswith('codex/'):
+        inferred = 'codex'
+    elif low in AGY_MODEL_IDS and (agy_enabled or prov == 'agy'):
+        inferred = 'agy'
+    else:
+        inferred = infer_provider_for_model(raw_model, default_provider=prov, agy_enabled=agy_enabled)
+    if inferred != prov:
+        raise ValueError(
+            f'Contradictory routing configuration: default_provider={prov!r} conflicts with default_model={raw_model!r} (provider {inferred!r}).'
+        )
+    return inferred
+
+
 def strip_provider_prefix(model: str) -> str:
     raw = (model or '').strip()
     for prefix in ('agy/', 'gemini/', 'codex/', 'models/'):
@@ -263,7 +294,9 @@ class ModelPoolService:
         if self._agy_service is not None:
             data['agy_models'] = [str(m['id']) for m in self._agy_service.models_list()]
         env_pin = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
-        if env_pin in ALL_SUPPORTED_PROVIDERS:
+        if env_pin:
+            if env_pin not in ALL_SUPPORTED_PROVIDERS:
+                raise ValueError(f'Unsupported FACTORY_PINNED_PROVIDER: {env_pin!r}')
             data['pinned_provider'] = env_pin
         env_model = (
             os.environ.get('FACTORY_AGENT_MODEL')
@@ -285,49 +318,64 @@ class ModelPoolService:
             elif data['default_provider'] == 'agy' and 'agy_models' in data and env_model not in data['agy_models']:
                 data['agy_models'].insert(0, env_model)
 
+        saved: dict[str, Any] | None = None
         if self.routing_path.is_file() and not self.routing_path.is_symlink():
             try:
-                saved = json.loads(self.routing_path.read_text(encoding='utf-8'))
+                loaded = json.loads(self.routing_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    saved = loaded
             except (OSError, ValueError):
                 saved = None
-            if isinstance(saved, dict):
-                if saved.get('default_provider') in ALL_SUPPORTED_PROVIDERS:
-                    data['default_provider'] = saved['default_provider']
-                if 'pinned_provider' not in data:
-                    raw_pin = str(saved.get('pinned_provider') or '').strip().lower()
-                    if raw_pin in ALL_SUPPORTED_PROVIDERS:
-                        data['pinned_provider'] = raw_pin
-                raw_default = saved.get('default_model')
-                if isinstance(raw_default, str):
+        if isinstance(saved, dict):
+            if 'default_provider' in saved and saved.get('default_provider') is not None:
+                raw_prov = str(saved.get('default_provider') or '').strip().lower()
+                if raw_prov not in ALL_SUPPORTED_PROVIDERS:
+                    raise ValueError(f'Unsupported default_provider in routing.json: {raw_prov!r}')
+                data['default_provider'] = raw_prov
+            if 'pinned_provider' in saved and saved.get('pinned_provider') is not None:
+                raw_pin = str(saved.get('pinned_provider') or '').strip().lower()
+                if raw_pin:
+                    if raw_pin not in ALL_SUPPORTED_PROVIDERS:
+                        raise ValueError(f'Unsupported pinned_provider in routing.json: {raw_pin!r}')
+                    if env_pin and raw_pin != env_pin:
+                        raise ValueError('Conflicting pinned_provider between environment and routing.json')
+                    data['pinned_provider'] = raw_pin
+            raw_default = saved.get('default_model')
+            if isinstance(raw_default, str):
+                try:
+                    data['default_model'] = validate_model_id(raw_default)
+                except ValueError:
+                    pass
+            if isinstance(saved.get('failover_enabled'), bool):
+                data['failover_enabled'] = saved['failover_enabled']
+            if isinstance(saved.get('role_models'), dict):
+                valid_roles: dict[str, str] = {}
+                for k, v in saved['role_models'].items():
+                    if str(k) not in _ROLE_KEYS or not isinstance(v, str):
+                        continue
                     try:
-                        data['default_model'] = validate_model_id(raw_default)
+                        valid_roles[str(k)] = validate_model_id(v)
                     except ValueError:
-                        pass
-                if isinstance(saved.get('failover_enabled'), bool):
-                    data['failover_enabled'] = saved['failover_enabled']
-                if isinstance(saved.get('role_models'), dict):
-                    valid_roles: dict[str, str] = {}
-                    for k, v in saved['role_models'].items():
-                        if str(k) not in _ROLE_KEYS or not isinstance(v, str):
+                        continue
+                data['role_models'] = valid_roles
+            for key in ('gemini_models', 'codex_models', 'agy_models'):
+                raw_list = saved.get(key)
+                if isinstance(raw_list, list):
+                    cleaned: list[str] = []
+                    for x in raw_list:
+                        if not isinstance(x, str):
                             continue
                         try:
-                            valid_roles[str(k)] = validate_model_id(v)
+                            cleaned.append(validate_model_id(x))
                         except ValueError:
                             continue
-                    data['role_models'] = valid_roles
-                for key in ('gemini_models', 'codex_models', 'agy_models'):
-                    raw_list = saved.get(key)
-                    if isinstance(raw_list, list):
-                        cleaned: list[str] = []
-                        for x in raw_list:
-                            if not isinstance(x, str):
-                                continue
-                            try:
-                                cleaned.append(validate_model_id(x))
-                            except ValueError:
-                                continue
-                        if cleaned:
-                            data[key] = list(dict.fromkeys(cleaned))
+                    if cleaned:
+                        data[key] = list(dict.fromkeys(cleaned))
+        _validate_routing_consistency(
+            data['default_provider'],
+            data['default_model'],
+            agy_enabled=(self._agy_service is not None),
+        )
         return data
 
     def save_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -393,6 +441,11 @@ class ModelPoolService:
                     raise ValueError(f'{key} must contain at least one valid model identifier.')
                 current[key] = list(dict.fromkeys(cleaned))
 
+        _validate_routing_consistency(
+            current['default_provider'],
+            current['default_model'],
+            agy_enabled=(self._agy_service is not None),
+        )
         if self.root.is_symlink() or self.routing_path.is_symlink():
             raise ValueError('Unsafe routing path.')
         existing_saved: dict[str, Any] = {}
@@ -741,15 +794,21 @@ class ModelPoolService:
                 'remediation': 'Re-authenticate Codex CLI or switch default model to Gemini CLI.',
             }
 
-    def resolve_route(self, requested_model: str) -> tuple[str, str]:
-        """Resolve ``(provider, effective_model)`` for a completion request."""
-        routing = self.load_routing()
+    def resolve_route(self, requested_model: str, *, routing: dict[str, Any] | None = None) -> tuple[str, str]:
+        """Resolve ``(provider, effective_model)``, enforcing provider compatibility before prefix stripping."""
+        active = self.load_routing() if routing is None else routing
         raw = (requested_model or '').strip()
         if not raw or raw.lower() in {'pool/auto', 'auto'}:
-            return routing['default_provider'], strip_provider_prefix(routing['default_model'])
+            raw_target = str(active.get('default_model') or '').strip()
+            provider = _validate_routing_consistency(
+                str(active.get('default_provider') or ''),
+                raw_target,
+                agy_enabled=(self._agy_service is not None),
+            )
+            return provider, strip_provider_prefix(raw_target)
         provider = infer_provider_for_model(
             raw,
-            default_provider=routing['default_provider'],
+            default_provider=active['default_provider'],
             agy_enabled=(self._agy_service is not None),
         )
         return provider, strip_provider_prefix(raw)
@@ -785,9 +844,11 @@ class ModelPoolService:
     ) -> dict[str, Any]:
         """Invoke the routed provider, failing closed when pinned or targeting local ``agy``."""
         routing = self.load_routing()
-        provider, effective_model = self.resolve_route(model)
+        raw_model = (model or '').strip()
+        raw_effective = str(routing.get('default_model') or '').strip() if (not raw_model or raw_model.lower() in {'pool/auto', 'auto'}) else raw_model
+        provider, effective_model = self.resolve_route(model, routing=routing)
         pinned_provider = routing.get('pinned_provider')
-        explicit_agy_prefix = (model or '').strip().lower().startswith('agy/')
+        explicit_agy_prefix = raw_effective.lower().startswith('agy/')
         effective_pin = pinned_provider or ('agy' if explicit_agy_prefix else None)
 
         if effective_pin is not None and provider != effective_pin:

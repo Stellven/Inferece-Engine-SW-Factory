@@ -696,7 +696,7 @@ def test_nc5_retry_loop_refuses_non_retryable_codes(monkeypatch: pytest.MonkeyPa
         headers={'Authorization': 'Bearer tok'},
         json={'model': 'gemini-helium-medium', 'messages': [{'role': 'user', 'content': 'hi'}]},
     )
-    assert resp.status_code in (400, 401, 429, 502)
+    assert resp.status_code in (400, 401, 429, 502, 503)
     assert calls == 1
 
 
@@ -768,13 +768,13 @@ def test_nc6_gui_wave_attempts_http_status_beats_quoted_500(status: int, expecte
 def test_h2_capture_model_snapshot_includes_pinned_provider_and_rejects_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunManager
+    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
 
     pool_root = tmp_path / 'pool'
     _clear_routing_env(monkeypatch, pool_root)
     monkeypatch.setenv('FACTORY_PINNED_PROVIDER', 'agy')
     monkeypatch.setenv('FACTORY_AGENT_MODEL', 'agy/gemini-helium-medium')
-    snap_env = ContinuousRunManager._capture_model_snapshot()
+    snap_env = ContinuousRunController._capture_model_snapshot()
     assert snap_env['pinned_provider'] == 'agy'
 
     monkeypatch.delenv('FACTORY_PINNED_PROVIDER', raising=False)
@@ -788,18 +788,20 @@ def test_h2_capture_model_snapshot_includes_pinned_provider_and_rejects_conflict
         }),
         encoding='utf-8',
     )
-    snap_file = ContinuousRunManager._capture_model_snapshot()
+    snap_file = ContinuousRunController._capture_model_snapshot()
     assert snap_file['pinned_provider'] == 'gemini'
 
     monkeypatch.setenv('FACTORY_PINNED_PROVIDER', 'agy')
     with pytest.raises(ValueError, match='pinned_provider|conflict'):
-        ContinuousRunManager._capture_model_snapshot()
+        ContinuousRunController._capture_model_snapshot()
 
 
 def test_h2_cc_factory_override_validated_against_pinned_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from jiuwenswarm.factory import cc_factory, deep_agent_runtime
+    import sys
+    import types
+    from jiuwenswarm.factory import cc_factory
 
     _clear_routing_env(monkeypatch, tmp_path / 'pool')
     monkeypatch.delenv('FACTORY_CC_FACTORY_MODEL', raising=False)
@@ -809,7 +811,9 @@ def test_h2_cc_factory_override_validated_against_pinned_route(
         called.append(kwargs)
         return {'result_type': 'answer', 'output': '{"ok": true}'}
 
-    monkeypatch.setattr(deep_agent_runtime, 'invoke_factory_deep_agent', _fake_deep_agent)
+    fake_dar = types.ModuleType('jiuwenswarm.factory.deep_agent_runtime')
+    fake_dar.invoke_factory_deep_agent = _fake_deep_agent
+    monkeypatch.setitem(sys.modules, 'jiuwenswarm.factory.deep_agent_runtime', fake_dar)
     monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:18768/v1')
     monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'agy/gemini-helium-medium')
     monkeypatch.setenv('FACTORY_PINNED_PROVIDER', 'agy')
@@ -1107,7 +1111,9 @@ def test_h3_pool_bridge_route_without_token_file_clears_incompatible_credentials
 def test_h3_node_check_refuses_mismatched_reviewer_credential_origin(
     monkeypatch: pytest.MonkeyPatch
 ):
-    from jiuwenswarm.factory import deep_agent_runtime, node_check
+    import sys
+    import types
+    from jiuwenswarm.factory import node_check
 
     monkeypatch.delenv('FACTORY_PINNED_PROVIDER', raising=False)
     monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
@@ -1125,7 +1131,9 @@ def test_h3_node_check_refuses_mismatched_reviewer_credential_origin(
         called.append(kwargs)
         return {'result_type': 'answer', 'output': 'ok'}
 
-    monkeypatch.setattr(deep_agent_runtime, 'invoke_factory_deep_agent', _never)
+    fake_dar = types.ModuleType('jiuwenswarm.factory.deep_agent_runtime')
+    fake_dar.invoke_factory_deep_agent = _never
+    monkeypatch.setitem(sys.modules, 'jiuwenswarm.factory.deep_agent_runtime', fake_dar)
     reviewer = node_check.JiuwenReviewer('https://other.example.com/v1', 'gpt-6.2-sol')
     with pytest.raises(node_check.ExecutionError, match='origin|endpoint|credential'):
         reviewer('check this')

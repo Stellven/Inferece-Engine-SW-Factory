@@ -221,6 +221,84 @@ _ALL_URL_ENV_KEYS: tuple[str, ...] = (
     'FACTORY_SCHEDULER_OPENAI_BASE_URL',
     'FACTORY_ACTOR_OPENAI_BASE_URL',
 )
+_URL_ROLE_KEY_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_AGENT_API_KEY', 'FACTORY_AGENT_API_KEY_FILE'),
+    ('FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE'),
+    ('FACTORY_INTENT_OPENAI_BASE_URL', 'FACTORY_INTENT_API_KEY', 'FACTORY_INTENT_API_KEY_FILE'),
+    ('FACTORY_PLANNER_OPENAI_BASE_URL', 'FACTORY_PLANNER_API_KEY', 'FACTORY_PLANNER_API_KEY_FILE'),
+    ('FACTORY_SCHEDULER_OPENAI_BASE_URL', 'FACTORY_SCHEDULER_API_KEY', 'FACTORY_SCHEDULER_API_KEY_FILE'),
+    ('FACTORY_ACTOR_OPENAI_BASE_URL', 'FACTORY_ACTOR_API_KEY', 'FACTORY_ACTOR_API_KEY_FILE'),
+)
+
+
+def _endpoint_origin(url: str | None) -> str | None:
+    if not url:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url).strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    default_port = 443 if scheme == 'https' else 80
+    host_fmt = f'[{host}]' if ':' in host else host
+    return f'{scheme}://{host_fmt}:{parts.port}' if parts.port is not None and parts.port != default_port else f'{scheme}://{host_fmt}'
+
+
+def _bind_role_endpoints_atomically(
+    env: dict[str, str],
+    target_url: str,
+    *,
+    key_file: str | None = None,
+    api_key: str | None = None,
+    force_all_urls: bool = False,
+) -> None:
+    """Rewrite role endpoint URLs together with their credentials so unrelated secrets never cross origins."""
+    normalized_url = target_url.rstrip('/')
+    target_origin = _endpoint_origin(normalized_url)
+    if target_origin is None:
+        raise ValueError('Target model endpoint URL is invalid')
+    for url_key, key_env, key_file_env in _URL_ROLE_KEY_PAIRS:
+        should_write = (
+            force_all_urls
+            or url_key in ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_REVIEW_OPENAI_BASE_URL')
+            or bool(env.get(url_key))
+        )
+        if not should_write:
+            continue
+        old_origin = _endpoint_origin(env.get(url_key))
+        origin_changed = old_origin != target_origin
+        env[url_key] = normalized_url
+        if origin_changed or key_file is not None or api_key is not None:
+            env.pop(key_env, None)
+            env.pop(key_file_env, None)
+            if key_file:
+                env[key_file_env] = key_file
+            elif api_key:
+                env[key_env] = api_key
+        if url_key == 'FACTORY_REVIEW_OPENAI_BASE_URL':
+            if env.get('FACTORY_REVIEW_API_KEY') or env.get('FACTORY_REVIEW_API_KEY_FILE'):
+                env['FACTORY_REVIEW_AUTH_ORIGIN'] = target_origin
+            else:
+                env.pop('FACTORY_REVIEW_AUTH_ORIGIN', None)
+
+
+@contextmanager
+def _scoped_env(updates: dict[str, str | None]):
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, old_val in previous.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
 
 
 def _infer_routing_provider(model: str, *, pinned_provider: str | None = None) -> str | None:
@@ -355,14 +433,12 @@ def _apply_model_pool_bridge_route(
     if bridge is None:
         return False
     bridge_url, token_file, _payload = bridge
-    for url_key in _ALL_URL_ENV_KEYS:
-        if force_all_urls or url_key in ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_REVIEW_OPENAI_BASE_URL') or env.get(url_key):
-            env[url_key] = bridge_url
-    if token_file:
-        env['FACTORY_AGENT_API_KEY_FILE'] = token_file
-        env['FACTORY_REVIEW_API_KEY_FILE'] = token_file
-        env.pop('FACTORY_AGENT_API_KEY', None)
-        env.pop('FACTORY_REVIEW_API_KEY', None)
+    _bind_role_endpoints_atomically(
+        env,
+        bridge_url,
+        key_file=token_file,
+        force_all_urls=force_all_urls,
+    )
     return True
 
 
@@ -479,6 +555,11 @@ def _apply_campaign_model_routing(
             val = env.get(key, '').strip()
             if val and _infer_routing_provider(val, pinned_provider=pinned) != pinned:
                 raise ValueError(f'Pinned provider {pinned!r} conflicts with {key}')
+        cc_factory_override = env.get('FACTORY_CC_FACTORY_MODEL', '').strip()
+        if cc_factory_override and _infer_routing_provider(cc_factory_override, pinned_provider=pinned) != pinned:
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with FACTORY_CC_FACTORY_MODEL')
+        if env.get('FACTORY_REVIEW_CMD', '').strip():
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with inherited FACTORY_REVIEW_CMD')
         default_model = (
             snapshot_default
             or env.get('FACTORY_AGENT_MODEL', '').strip()
@@ -503,8 +584,15 @@ def _apply_campaign_model_routing(
                 explicit_agent = env.get('FACTORY_AGENT_OPENAI_BASE_URL', '').strip()
                 health = _probe_bridge_health(explicit_agent) if explicit_agent else None
                 if health is not None and 'agy' in (health.get('providers') or ()):
-                    for url_key in _ALL_URL_ENV_KEYS:
-                        env[url_key] = explicit_agent.rstrip('/')
+                    agent_key_file = env.get('FACTORY_AGENT_API_KEY_FILE', '').strip() or None
+                    agent_key = None if agent_key_file else (env.get('FACTORY_AGENT_API_KEY', '').strip() or None)
+                    _bind_role_endpoints_atomically(
+                        env,
+                        explicit_agent,
+                        key_file=agent_key_file,
+                        api_key=agent_key,
+                        force_all_urls=True,
+                    )
                     bridge_applied = True
                 else:
                     raise ValueError("Pinned provider 'agy' is unavailable on the configured model bridge")
@@ -1710,6 +1798,177 @@ def _stage_resident_tree(row, builds, warm_cache, build, key, *, admitted):
     return root / 'by-tree' / key[1]
 
 
+def _materialize_private_attempt_snapshots(resolved_attachments: list[dict], snapshot_dir: Path) -> list[dict]:
+    """Copy verified attachment bytes into private, exclusive, read-only (0o444) per-attempt snapshot files."""
+    import stat as _stat
+    from . import attachments
+
+    if not resolved_attachments:
+        return []
+    parent = snapshot_dir.parent
+    if attachments.is_link(parent) or attachments.is_link(snapshot_dir):
+        raise ValueError('Attempt attachment snapshot directory must not be a symlink or junction')
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_dir = snapshot_dir.resolve()
+    if not resolved_dir.is_relative_to(parent.resolve()):
+        raise ValueError('Attempt attachment snapshot directory escapes wave root')
+
+    snapshots: list[dict] = []
+    for row in resolved_attachments:
+        entry = row['entry']
+        did, fmt, sha, size_bytes = entry['id'], entry['format'], entry['sha256'], entry['size_bytes']
+        raw_bytes = row.get('bytes')
+        if raw_bytes is None:
+            src_path = Path(row['path'])
+            raw_bytes = attachments._verify_file_bytes(
+                src_path,
+                src_path.parent,
+                expected_sha256=sha,
+                expected_size=size_bytes,
+                label=f'Campaign attachment {did}',
+            )
+        elif not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) != size_bytes or hashlib.sha256(raw_bytes).hexdigest() != sha:
+            raise ValueError(f'Campaign attachment {did} failed digest or size verification before snapshotting')
+        data = bytes(raw_bytes)
+        dest = resolved_dir / f'{did}.{fmt}'
+        if attachments.is_link(dest):
+            raise ValueError(f'Attempt attachment snapshot {did} must not be a symlink or junction')
+        try:
+            with dest.open('xb') as handle:
+                handle.write(data)
+            attachments._set_readonly(dest)
+        except FileExistsError:
+            st_existing = os.lstat(dest)
+            if not _stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+                raise ValueError(f'Attempt attachment snapshot {did} must be a private immutable regular file (not a hardlink)') from None
+            existing_bytes = attachments._verify_file_bytes(
+                dest,
+                resolved_dir,
+                expected_sha256=sha,
+                expected_size=size_bytes,
+                label=f'Attempt attachment snapshot {did}',
+            )
+            if existing_bytes != data:
+                raise ValueError(f'Attempt attachment snapshot {did} changed across resume')
+            if st_existing.st_mode & 0o222:
+                attachments._set_readonly(dest)
+        st_final = os.lstat(dest)
+        if not _stat.S_ISREG(st_final.st_mode) or st_final.st_nlink != 1:
+            raise ValueError(f'Attempt attachment snapshot {did} must not share a hardlink inode')
+        snapshots.append({**row, 'path': dest, 'bytes': data})
+    return snapshots
+
+
+def _persist_scheduler_dispatch_receipts(
+    scheduler_stores: list[tuple[Path, str, dict]],
+    wave_directory: Path,
+    dispatch: dict,
+    *,
+    attempt_id: str | None = None,
+    release_digest: str | None = None,
+) -> None:
+    """Persist verified wave dispatch receipts into every admitted Scheduler-owned Store without host paths."""
+    from .store import NotFound, Store
+
+    if not isinstance(dispatch, dict):
+        return
+    wave_tid = str(dispatch.get('wave_task_id') or '').strip()
+    package_id = str(dispatch.get('package_id') or '').strip()
+    request_id = str(dispatch.get('request_id') or '').strip()
+    report_sha = str(dispatch.get('report_sha256') or '').strip()
+    if not (wave_tid and package_id and request_id and report_sha):
+        raise ValueError('Dispatch receipt is missing required identity or digest fields')
+    wave_name = wave_directory.name
+    if not wave_name or '/' in wave_name or '\\' in wave_name or '..' in wave_name:
+        raise ValueError('Invalid wave directory name for dispatch receipt')
+    eff_attempt = dispatch.get('attempt_id') or attempt_id
+    all_sched_ids = list(dict.fromkeys(
+        str(tid).strip() for (_, tid, _b) in scheduler_stores if str(tid).strip()
+    ))
+    raw_links = dispatch.get('scheduler_task_links')
+    links_by_tid: dict[str, list[dict]] = {}
+    if isinstance(raw_links, list):
+        for item in raw_links:
+            if not isinstance(item, dict):
+                continue
+            stid = str(item.get('scheduler_task_id') or '').strip()
+            if stid:
+                links_by_tid.setdefault(stid, []).append(item)
+
+    for home, sched_tid, batch_rec in scheduler_stores:
+        wave_contract_sha = batch_rec.get('wave_contract_sha256')
+        sched_contract_sha = batch_rec.get('scheduler_contract_sha256')
+        entry_links = []
+        for raw_link in links_by_tid.get(sched_tid, ()):
+            entry_links.append({
+                'wave_task_id': wave_tid,
+                'wave_id': wave_name,
+                'scheduler_task_id': sched_tid,
+                'scheduler_run_id': raw_link.get('scheduler_run_id') or batch_rec.get('run_id'),
+                'batch_id': raw_link.get('batch_id') or batch_rec.get('batch_id'),
+                'attempt_id': raw_link.get('attempt_id') or eff_attempt,
+                'plan_id': raw_link.get('plan_id') or batch_rec.get('plan_id'),
+                'intent_id': raw_link.get('intent_id') or batch_rec.get('intent_id'),
+                'wave_contract_sha256': raw_link.get('wave_contract_sha256') or wave_contract_sha,
+                'scheduler_contract_sha256': raw_link.get('scheduler_contract_sha256') or sched_contract_sha,
+                'contract_sha256': raw_link.get('scheduler_contract_sha256') or sched_contract_sha,
+            })
+        if not entry_links:
+            entry_links.append({
+                'wave_task_id': wave_tid,
+                'wave_id': wave_name,
+                'scheduler_task_id': sched_tid,
+                'scheduler_run_id': batch_rec.get('run_id'),
+                'batch_id': batch_rec.get('batch_id'),
+                'attempt_id': eff_attempt,
+                'plan_id': batch_rec.get('plan_id'),
+                'intent_id': batch_rec.get('intent_id'),
+                'wave_contract_sha256': wave_contract_sha,
+                'scheduler_contract_sha256': sched_contract_sha,
+                'contract_sha256': sched_contract_sha,
+            })
+        receipt_values = {
+            'schema': 'factory.scheduler-dispatch-receipt/1',
+            'wave_task_id': wave_tid,
+            'wave_id': wave_name,
+            'scheduler_task_id': sched_tid,
+            'scheduler_run_id': batch_rec.get('run_id'),
+            'batch_id': batch_rec.get('batch_id'),
+            'intent_id': batch_rec.get('intent_id'),
+            'plan_id': batch_rec.get('plan_id'),
+            'attempt_id': eff_attempt,
+            'package_id': package_id,
+            'request_id': request_id,
+            'evidence_id': dispatch.get('evidence_id') or f'{request_id}:report',
+            'wave_contract_sha256': wave_contract_sha,
+            'scheduler_contract_sha256': sched_contract_sha,
+            'contract_sha256': sched_contract_sha,
+            'manager_report_sha256': dispatch.get('manager_report_sha256'),
+            'report_sha256': report_sha,
+            'outcome': dispatch.get('outcome'),
+            'job_id': dispatch.get('job_id'),
+            'scheduler_task_ids': all_sched_ids or [sched_tid],
+            'scheduler_task_links': entry_links,
+        }
+        if release_digest:
+            receipt_values['release_digest'] = release_digest
+        obs_id = f'lab-dispatch-{wave_tid}-{request_id}'
+        with Store(home) as sched_store:
+            try:
+                existing = sched_store.read(sched_tid, obs_id)
+            except NotFound:
+                sched_store.append_observation(sched_tid, {
+                    'obs_id': obs_id,
+                    'kind': 'lab_dispatch',
+                    'values': receipt_values,
+                    'limitations': 'Verified Bluezone wave dispatch receipt linking Scheduler task to wave-lab report.',
+                })
+            else:
+                if existing.get('values') != receipt_values:
+                    raise ValueError('Conflicting Scheduler dispatch receipt already persisted')
+
+
 def _verify_contract_attachments(contract: dict, manifest: list[dict]) -> None:
     """Fail closed if any admitted campaign attachment was dropped or mutated in contract.yaml."""
     ws_res = contract.get('workspace_resources') if isinstance(contract, dict) else None
@@ -2064,12 +2323,27 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         spec=spec,
         fresh_identity=fresh.identity if measured else None,
     )
-    frozen_routing = resolve_campaign_model_routing(
+    routing_env = dict(os.environ)
+    frozen_routing = _apply_campaign_model_routing(
+        routing_env,
         spec=spec,
         model_snapshot=spec.get('model_snapshot'),
         fresh=measured,
         release=bool(release),
     )
+    _scoped_routing_keys = (
+        'FACTORY_PINNED_PROVIDER',
+        'FACTORY_BRIDGE_FAILOVER',
+        *_ALL_MODEL_ENV_KEYS,
+        *_ALL_URL_ENV_KEYS,
+        *(k for _u, k, kf in _URL_ROLE_KEY_PAIRS for k in (k, kf)),
+        'FACTORY_REVIEW_AUTH_ORIGIN',
+    )
+    routing_env_updates = {
+        key: routing_env.get(key)
+        for key in _scoped_routing_keys
+        if key in routing_env or key in os.environ
+    }
     write_json(directory / 'model-routing.json', frozen_routing)
     gpus = _gpu_ids()
     check_isolation()
@@ -2101,6 +2375,14 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         attachments.resolve_campaign_attachment_files(directory.parent, spec['campaign_id'], attachment_manifest)
         if attachment_manifest else []
     )
+    if resolved_attachments:
+        import uuid as _uuid
+        raw_attempt = str(spec.get('attempt_id') or '').strip()
+        snap_key = re.sub(r'[^A-Za-z0-9_.-]', '_', raw_attempt)[:80] if raw_attempt else _uuid.uuid4().hex
+        resolved_attachments = _materialize_private_attempt_snapshots(
+            resolved_attachments,
+            directory / '.attempt-attachments' / snap_key,
+        )
     published_attachments: list[dict] = []
     doc_citations: list[dict] = []
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
@@ -2181,6 +2463,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         if managed:
             profile_bytes = profile_doc.read_bytes()
     provenance = []
+    scheduler_stores: list[tuple[Path, str, dict]] = []
     batch_failures = []
     unsettled = None
 
@@ -2285,13 +2568,14 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     if att.get('note'):
                         doc_spec['note'] = att['note']
                     doc_specs.append(doc_spec)
-                status = await intent_compiler.compile_intent(
-                    grounding, intent_dir, target=target_id, ontology_dir=ontology,
-                    docs=doc_specs,
-                    delivery_mode='source_only', delivery_count=delivery_count,
-                    parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
-                    parent_tree=parent.get('head_tree'),
-                )
+                with _scoped_env(routing_env_updates):
+                    status = await intent_compiler.compile_intent(
+                        grounding, intent_dir, target=target_id, ontology_dir=ontology,
+                        docs=doc_specs,
+                        delivery_mode='source_only', delivery_count=delivery_count,
+                        parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
+                        parent_tree=parent.get('head_tree'),
+                    )
                 _phase_succeeded(status, 'Intent Compiler')
             contract_path = intent_dir / 'contract.yaml'
             if measured:
@@ -2411,8 +2695,16 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             graph_path, home, mode='live', source_intent_id=intent_id, prepare_checkout=True, **admission,
         )
         task_id = handoff['task_id']
+        wave_contract_sha256 = hashlib.sha256(raw_contract).hexdigest()
+        sched_contract_sha256 = handoff.get('source_contract_digest')
+        batch['task_id'] = task_id
+        batch['run_id'] = handoff['run_id']
+        batch['wave_contract_sha256'] = wave_contract_sha256
+        batch['scheduler_contract_sha256'] = sched_contract_sha256
+        if not release and not measured and sched_contract_sha256:
+            batch['contract_sha256'] = sched_contract_sha256
         if measured:
-            if handoff['source_contract_digest'] != batch['contract_sha256']:
+            if sched_contract_sha256 != batch['contract_sha256']:
                 raise ValueError('Bluezone Scheduler admitted a different Intent contract')
             batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
             write_json(batch_path, batch)
@@ -2529,6 +2821,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 observed_tokens.append(telemetry.summary(events)['metrics']['model_turns']['total_tokens'])
         if release or measured or batch_deliveries:
             provenance.append(batch)
+            scheduler_stores.append((home, task_id, dict(batch)))
         if unsettled:
             break
     progress = {}
@@ -2599,17 +2892,28 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'cost_usd': None,
         }
 
+    release_digest = scope.get('release_digest') if release and isinstance(scope, dict) else None
     try:
         handoff, board, contenders, dispatch = await asyncio.to_thread(
             bluezone_wave_dispatch.dispatch_wave, directory, inputs, gpus, deliveries, handoff,
             release=release, fresh=fresh.identity if measured else None, retry_collection=True, on_stage=on_stage,
         )
     except bluezone_wave_dispatch.WaveMeasurementError as exc:
+        if getattr(exc, 'receipt', None) and scheduler_stores:
+            _persist_scheduler_dispatch_receipts(
+                scheduler_stores, directory, exc.receipt,
+                attempt_id=spec.get('attempt_id'), release_digest=release_digest,
+            )
         if managed and not measured:
             _update_cc_scorecard(directory, spec, deliveries, exc.board['results'], diagnostic=True, board=exc.board)
         if measured and unsettled:
             raise RuntimeError(unsettled) from exc
         raise
+    if scheduler_stores:
+        _persist_scheduler_dispatch_receipts(
+            scheduler_stores, directory, dispatch,
+            attempt_id=spec.get('attempt_id'), release_digest=release_digest,
+        )
     completion = dict(status='completed', wave_id=directory.name, intent_id=provenance[0]['intent_id'],
                       lab_dispatch=dispatch, report_sha256=dispatch['report_sha256'])
     if published_attachments:

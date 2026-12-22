@@ -28,6 +28,7 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
+  matchesSelectedModel,
   type SimpleBudgetPresetId,
   type SimpleOptimizationPlan,
 } from './optimizeModel';
@@ -215,8 +216,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     [activeCampaign, blockerMessage],
   );
   const bestResult = useMemo(
-    () => extractBestSimpleResult(snapshot, plan.targetProfile),
-    [snapshot, plan.targetProfile],
+    () => extractBestSimpleResult(snapshot, plan.targetProfile, [plan.modelId, plan.modelLabel]),
+    [snapshot, plan.targetProfile, plan.modelId, plan.modelLabel],
   );
   const recentImprovements = useMemo(
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
@@ -248,6 +249,26 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
     setLaunchError(null);
   };
 
+  const bestCertifiedParentWinner = useMemo(() => {
+    const progression = snapshot?.cdr_waves?.carryover_progression ?? [];
+    const MANAGED_WINNER_RE = /^gui-wave-crun-[0-9a-f]{12}-iter[1-9]\d*-[1-9]\d*$/;
+    const selectedRefs = [plan.modelId, plan.modelLabel];
+
+    let bestScore = -1;
+    let bestCandidateId: string | null = null;
+    for (const step of progression) {
+      if (!step.best_candidate_id || !MANAGED_WINNER_RE.test(step.best_candidate_id)) continue;
+      if (step.target_profile !== plan.targetProfile) continue;
+      if (typeof step.best_decode_tok_s !== 'number' || step.best_decode_tok_s <= 0) continue;
+      if (!matchesSelectedModel(step.model, selectedRefs)) continue;
+      if (step.best_decode_tok_s > bestScore) {
+        bestScore = step.best_decode_tok_s;
+        bestCandidateId = step.best_candidate_id;
+      }
+    }
+    return bestCandidateId;
+  }, [plan.modelId, plan.modelLabel, plan.targetProfile, snapshot?.cdr_waves?.carryover_progression]);
+
   const handleStartOptimization = async () => {
     if (!plan.goal.trim()) {
       setLaunchError('Please enter a short optimization goal before starting.');
@@ -265,7 +286,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         deliveries_per_run: budget.deliveriesPerRun,
         dimension_shape: budget.dimensionShape,
         carry_over_best: true,
-        initial_parent_winner: startFromBest ? 'latest' : null,
+        initial_parent_winner: startFromBest ? bestCertifiedParentWinner : null,
         model_id: plan.modelId,
         ...(operatorLabel.trim() ? { submitted_by: operatorLabel.trim() } : {}),
       });
@@ -951,7 +972,11 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                   type="button"
                   onClick={() => setStartFromBest(true)}
                   data-testid="optimize-start-best"
-                  title="Build on top of the best previously certified winner for this hardware/model (falls back to stock llama.cpp if none exists)"
+                  title={
+                    bestCertifiedParentWinner
+                      ? `Build on top of the best previously certified winner (${bestCertifiedParentWinner})`
+                      : 'Starts from stock baseline until a certified winner exists'
+                  }
                   style={{
                     padding: '5px 11px',
                     borderRadius: 999,
@@ -981,7 +1006,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     cursor: 'pointer',
                   }}
                 >
-                  Fresh Stock llama.cpp
+                  Fresh Stock Engine
                 </button>
               </div>
             </div>

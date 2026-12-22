@@ -82,7 +82,8 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
         binary.write_bytes(b'candidate')
         binary.chmod(0o755)
         return dict(source, app=str(app), executable_sha256=sha256_file(binary), status='succeeded',
-                    image_built=False, runtime={}, runtime_libraries={})
+                    image_built=False, runtime={}, runtime_libraries={},
+                    recipe='source-only', flags=['-DGGML_CUDA=ON'], toolchain={'compiler': 'fixture'})
 
     def measure(binary, inputs, gpu, device, tier, vram_limit):
         assert device == gpus[gpu] and vram_limit == handoff['vram_limit_mib']

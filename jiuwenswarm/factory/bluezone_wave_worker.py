@@ -104,6 +104,22 @@ def restore_contenders(directory, deliveries, handoff):
     return _unique_launches(contenders)[0] if managed else contenders
 
 
+def _stream_builds(produce, measure):
+    """Start Lab on the first ready tree. Only ranking needs the entire wave."""
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import chain
+    from queue import SimpleQueue
+
+    ready = SimpleQueue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(produce, ready.put)
+        job.add_done_callback(lambda _: ready.put(None))
+        first = ready.get()
+        results = [] if first is None else measure(chain([first], iter(ready.get, None)))
+        job.result()
+        return results
+
+
 def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fresh=None):
     """Run one native wave synchronously inside the dispatcher's GPU lock context."""
     from .gui_wave_executor import (
@@ -129,12 +145,10 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
     warm_cache.mkdir(mode=0o700)
     prebuild_errors = {}
     admitted = list(_deliveries(deliveries, handoff))
-    if managed:
-        for row, _ in admitted:
-            _verify_delivery_bundle(row, row['bundle'])
-        prebuild_errors = _prebuild_shared_sources(
-            deliveries, builds, warm_cache, cuda, compiled, resident=resident)
-    for row, delivery in admitted:
+    archives = {}
+    duplicates = []
+
+    def process(row, delivery):
         build_path = builds / f"{row['id']}.json"
         if measured:
             tree = row['source']['head_tree']
@@ -143,10 +157,10 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
                            'status': 'duplicate_source', 'stage1_ok': False, 'parity': False}
                 write_json(build_path, failure)
                 failures.append(failure)
-                continue
+                return
             head_trees.add(tree)
-        _verify_delivery_bundle(row, row['bundle'])
         try:
+            _verify_delivery_bundle(row, row['bundle'])
             key = row['source']['base_commit'], row['source']['head_tree']
             if key in prebuild_errors:
                 raise RuntimeError(prebuild_errors[key])
@@ -159,6 +173,15 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
             if managed or row.get('runtime'):
                 build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
             candidate = _contender(row, build, binary, managed=managed, resident=resident)
+            if managed:
+                # One archive per source. Runtime options live in each arm's receipt.
+                if key not in archives:
+                    archive = bluezone_runtime.package_managed_build(build, binary, builds / 'archives')
+                    staged = bluezone_runtime.unpack_managed_build(archive, builds / ('.unpacked-' + row['id']))
+                    archives[key] = archive, staged
+                build['local_archive'], staged = archives[key]
+                if not resident:
+                    candidate['binary'] = staged
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
@@ -166,7 +189,7 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
                 failure.update(cell=row['cell'], quant=delivery['quant'])
             write_json(build_path, {**failure, 'release_scope': row['release_scope']} if release else failure)
             failures.append(failure)
-            continue
+            return
         if release:
             build['release_scope'] = row['release_scope']
         write_json(build_path, build)
@@ -178,10 +201,35 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
             delivery['resident'] = candidate['resident']
         contenders.append(candidate)
 
-    duplicates = []
+        write_json(directory / 'wave-handoff.json', handoff)
+
     if managed:
-        contenders, duplicates = _unique_launches(contenders)
-    write_json(directory / 'wave-handoff.json', handoff)
+        for row, _ in admitted:
+            _verify_delivery_bundle(row, row['bundle'])
+        groups = {}
+        for row, delivery in admitted:
+            key = row['source']['base_commit'], row['source']['head_tree']
+            groups.setdefault(key, []).append((row, delivery))
+
+        def ready(key, result, emit):
+            if not result['ok']:
+                prebuild_errors[key] = result['error']
+            for row, delivery in groups[key]:
+                process(row, delivery)
+            # Equivalent runtime launches always share a source key.
+            unique, repeated = _unique_launches(contenders)
+            duplicates.extend(repeated)
+            contenders.clear()
+            for candidate in unique:
+                emit(candidate)
+
+        def produce(emit):
+            _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled,
+                                     resident=resident, on_ready=lambda k, r: ready(k, r, emit))
+    else:
+        for row, delivery in admitted:
+            process(row, delivery)
+
     board_path = directory / f'{directory.name}-leaderboard.json'
 
     def leaderboard(results):
@@ -195,8 +243,12 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
     elif managed:
         options.update(fast_screen=fast_screen, resident=resident)
     results = []
-    if contenders or measured:
+    if managed:
+        results = _stream_builds(produce, lambda stream: gui_wave_lab.benchmark(
+            directory, inputs, gpus, stream, handoff['vram_limit_mib'], **options))
+    elif contenders or measured:
         results = gui_wave_lab.benchmark(directory, inputs, gpus, contenders, handoff['vram_limit_mib'], **options)
+    write_json(directory / 'wave-handoff.json', handoff)
     # A screen can reject the entire wave before either formal tier runs.
     # Retain the actual stock observations without inventing a Tier 1 pair.
     if results and not any(row.get('role') == 'baseline' for row in results):

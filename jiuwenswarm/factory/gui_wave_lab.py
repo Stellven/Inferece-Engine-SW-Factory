@@ -530,14 +530,22 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
              'executable_sha256': pins['stock']}
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
-    candidates = {row['id']: row for row in contenders}
+    candidates = {}
+
+    def register(stream):
+        for row in stream:
+            if row['id'] in candidates or row['id'] == stock['id']:
+                raise ValueError('Duplicate Bluezone candidate identity')
+            candidates[row['id']] = row
+            yield row
+
+    streaming = iter(contenders) is contenders
+    contenders = register(contenders) if streaming else list(register(contenders))
     with (_lab_gpu_locks(gpus, on_stage),
           cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions)):
         started = time.monotonic()
-        if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
-            raise ValueError('Duplicate Bluezone candidate identity')
         if fast_screen:
-            ordered = sessions.order(contenders) if sessions else contenders
+            ordered = sessions.order(contenders) if sessions and not streaming else contenders
             screens, summary = screening.screen_wave(pool, measure_pair, stock, ordered, rank_finalists)
             for row in screens.values():
                 row['quant'] = quant
@@ -555,7 +563,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         if checkpoint:
             checkpoint([preliminary_stock])
         results = []
-        for candidate in (sessions.order(contenders) if sessions else contenders):
+        for candidate in (sessions.order(contenders) if sessions and (fast_screen or not streaming) else contenders):
             if resident and screening.requires_quality(candidate.get('cdr_traits'), candidate.get('gate_policy')):
                 results.append(dict(id=candidate['id'], quant=quant, status='quality_pending',
                                     stage1_ok=None, parity=None, gpu_results={}))

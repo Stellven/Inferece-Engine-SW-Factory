@@ -2,12 +2,13 @@
 import hashlib
 from pathlib import Path
 import subprocess
+import pytest
 from types import SimpleNamespace
 
 from jiuwenswarm.ccv2 import agent_mcp
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import node_contract, node_finalize, node_worker, scheduler
-from jiuwenswarm.factory.node_check import NodeChecks
+from jiuwenswarm.factory.node_check import CheckError, NodeChecks
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import seed_plan
 
@@ -103,6 +104,27 @@ def test_direct_citation_of_native_inspector_observation(setup, monkeypatch, tmp
         # The native inspector's call ID is not a Factory attempt. Find the parent even if it was omitted.
         own_artifact, = store.read(task_id, own_ref)['source_artifacts']
         other_artifact, = store.read(task_id, refs['inspect_peer'])['source_artifacts']
+        # Granite replay cSmmGakd: a map file without a parent, inspection + its
+        # receipt, a map observation and the two host profile references.
+        store.put_artifact(task_id, 'wave-kernel-profile', b'profile', 'text/markdown', None)
+        store.append_observation(task_id, dict(obs_id='gui-cuda-op-profile', kind='cuda_op_profile',
+                                               source_artifacts=['wave-kernel-profile'],
+                                               values={'profile': 'tier3a_nsys', 'sha256': 'deadbeef'}))
+        store.append_observation(task_id, dict(obs_id='map', kind='engine_map', values={'node_id': 'inspect_engine'}))
+        current = store.read(task_id, own_ref)['host_run']['dispatch_digest']
+        roots = [own_ref, 'map', 'gui-cuda-op-profile', 'wave-kernel-profile']
+        six = [unowned['artifact_id'], own_ref, own_artifact, *roots[1:]]
+
+        def resolve(ids):
+            return checks._inspection_inputs(task, node, current, dict(refs=dict(evidence_ids=ids)))
+
+        with pytest.raises(CheckError, match='Resubmit this check') as failure:
+            resolve(six)
+        assert own_ref in str(failure.value) and own_artifact not in str(failure.value)
+        repaired = resolve(six[1:])
+        assert repaired == resolve(roots) == resolve([own_artifact, *roots[1:]])
+        assert checks._linked_evidence(task, node, repaired['refs'], binding=current)['evidence_ids'] == roots
+        assert checks._inspection_inputs(task, node, 'wrong-binding', dict(refs=dict(evidence_ids=six)))['refs']['evidence_ids'] == six
         submitted = {entry['name']: dict(refs=dict(evidence_ids=[own_artifact, other_artifact]))}
         result = checks.start(task_id, 'inspect_engine', 'cc:' + cc, candidates=submitted,
                               step_claim='Inspect workspace', background=False)

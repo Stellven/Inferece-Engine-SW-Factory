@@ -1026,7 +1026,13 @@ def main():
     if solo_arms:
         arm_by_id, matched_parts = {a['id']: a for a in meas['arms']}, set()
         for s_arm in solo_arms:
-            sb = [o for o in obligations if o['form'] == 'bound' and s_arm in o.get('arms', []) and 'off' in o.get('arms', [])]
+            sb = [
+                o for o in obligations
+                if o['form'] == 'bound'
+                and s_arm in o.get('arms', [])
+                and 'off' in o.get('arms', [])
+                and o['from'].get('origin') != 'target_requirement'
+            ]
             if not sb:
                 bad('KIND', '/obligations', f'solo arm {s_arm} must have a bound obligation distinguishing {s_arm} from off')
             ps = re.split(r';|\bwithout\b|\bwhile\b', arm_by_id[s_arm]['settings'], maxsplit=1, flags=re.I)[0]

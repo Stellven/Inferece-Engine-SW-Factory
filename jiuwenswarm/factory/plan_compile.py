@@ -106,6 +106,43 @@ class CompileError(ValueError):
         self.problems = problems
 
 
+def _cdr_patch_policy(entry, step, review_ids):
+    """Use the native patch checks for exploratory inputs to a bound matrix selector.
+
+    SCHEDULER DOCTRINE (anti-fragility):
+    1. A clean single-axis diff feeding combine_cdr is a candidate for measurement, not a
+       final correctness verdict. Bound native checks (source_workbench + optimizer verifier)
+       are the gate; never force an LLM reviewer to prove downstream Lab parity pre-merge.
+    2. Never mutate entry['briefing']['facts'] (e.g. 'cdr_patch_input=true') until ALL
+       rejection guards pass — tagging early disables fast verification on nodes that still
+       require review.
+    3. Preserve every named checker and any explicit task/step/output review gate (while
+       excluding boilerplate ontology from.origin == 'node_type_rule' reminders at wave level).
+    """
+    if step.get('kind') != 'integrate' or not entry.get('outputs'):
+        return False
+    if any(out['kind'] != 'diff' for out in entry['outputs']):
+        return False
+    if (review_ids.intersection(entry.get('requirement_ids', ())) or step.get('review')
+            or (step.get('verifier') or {}).get('review')
+            or 'semantic_assessment' in (step.get('evidence_obligations') or ())
+            or any(out.get('review') for out in step.get('outputs') or ())):
+        return False
+    native = {name for cc in entry['ccs'] for row in cc['checker']['tools']
+              if row['tool'] == f'{plan_ir.SOURCE_WORKBENCH}.{plan_ir.SOURCE_WORKBENCH_CHECK}'
+              and row.get('stage') == 'native CC execution' for name in row['outputs']}
+    if any(out['name'] not in native for out in entry['outputs']):
+        return False
+    # Only tag cdr_patch_input=true once all guards pass; tagging early disables
+    # fast verification on lanes that still require review.
+    facts = entry.setdefault('briefing', {}).setdefault('facts', [])
+    if 'cdr_patch_input=true' not in facts:
+        facts.append('cdr_patch_input=true')
+    entry['evidence_obligations'] = [ev for ev in entry['evidence_obligations'] if ev != 'semantic_assessment']
+    entry['verifier']['review'] = False
+    return True
+
+
 def _clean_text(text) -> str:
     return ' '.join(str(text or '').split())
 
@@ -1367,6 +1404,18 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 ]
                 entry['verifier'] = dict(review=False)
                 entry['ccs'] = [dict(cc='scheduler.select_cdr_wave', outputs=['combined'], checker=dict(tools=[]))]
+                # Generic ontology node_type_rule reminders (e.g. MUST-DECLARED / combined-engine
+                # must-rules) are emitted on every contract and judged at wave/Lab level, not by
+                # an LLM reviewer on each exploratory single-axis diff lane feeding combine_cdr.
+                review_ids = {
+                    str(o['id']) for o in obligations
+                    if o.get('judged_by') == 'review'
+                    and str((o.get('from') or {}).get('origin') or '') != 'node_type_rule'
+                }
+                for parent in ordered_steps:
+                    pid = parent['id']
+                    if pid in preds and _cdr_patch_policy(node_by_id[pid], parent, review_ids):
+                        derive(pid, 'cdr_patch_check', 'Check exploratory diffs through the bound native tools.')
                 derive(sid, 'cdr_matrix_merge', 'bound scheduler.select_cdr_wave for host-direct CDR matrix expansion (role=merge)')
             if isinstance(norm_ir.get('merge'), dict):
                 derive(sid, 'choice', f'merge option {norm_ir["merge"]["option"]}: {norm_ir["merge"]["why"]}')

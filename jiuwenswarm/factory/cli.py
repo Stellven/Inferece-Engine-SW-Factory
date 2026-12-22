@@ -89,6 +89,7 @@ def _operator_view(data, state, home):
     task_id = data['tasks'][0]['task_id']
     pause = current_in(data)
     pause_count = sum(r.get('kind') == KIND and r.get('task_id', task_id) == task_id
+                      and (r.get('values') or {}).get('action') != 'pause_settled'
                       for r in data.get('observations', []))
     held = {}
     try:

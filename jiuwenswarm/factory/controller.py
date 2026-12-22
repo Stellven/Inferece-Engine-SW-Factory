@@ -645,6 +645,21 @@ class Controller:
         state['tick'] = None
         state['finished'] = self.clock()
         self._save(task_id, state)
+        if outcome == 'paused':
+            from . import run_pause
+            paused = run_pause.current(self.store, task_id)
+            if paused and not paused.get('settled'):
+                run_pause.settle(
+                    self.store,
+                    task_id,
+                    pause_id=paused['obs_id'],
+                    checkpoint=dict(
+                        outcome=outcome,
+                        turns=state.get('turns', 0),
+                        pending_attempts=list(state.get('pending_attempts', [])),
+                        stop_reason=state.get('stop_reason'),
+                    ),
+                )
         return self.status(task_id)
 
     def _custody_complete(self, task):
@@ -857,7 +872,13 @@ class Controller:
                     _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
                     if (_first_node and not any(work['runnable'][0].get('capsule_repairs', {}).get(kind)
                                         for kind in ('scheduler_exhaustion', 'host_preflight'))
-                            and execute_direct_node(self.store, task_id, _first_node)):
+                            and (direct := execute_direct_node(self.store, task_id, _first_node))
+                            # A cached matrix manifest is input to the node turn.
+                            # Treating it as completion would spin on the same artifact.
+                            # SCHEDULER DOCTRINE: Treat completed=True host-direct runs as done;
+                            # only fall back to a serial actor turn when direct work is advisory.
+                            and (direct.get('mode') not in {'direct_combine_cdr', 'direct_matrix_build'}
+                                 or direct.get('completed'))):
                         state['idle_turns'] = 0
                         self._save(task_id, state)
                         continue
@@ -1447,7 +1468,8 @@ class Controller:
             held = {n['node_id']: n['hold'] for n in plan_get(self.store, task_id)['nodes'] if n.get('hold')}
         except Exception:  # noqa: BLE001 - a task without a plan holds nothing
             held = {}
-        pause_keys = ('reason', 'by', 'at', 'cancel_jobs', 'obs_id', 'failure_classification', 'scheduler_turn')
+        pause_keys = ('reason', 'by', 'at', 'cancel_jobs', 'obs_id', 'failure_classification', 'scheduler_turn',
+                      'state', 'settled', 'settled_at', 'checkpoint')
         return dict(paused=None if pause is None else {k: pause[k] for k in pause_keys if k in pause},
                     held_nodes=held, pause_records=len(records(self.store, task_id)),
                     pending_operator_notes=pending_summary(self.home, task_id, state))

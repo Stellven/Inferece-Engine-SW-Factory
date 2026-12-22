@@ -431,19 +431,94 @@ export interface SimpleOptimizationResult {
   updatedAtIso: string | null;
 }
 
+function normalizeModelToken(raw: string | null | undefined): string {
+  return (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^.*\//, '')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/**
+ * Derive canonical normalized tokens for a model identifier or display label:
+ * - full basename token (e.g. "model/granite-4.0-h-tiny" -> "granite40htiny")
+ * - vendor-prefix-stripped token when display label has "Vendor ModelName" (e.g. "IBM Granite-4.0-H-Tiny" -> "granite40htiny")
+ * Never uses arbitrary suffix matching (prevents "qwen3-8b" colliding with "distill-qwen3-8b").
+ */
+function canonicalModelTokens(raw: string | null | undefined): { exact: string[]; family: string | null } {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown' || trimmed.toLowerCase() === 'unavailable') {
+    return { exact: [], family: null };
+  }
+  const base = trimmed.replace(/^.*\//, '').trim();
+  const full = normalizeModelToken(base);
+  const exact = full ? [full] : [];
+  // Strip a leading single-word vendor prefix separated by whitespace (e.g. "IBM Granite-4.0-H-Tiny", "LiquidAI LFM2.5-24B-A2B")
+  const spaceIdx = base.indexOf(' ');
+  if (spaceIdx > 0) {
+    const afterVendor = normalizeModelToken(base.slice(spaceIdx + 1));
+    if (afterVendor && afterVendor.length >= 4 && !exact.includes(afterVendor)) {
+      exact.push(afterVendor);
+    }
+  }
+  // Leading family segment before first dash/underscore/space/dot (e.g. "mimo-v2.6-flash-mopd" -> "mimo")
+  const familyMatch = base.toLowerCase().match(/^([a-z][a-z0-9]{2,})(?:[-_\s.]|$)/);
+  const family = familyMatch ? familyMatch[1] : null;
+  return { exact, family };
+}
+
+export function matchesSelectedModel(
+  waveModelRaw: string | null | undefined,
+  selectedModel?: string | readonly (string | null | undefined)[] | null,
+): boolean {
+  const wave = canonicalModelTokens(waveModelRaw);
+  if (wave.exact.length === 0) return false;
+  const rawSelected = Array.isArray(selectedModel)
+    ? selectedModel
+    : selectedModel !== undefined && selectedModel !== null
+      ? [selectedModel]
+      : [];
+  for (const ref of rawSelected) {
+    const sel = canonicalModelTokens(ref);
+    if (sel.exact.length === 0) continue;
+    if (sel.exact.some((t) => wave.exact.includes(t))) return true;
+    // Allow exact single-word family alias recorded in benchmark receipts (e.g. wave "MiMo" vs catalog "model/mimo-v2.6-flash-mopd")
+    const waveIsSingleWordFamily = wave.exact.length === 1 && wave.family !== null && wave.exact[0] === wave.family;
+    if (waveIsSingleWordFamily && sel.family !== null && wave.family === sel.family) return true;
+  }
+  return false;
+}
+
+function honestWaveModelLabel(raw: string | null | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') {
+    return 'Unlabeled model';
+  }
+  return trimmed;
+}
+
 export function extractBestSimpleResult(
   snapshot: CockpitSnapshot | null,
   targetProfile: HardwareProfileId,
+  selectedModel?: string | readonly (string | null | undefined)[] | null,
 ): SimpleOptimizationResult | null {
   const waves = snapshot?.cdr_waves?.waves ?? [];
-  const scoped = waves.filter(
-    (w) =>
-      w.target_profile === targetProfile &&
-      typeof w.best_decode_tok_s === 'number' &&
-      w.best_decode_tok_s > 0 &&
-      typeof w.stock_baseline_decode === 'number' &&
-      w.stock_baseline_decode > 0,
-  );
+  const rawSelected = Array.isArray(selectedModel)
+    ? selectedModel
+    : selectedModel !== undefined && selectedModel !== null
+      ? [selectedModel]
+      : [];
+  const hasSelection = rawSelected.some((v) => typeof v === 'string' && v.trim().length > 0);
+  const hasValidSelection = rawSelected.some((v) => canonicalModelTokens(v).exact.length > 0);
+  if (hasSelection && !hasValidSelection) return null;
+
+  const scoped = waves.filter((w) => {
+    if (w.target_profile !== targetProfile) return false;
+    if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) return false;
+    if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) return false;
+    if (hasSelection && !matchesSelectedModel(w.model, rawSelected)) return false;
+    return true;
+  });
   if (scoped.length === 0) return null;
 
   const bestWave = scoped.reduce((best, cur) =>
@@ -454,7 +529,7 @@ export function extractBestSimpleResult(
   const speedupX = bestWave.best_speedup_x ?? Number((afterTokS / beforeTokS).toFixed(2));
   const bestCandidate = bestWave.candidates.find((c) => c.id === bestWave.best_candidate_id)
     ?? bestWave.candidates.find((c) => c.decode_tok_s === afterTokS);
-  const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
+  const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
   const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === targetProfile)?.shortLabel ?? targetProfile;
 
   return {
@@ -462,7 +537,7 @@ export function extractBestSimpleResult(
     afterTokS,
     speedupX,
     parityVerified,
-    modelLabel: bestWave.model && bestWave.model !== 'unknown' ? bestWave.model : 'IBM Granite-4.0-H-Tiny',
+    modelLabel: honestWaveModelLabel(bestWave.model),
     hardwareLabel: hwLabel,
     updatedAtIso: bestWave.updated_at_iso ?? null,
   };
@@ -497,9 +572,9 @@ export function extractRecentSimpleImprovements(
     const bestCandidate =
       w.candidates.find((c) => c.id === w.best_candidate_id) ??
       w.candidates.find((c) => c.decode_tok_s === afterTokS);
-    const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
+    const parityVerified = bestCandidate?.parity === true && bestCandidate?.stage1 === true;
     rows.push({
-      modelLabel: w.model && w.model !== 'unknown' ? w.model : (hwLabel || w.target_profile || 'Model'),
+      modelLabel: honestWaveModelLabel(w.model),
       hardwareLabel: hwLabel,
       beforeTokS,
       afterTokS,

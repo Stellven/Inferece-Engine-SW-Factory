@@ -387,7 +387,8 @@ def _snapshot(store, task_id):
                 if kind in buckets:
                     nodes[values['node_id']][buckets[kind]].append(values)
                 elif kind == run_pause.KIND:
-                    pause_history.append(values)
+                    if values.get('action') != 'pause_settled':
+                        pause_history.append(values)
                 elif kind == parallel.INTEGRATION_KIND:
                     integration = values  # includes a failed integration, even after an earlier success
                 else:

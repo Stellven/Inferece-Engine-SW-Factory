@@ -883,6 +883,25 @@ def merge_conflict_view(host, task_id, node):
                          for r in merge_reopens(host, task_id, node['node_id'])])
 
 
+def _source_access(task, prelim, known, advisory):
+    """Describe checkout prerequisites separately from node effects. Never grant authority."""
+    cc = 'factory.source_workbench'
+    eligible = (prelim.get('work') or {}).get('eligible_ccs')
+    if (prelim.get('kind') != 'inspect' or cc not in known
+            or (eligible and cc not in eligible and not advisory)):
+        return None
+    ceiling = prelim.get('authority_ceiling') or {}
+    effects = set(task.get('allowed_effects') or ())
+    local = (task.get('constraints') or {}).get('local_commits') is True
+    readable = (local and 'workspace.write' in effects and ceiling.get('workspace') in ('read', 'write')
+                and {'workspace.read', 'process.exec'} <= effects.intersection(ceiling.get('effects') or ()))
+    row = known[cc]
+    reads = [op for op in ('inspect', 'read') if readable and op in row['capabilities']
+             and row.get('capability_roles', {}).get(op) == 'actor']
+    return dict(cc=cc, task_local_commits=local, task_workspace_write='workspace.write' in effects,
+                node_source_reads=reads, purpose='Pinned file anchors, symbols and call paths.')
+
+
 def finalize_brief(store, task_id, node_id, *, model_packet=False):
     from .contract import load_for_task
     from .node_finalize import draft_final
@@ -940,6 +959,8 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  latest_operator_note=None, budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
     if model_packet:
+        if access := _source_access(task, prelim, known, planner_advice):
+            fixed['source_access'] = access
         notes = _operator_notes(host, task_id, 1200)
         current_note = next((note for scope in (node_id, None) for note in reversed(notes)
                              if note.get('text') and note.get('node_id') == scope), None)
@@ -995,6 +1016,7 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
             reading='factory.scheduler.capsule {"id", "path"?, "offset"?} reads any capsule file; '
                     'factory.scheduler.evidence {"id", "offset"?} reads any record of this task in full.',
             rule='The final contract may be more concrete or stricter than the preliminary one, never weaker. '
+                 'For initial binding-only decisions send final={"ccs":[...]} and inherit the rest from draft_final. '
                  'Fill every slot, keep every criterion word for word, keep limits at or under the ceiling, '
                  'bind capsules in ccs, and keep the single node verifier. For checker.tools, select an eligible row '
                  'from the capsule\'s checker_tools_by_output for the actual output. Each row has tool (fully qualified '
@@ -1034,7 +1056,7 @@ PAGED_LISTS = (('history', 'operator', 'host_readings'), ('history', 'operator',
                ('failure', 'revisions'), ('failure', 'fix_notes'))
 # Kept whatever the budget: what the node is and the identities of what it takes.
 CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'draft_final', 'inputs', 'limits_left', 'budget_left',
-        'latest_operator_note', 'bounds', 'reading', 'rule')
+        'latest_operator_note', 'source_access', 'bounds', 'reading', 'rule')
 REVISE_CORE = ('failure', 'current_final', 'draft_final', 'briefing')
 
 

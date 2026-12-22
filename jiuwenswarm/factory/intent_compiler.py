@@ -39,8 +39,6 @@ from .redact import sanitize
 from . import ai_planner, footage, intent_prompt, model_catalog, requirements as req
 from .variant_matrix import parse_dimension_shape, parse_dimension_spec
 
-build_delta_prompt = intent_prompt.build_delta_prompt
-
 ROUNDS = 3
 
 
@@ -1016,9 +1014,553 @@ _TAG_REPAIR_HINTS: dict[str, str] = {
     'KIND': 'Satisfy every owed obligation item and required arm pairing for the chosen `objective.kind`.',
     'SHAPE': 'Match `references/decision.schema.json` (required fields, value types, no unknown keys).',
 }
-_FINDING_LINE_RE = re.compile(r'^\s*\[([A-Z_]+)\]\s*(.*)$')
+_TAG_ALIASES: dict[str, str] = {
+    'DECISION-SHAPE': 'SHAPE',
+}
+_FINDING_LINE_RE = re.compile(r'^\s*\[([A-Z][A-Z0-9_-]*)\]\s*(.*)$')
+_FINDING_PATH_MSG_RE = re.compile(r'^(/(?:\S*)|[A-Za-z0-9_.-]+#/\S*):\s+(.*)$')
+_ADDITIONAL_PROPS_RE = re.compile(r'Additional properties are not allowed \(([^)]*)\)', re.I)
+_UNEXPECTED_PROP_NAME_RE = re.compile(r"'([^']+)'")
 # Matches check_core.py's canonical ASCII identifier boundary (P2-01).
 PART_ID_BOUNDARY_FMT = r'(?<![A-Za-z0-9_-]){}(?![A-Za-z0-9_-])'
+_MAX_INVENTORY_ITEMS = 24
+_MAX_INVENTORY_FINDINGS = 16
+
+
+def _normalize_finding_tag(raw_tag: str) -> str:
+    tag = (raw_tag or '').strip().upper()
+    return _TAG_ALIASES.get(tag, tag)
+
+
+def _split_finding_body(body: str) -> tuple[str, str]:
+    text = (body or '').strip()
+    if m := _FINDING_PATH_MSG_RE.match(text):
+        return m.group(1), m.group(2).strip()
+    return '', text
+
+
+def _parse_findings(
+    errors_text: str,
+    check_findings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return canonical structured findings merged from structured check.json and text lines."""
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for rec in check_findings or ():
+        if not isinstance(rec, dict):
+            continue
+        raw_tag = str(rec.get('raw_tag') or rec.get('tag') or '').strip().upper()
+        if not raw_tag:
+            continue
+        tag = _normalize_finding_tag(raw_tag)
+        path = str(rec.get('path') or '').strip()
+        message = str(rec.get('message') or '').strip()
+        key = (tag, path, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {k: v for k, v in rec.items() if k not in ('tag', 'raw_tag', 'path', 'message')}
+        entry.update({'raw_tag': raw_tag, 'tag': tag, 'path': path, 'message': message})
+        results.append(entry)
+    for line in (errors_text or '').splitlines():
+        m = _FINDING_LINE_RE.match(line)
+        if not m:
+            continue
+        raw_tag = m.group(1).strip().upper()
+        tag = _normalize_finding_tag(raw_tag)
+        path, message = _split_finding_body(m.group(2))
+        key = (tag, path, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append({'raw_tag': raw_tag, 'tag': tag, 'path': path, 'message': message})
+    return results
+
+
+def _load_decision_schema(onto: Path | str | None = None) -> dict[str, Any] | None:
+    rel = Path('compiler') / 'references' / 'decision.schema.json'
+    candidates = (
+        *((ontology_root(onto) / rel,) if onto else ()),
+        ontology_root() / rel,
+        _bundled_ontology_root() / rel,
+    )
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            loaded = json.loads(cand.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            return loaded
+    return None
+
+
+def _resolve_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    seen_refs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    if not isinstance(node, dict):
+        return {}
+    ref = node.get('$ref')
+    if isinstance(ref, str) and ref.startswith('#/$defs/') and ref not in seen_refs:
+        target = defs.get(ref.removeprefix('#/$defs/'))
+        if isinstance(target, dict):
+            resolved = _resolve_schema_node(target, defs, seen_refs | {ref})
+            if len(node) == 1:
+                return resolved
+            merged = dict(resolved)
+            for k, v in node.items():
+                if k != '$ref':
+                    merged[k] = v
+            return merged
+    return node
+
+
+def _not_forbids_prop(not_node: Any, prop_name: str) -> bool:
+    if not isinstance(not_node, dict):
+        return False
+    req_list = not_node.get('required')
+    if isinstance(req_list, list) and prop_name in req_list:
+        return True
+    for branch_key in ('anyOf', 'oneOf'):
+        branches = not_node.get(branch_key)
+        if isinstance(branches, list) and any(_not_forbids_prop(b, prop_name) for b in branches):
+            return True
+    return False
+
+
+def _forbidden_conditions_for_prop(obj_schema: dict[str, Any], prop_name: str) -> list[str]:
+    conds: list[str] = []
+    candidates = [obj_schema]
+    all_of = obj_schema.get('allOf')
+    if isinstance(all_of, list):
+        candidates.extend(item for item in all_of if isinstance(item, dict))
+    for cand in candidates:
+        if_node = cand.get('if')
+        then_node = cand.get('then')
+        if not isinstance(if_node, dict) or not isinstance(then_node, dict):
+            continue
+        if not _not_forbids_prop(then_node.get('not'), prop_name):
+            continue
+        if_props = if_node.get('properties')
+        if not isinstance(if_props, dict):
+            continue
+        parts = [
+            f'{k}: {v["const"]}'
+            for k, v in if_props.items()
+            if isinstance(v, dict) and 'const' in v
+        ]
+        if parts:
+            label = ', '.join(parts)
+            if label not in conds:
+                conds.append(label)
+    return conds
+
+
+def _schema_property_placements(schema: dict[str, Any], prop_name: str) -> list[tuple[str, list[str]]]:
+    defs = schema.get('$defs') if isinstance(schema.get('$defs'), dict) else {}
+    found: list[tuple[str, list[str]]] = []
+    seen_paths: set[str] = set()
+
+    def _walk(node: Any, path: str, active_refs: frozenset[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        ref = node.get('$ref')
+        if isinstance(ref, str) and ref.startswith('#/$defs/'):
+            if ref in active_refs:
+                return
+            next_refs = active_refs | {ref}
+            resolved = _resolve_schema_node(node, defs, active_refs)
+        else:
+            next_refs = active_refs
+            resolved = node
+        props = resolved.get('properties')
+        if isinstance(props, dict):
+            if prop_name in props:
+                display = path or '/'
+                if display not in seen_paths:
+                    seen_paths.add(display)
+                    found.append((display, _forbidden_conditions_for_prop(resolved, prop_name)))
+            for key, child in props.items():
+                child_path = f'{path}.{key}' if path else key
+                _walk(child, child_path, next_refs)
+        items = resolved.get('items')
+        if isinstance(items, dict):
+            _walk(items, f'{path}[]' if path else '[]', next_refs)
+        for comb in ('anyOf', 'oneOf', 'allOf'):
+            branches = resolved.get(comb)
+            if isinstance(branches, list):
+                for branch in branches:
+                    _walk(branch, path, next_refs)
+
+    _walk(schema, '', frozenset())
+    return found
+
+
+def _schema_allowed_keys_at_path(schema: dict[str, Any], pointer_path: str) -> list[str]:
+    defs = schema.get('$defs') if isinstance(schema.get('$defs'), dict) else {}
+    cur = _resolve_schema_node(schema, defs)
+    segments = [seg for seg in (pointer_path or '/').split('/') if seg]
+    for seg in segments:
+        cur = _resolve_schema_node(cur, defs)
+        if isinstance(cur.get('properties'), dict) and seg in cur['properties']:
+            cur = _resolve_schema_node(cur['properties'][seg], defs)
+        elif seg.isdigit() and isinstance(cur.get('items'), dict):
+            cur = _resolve_schema_node(cur['items'], defs)
+        else:
+            return []
+    props = cur.get('properties')
+    return list(props.keys()) if isinstance(props, dict) else []
+
+
+def _format_shape_guidance(
+    shape_findings: list[dict[str, Any]],
+    *,
+    onto: Path | str | None = None,
+) -> list[str]:
+    schema = _load_decision_schema(onto)
+    lines: list[str] = []
+    saw_generic = False
+    for finding in shape_findings:
+        raw_tag = finding.get('raw_tag') or 'SHAPE'
+        err_path = finding.get('path') or '/'
+        msg = finding.get('message') or ''
+        ap_match = _ADDITIONAL_PROPS_RE.search(msg)
+        bad_props = _UNEXPECTED_PROP_NAME_RE.findall(ap_match.group(1)) if ap_match else []
+        if not bad_props or schema is None:
+            if not saw_generic:
+                prefix = f'[{raw_tag}] '
+                base = _TAG_REPAIR_HINTS['SHAPE']
+                loc = f' (at `{err_path}`)' if finding.get('path') else ''
+                lines.append(f'- {prefix}{base}{loc}')
+                saw_generic = True
+            continue
+        for prop in dict.fromkeys(bad_props):
+            placements = _schema_property_placements(schema, prop)
+            if placements:
+                place_parts = []
+                for place_path, forbidden in placements:
+                    if forbidden:
+                        place_parts.append(f'`{place_path}` (forbidden when {", ".join(f"`{c}`" for c in forbidden)})')
+                    else:
+                        place_parts.append(f'`{place_path}`')
+                note = (
+                    f'Key `{prop}` is not allowed at `{err_path}` — valid schema placement: '
+                    f'{"; ".join(place_parts)}. Do NOT guess which scope part owns `{prop}`; '
+                    f'place it explicitly on the intended entry or remove it.'
+                )
+            else:
+                allowed = _schema_allowed_keys_at_path(schema, err_path)
+                allowed_text = ', '.join(f'`{k}`' for k in allowed) if allowed else 'see `references/decision.schema.json`'
+                note = (
+                    f'Key `{prop}` is not allowed at `{err_path}` — remove it or move it to a valid key. '
+                    f'Allowed keys at `{err_path}`: {allowed_text}.'
+                )
+            bullet = f'- [{raw_tag}] {note}'
+            if bullet not in lines:
+                lines.append(bullet)
+    return lines
+
+
+def _classify_obligations(decision_doc: dict[str, Any] | None) -> dict[str, list[str]]:
+    classes: dict[str, list[str]] = {'source_change': [], 'build': [], 'evidence': []}
+    obs = decision_doc.get('obligations') if isinstance(decision_doc, dict) else None
+    if not isinstance(obs, list):
+        return classes
+    for ob in obs:
+        if not isinstance(ob, dict) or not isinstance(ob.get('id'), str) or not ob['id'].strip():
+            continue
+        oid = ob['id'].strip()
+        deliv = ob.get('deliverable') if isinstance(ob.get('deliverable'), dict) else {}
+        dk = deliv.get('kind')
+        if dk == 'source_change':
+            classes['source_change'].append(oid)
+        elif dk == 'build' and deliv.get('named') != 'clean_rebuild':
+            classes['build'].append(oid)
+        elif dk == 'evidence':
+            classes['evidence'].append(oid)
+    for k in classes:
+        classes[k] = sorted(dict.fromkeys(classes[k]))
+    return classes
+
+
+def _effective_delivery_mode(
+    decision_doc: dict[str, Any] | None,
+    ground_doc: dict[str, Any] | None,
+    errors_text: str,
+) -> str:
+    if isinstance(decision_doc, dict) and isinstance(decision_doc.get('delivery'), dict):
+        mode = decision_doc['delivery'].get('mode')
+        if mode in ('source_only', 'built'):
+            return str(mode)
+    if isinstance(ground_doc, dict):
+        req_obj = ground_doc.get('request') if isinstance(ground_doc.get('request'), dict) else {}
+        grd = req_obj.get('grounding') if isinstance(req_obj.get('grounding'), dict) else {}
+        deliv = grd.get('delivery') if isinstance(grd.get('delivery'), dict) else {}
+        mode = deliv.get('mode')
+        if mode in ('source_only', 'built'):
+            return str(mode)
+    if 'source_only mode' in (errors_text or ''):
+        return 'source_only'
+    return 'built'
+
+
+def _format_dependency_guidance(
+    dep_findings: list[dict[str, Any]],
+    *,
+    decision_doc: dict[str, Any] | None = None,
+    ground_doc: dict[str, Any] | None = None,
+    errors_text: str = '',
+) -> list[str]:
+    inferred_avail = _classify_obligations(decision_doc)
+    has_any_inferred = any(inferred_avail.values())
+    has_structured = any(
+        isinstance(f.get('available_obligations'), dict) or f.get('missing_ancestor_class')
+        for f in dep_findings
+    )
+    if not has_structured and not has_any_inferred:
+        return [f'- [DEPENDENCY] {_TAG_REPAIR_HINTS["DEPENDENCY"]}']
+
+    lines: list[str] = []
+    for f in dep_findings:
+        raw_tag = f.get('raw_tag') or 'DEPENDENCY'
+        msg = str(f.get('message') or '')
+        mode = str(f.get('delivery_mode') or _effective_delivery_mode(decision_doc, ground_doc, errors_text))
+        avail_raw = f.get('available_obligations')
+        avail = {
+            k: list(avail_raw.get(k) or []) if isinstance(avail_raw, dict) else list(inferred_avail[k])
+            for k in ('source_change', 'build', 'evidence')
+        }
+        existing_builds = list(f['existing_build_ids']) if isinstance(f.get('existing_build_ids'), list) else list(avail['build'])
+        missing_cls = f.get('missing_ancestor_class')
+        if not missing_cls:
+            if 'must depend on build' in msg:
+                missing_cls = 'build'
+            elif 'must depend on source_change' in msg:
+                missing_cls = 'source_change'
+        oid = f.get('obligation_id')
+        if not oid and (m := re.match(r'^/obligations/([^/]+)/', str(f.get('path') or ''))):
+            oid = m.group(1)
+        if not missing_cls:
+            bullet = f'- [{raw_tag}] {_TAG_REPAIR_HINTS["DEPENDENCY"]}'
+            if bullet not in lines:
+                lines.append(bullet)
+            continue
+        target_ids = avail.get(missing_cls) or []
+        action = (
+            f'add an existing `{missing_cls}` obligation ID ({target_ids}) to `{oid or "the flagged obligation"}` `depends_on`'
+            if target_ids
+            else f'add a `{missing_cls}` obligation and wire `depends_on`'
+        )
+        chain_note = (
+            'When a `build` obligation exists, `evidence` must reach `build` (even in `source_only` mode), and `build` must reach `source_change`.'
+            if existing_builds
+            else ('In `source_only` mode with no `build` obligation, `evidence` must reach `source_change`.' if mode == 'source_only' else 'Ensure `build` depends on `source_change` and `evidence` depends on `build`.')
+        )
+        bullet = (
+            f'- [{raw_tag}] delivery_mode=`{mode}`, missing_ancestor_class=`{missing_cls}`, '
+            f'existing_build_ids={existing_builds}, '
+            f'available_obligations={{source_change: {avail["source_change"]}, build: {avail["build"]}, evidence: {avail["evidence"]}}}: '
+            f'{action}. {chain_note}'
+        )
+        if bullet not in lines:
+            lines.append(bullet)
+    return lines or [f'- [DEPENDENCY] {_TAG_REPAIR_HINTS["DEPENDENCY"]}']
+
+
+def _compact_list(items: list[str], limit: int = _MAX_INVENTORY_ITEMS) -> str:
+    if len(items) <= limit:
+        return ', '.join(items)
+    kept = items[:limit]
+    return f'{", ".join(kept)}, (+{len(items) - limit} more)'
+
+
+def _safe_load_decision_doc(previous_yaml: str | None, decision_doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(decision_doc, dict):
+        return decision_doc
+    if not previous_yaml or not previous_yaml.strip():
+        return None
+    try:
+        loaded = _load_decision_yaml(_quote_yaml11_arms(_reply_body(previous_yaml)))
+    except (yaml.YAMLError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _build_retry_preservation_inventory(
+    *,
+    decision_doc: dict[str, Any] | None,
+    ground_doc: dict[str, Any] | None,
+    checks_doc: dict[str, Any] | None,
+    findings: list[dict[str, Any]],
+    onto: Path | str | None = None,
+    errors_text: str = '',
+) -> str:
+    """Build a compact, deterministic inventory of required items, target requirements, existing bindings, and findings."""
+    sections: list[str] = []
+    obj = decision_doc.get('objective') if isinstance(decision_doc, dict) and isinstance(decision_doc.get('objective'), dict) else {}
+    kind = str(obj.get('kind') or '').strip()
+    terms = obj.get('in_target_terms') if isinstance(obj.get('in_target_terms'), dict) else {}
+    optional = bool(terms.get('optional'))
+    delivery_mode = _effective_delivery_mode(decision_doc, ground_doc, errors_text)
+    obs = [o for o in (decision_doc.get('obligations') or []) if isinstance(o, dict)] if isinstance(decision_doc, dict) else []
+
+    if kind and isinstance(checks_doc, dict) and isinstance((checks_doc.get('kinds') or {}).get(kind), dict):
+        owes = checks_doc['kinds'][kind].get('owes') or []
+        aimed_ids = (
+            list(terms['requirements'])
+            if isinstance(terms.get('requirements'), list) and terms.get('requirements')
+            else ([str(terms['aims_at'])] if terms.get('aims_at') else [])
+        )
+        by_item: dict[str, list[dict[str, Any]]] = {}
+        for o in obs:
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            item = src.get('item')
+            if isinstance(item, str) and item:
+                by_item.setdefault(item, []).append(o)
+        required_labels: list[str] = []
+        optional_labels: list[str] = []
+        missing_labels: list[str] = []
+        for entry in owes:
+            if not isinstance(entry, dict) or not entry.get('item'):
+                continue
+            when = entry.get('when')
+            if (when == 'optional' and not optional) or (when == 'not_optional' and optional):
+                continue
+            item = str(entry['item'])
+            if when == 'not_source_only' and delivery_mode == 'source_only':
+                optional_labels.append(f'{item} (optional in source_only)')
+                continue
+            required_labels.append(item)
+            met_by = by_item.get(item, [])
+            if entry.get('per') == 'aimed_requirement' and aimed_ids:
+                for rid in aimed_ids:
+                    if not any(
+                        (isinstance(o.get('from'), dict) and o['from'].get('requirement') == rid)
+                        or (isinstance(o.get('deliverable'), dict) and o['deliverable'].get('named') == rid)
+                        for o in met_by
+                    ):
+                        missing_labels.append(f'{item} for {rid}')
+            elif not met_by:
+                missing_labels.append(item)
+        req_text = _compact_list(required_labels) if required_labels else 'none'
+        if optional_labels:
+            req_text += f' ({"; ".join(optional_labels)})'
+        sections.append(f'- Required obligation items (`objective.kind={kind}`, `delivery={delivery_mode}`): {req_text}')
+        sections.append(f'- Missing required obligation items: {_compact_list(missing_labels) if missing_labels else "none"}')
+
+    target = ground_doc.get('target') if isinstance(ground_doc, dict) and isinstance(ground_doc.get('target'), dict) else {}
+    raw_reqs = target.get('requirements') if isinstance(target.get('requirements'), list) else []
+    reqs_by_id = {
+        str(r['id']): r
+        for r in raw_reqs
+        if isinstance(r, dict) and isinstance(r.get('id'), str) and r['id'].strip()
+    }
+    if reqs_by_id:
+        ref_fn = None
+        try:
+            ref_fn = _ontology_script('grounding_checks.py', onto).obligation_referenced_reqs
+        except Exception:
+            ref_fn = None
+        cov_by_req: dict[str, list[str]] = {rid: [] for rid in reqs_by_id}
+        for o in obs:
+            oid = str(o.get('id') or '').strip()
+            if not oid:
+                continue
+            if ref_fn is not None:
+                matched = ref_fn(o, reqs_by_id)
+            else:
+                src = o.get('from') if isinstance(o.get('from'), dict) else {}
+                deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+                matched = {
+                    rid for rid in [src.get('requirement'), *(deliv.get('verifies') or [])]
+                    if isinstance(rid, str) and rid in reqs_by_id
+                }
+            for rid in matched:
+                cov_by_req[rid].append(oid)
+        not_obs = {
+            str(x['requirement'])
+            for x in (decision_doc.get('not_observed') or [] if isinstance(decision_doc, dict) else [])
+            if isinstance(x, dict) and isinstance(x.get('requirement'), str)
+        }
+        flagged_uncovered = {
+            m.group(1)
+            for f in findings
+            if f.get('tag') == 'COVER' and (m := re.search(r'target requirement (\S+) is neither observed', f.get('message') or ''))
+        }
+        covered_labels: list[str] = []
+        uncovered_labels: list[str] = []
+        for rid in sorted(reqs_by_id):
+            rkind = str(reqs_by_id[rid].get('kind') or 'unknown')
+            if rid in not_obs and rid not in flagged_uncovered:
+                covered_labels.append(f'{rid}(not_observed)')
+            elif cov_by_req[rid] and rid not in flagged_uncovered:
+                covered_labels.append(f'{rid}({",".join(sorted(dict.fromkeys(cov_by_req[rid])))})')
+            else:
+                uncovered_labels.append(f'{rid} ({rkind})')
+        sections.append(f'- Mandatory target requirements: {_compact_list(sorted(reqs_by_id))}')
+        sections.append(f'- Uncovered target requirements: {_compact_list(uncovered_labels) if uncovered_labels else "none"}')
+        if covered_labels:
+            sections.append(f'- Covered target requirements to preserve: {_compact_list(covered_labels)}')
+
+    if obs:
+        ob_summaries: list[str] = []
+        for o in obs:
+            oid = str(o.get('id') or '').strip()
+            if not oid:
+                continue
+            tags: list[str] = []
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            if src.get('item'):
+                tags.append(str(src['item']))
+            if src.get('requirement'):
+                tags.append(f'req:{src["requirement"]}')
+            deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+            if deliv.get('kind'):
+                tags.append(str(deliv['kind']))
+            deps = [str(d) for d in (o.get('depends_on') or []) if isinstance(d, str)] if isinstance(o.get('depends_on'), list) else []
+            if deps:
+                tags.append(f'deps=[{",".join(deps)}]')
+            ob_summaries.append(f'{oid}({",".join(tags)})' if tags else oid)
+        if ob_summaries:
+            sections.append(f'- Existing obligations to preserve: {_compact_list(ob_summaries)}')
+
+    if isinstance(decision_doc, dict):
+        scope = decision_doc.get('scope') if isinstance(decision_doc.get('scope'), dict) else {}
+        parts = scope.get('parts') if isinstance(scope.get('parts'), list) else []
+        part_labels = [
+            f'{p["node_type"]}({p.get("role", "?")})'
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get('node_type'), str) and p['node_type'].strip()
+        ]
+        if part_labels:
+            sections.append(f'- Existing scope.parts to preserve: {_compact_list(part_labels)}')
+        arms = decision_doc.get('arms') if isinstance(decision_doc.get('arms'), dict) else {}
+        arm_list = arms.get('list') if isinstance(arms.get('list'), list) else []
+        arm_labels = [
+            f'{a["id"]}({a["role"]})' if a.get('role') else str(a['id'])
+            for a in arm_list
+            if isinstance(a, dict) and isinstance(a.get('id'), str) and a['id'].strip()
+        ]
+        if arm_labels:
+            sections.append(f'- Existing arms to preserve: {_compact_list(arm_labels)}')
+
+    if findings:
+        f_labels: list[str] = []
+        for f in findings[:_MAX_INVENTORY_FINDINGS]:
+            raw_tag = f.get('raw_tag') or f.get('tag') or 'FINDING'
+            path = f.get('path') or ''
+            msg = _clip_line(str(f.get('message') or ''), 120)
+            f_labels.append(f'[{raw_tag}] {path}: {msg}' if path else f'[{raw_tag}] {msg}')
+        if len(findings) > _MAX_INVENTORY_FINDINGS:
+            f_labels.append(f'(+{len(findings) - _MAX_INVENTORY_FINDINGS} more)')
+        sections.append('- Unresolved findings: ' + '; '.join(f_labels))
+
+    if not sections:
+        return ''
+    return '### Retry Preservation Inventory\n' + '\n'.join(sections)
 
 
 def _find_allowed_transformations_undecided(ground_doc: dict[str, Any] | None) -> str | None:
@@ -1193,14 +1735,31 @@ def _repair_hints(
     *,
     ground_doc: dict[str, Any] | None = None,
     checks_doc: dict[str, Any] | None = None,
+    decision_doc: dict[str, Any] | None = None,
+    check_findings: list[dict[str, Any]] | None = None,
+    onto: Path | str | None = None,
 ) -> str:
-    tags = list(dict.fromkeys(
-        m.group(1) for line in (errors_text or '').splitlines() if (m := _FINDING_LINE_RE.match(line))
-    ))
+    parsed = _parse_findings(errors_text, check_findings)
+    by_tag: dict[str, list[dict[str, Any]]] = {}
+    for entry in parsed:
+        by_tag.setdefault(entry['tag'], []).append(entry)
     target = ground_doc.get('target') if isinstance(ground_doc, dict) else None
     ev = ground_doc.get('evidence_screening') if isinstance(ground_doc, dict) else None
     hints: list[str] = []
-    for tag in tags:
+    for tag, tag_findings in by_tag.items():
+        if tag == 'SHAPE':
+            hints.extend(_format_shape_guidance(tag_findings, onto=onto))
+            continue
+        if tag == 'DEPENDENCY':
+            hints.extend(
+                _format_dependency_guidance(
+                    tag_findings,
+                    decision_doc=decision_doc,
+                    ground_doc=ground_doc,
+                    errors_text=errors_text,
+                )
+            )
+            continue
         text = _TAG_REPAIR_HINTS.get(tag)
         if not text:
             continue
@@ -1225,8 +1784,76 @@ def _repair_hints(
             omc = _format_open_means_candidates(checks_doc)
             if omc:
                 text = f'{text} Open-means primary candidates ({omc}).'
-        hints.append(f'- [{tag}] {text}')
+        raw_tag = tag_findings[0].get('raw_tag') or tag
+        hints.append(f'- [{raw_tag}] {text}')
     return ('\n\nTargeted repair guidance:\n' + '\n'.join(hints)) if hints else ''
+
+
+def _format_retry_feedback(
+    feedback: dict[str, Any],
+    *,
+    include_previous_yaml: bool,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
+    onto: Path | str | None = None,
+) -> str:
+    """Format retry feedback consistently across full and delta prompt paths."""
+    round_no = feedback.get('round')
+    round_label = f'retry attempt {round_no}' if round_no else 'retry'
+    raw_errors = str(feedback.get('errors') or '').strip()
+    err_block = _format_verifier_errors(raw_errors)
+    eff_checks = checks_doc
+    if eff_checks is None:
+        checks_path = ontology_root(onto) / 'compiler' / 'references' / 'checks.yaml'
+        if checks_path.is_file():
+            try:
+                loaded_checks = yaml.safe_load(checks_path.read_text(encoding='utf-8'))
+            except (OSError, yaml.YAMLError, ValueError):
+                loaded_checks = None
+            if isinstance(loaded_checks, dict):
+                eff_checks = loaded_checks
+    check_findings = feedback.get('check_findings') if isinstance(feedback.get('check_findings'), list) else None
+    dec_doc = _safe_load_decision_doc(
+        str(feedback['previous_yaml']) if feedback.get('previous_yaml') else None,
+        feedback.get('decision_doc') if isinstance(feedback.get('decision_doc'), dict) else None,
+    )
+    findings = _parse_findings(raw_errors, check_findings)
+    stalled_note = (
+        '\nWARNING: Your previous reply was identical to the round before it. Make concrete edits fixing every finding below.\n'
+        if feedback.get('stalled') else ''
+    )
+    hints_block = _repair_hints(
+        raw_errors,
+        ground_doc=ground_doc,
+        checks_doc=eff_checks,
+        decision_doc=dec_doc,
+        check_findings=check_findings,
+        onto=onto,
+    )
+    inventory_text = _build_retry_preservation_inventory(
+        decision_doc=dec_doc,
+        ground_doc=ground_doc,
+        checks_doc=eff_checks,
+        findings=findings,
+        onto=onto,
+        errors_text=raw_errors,
+    )
+    inventory_block = f'\n\n{inventory_text}' if inventory_text else ''
+    prev_block = (
+        '\n\nYour previous decision.yaml:\n```yaml\n'
+        + _format_previous_yaml(str(feedback['previous_yaml']), raw_errors)
+        + '\n```'
+        if include_previous_yaml and feedback.get('previous_yaml') else ''
+    )
+    return (
+        f'## Previous `decision.yaml` ({round_label}) failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
+        'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
+        + stalled_note
+        + hints_block
+        + inventory_block
+        + '\n\nVerifier output:\n```\n' + err_block + '\n```'
+        + prev_block
+    )
 
 
 def _format_verifier_errors(errors_text: str, limit: int = MAX_FEEDBACK_ERRORS_CHARS) -> str:
@@ -1431,28 +2058,51 @@ def build_prompt(
     if tool_context:
         parts.extend(tool_context)
     if feedback:
-        round_no = feedback.get('round')
-        round_label = f'retry attempt {round_no}' if round_no else 'retry'
-        raw_errors = str(feedback.get('errors') or '').strip()
-        err_block = _format_verifier_errors(raw_errors)
-        stalled_note = (
-            '\nWARNING: Your previous reply was identical to the round before it. Make concrete edits fixing every finding below.\n'
-            if feedback.get('stalled') else ''
-        )
-        prev_block = (
-            '\n\nYour previous decision.yaml:\n```yaml\n'
-            + _format_previous_yaml(str(feedback['previous_yaml']), raw_errors)
-            + '\n```'
-            if feedback.get('previous_yaml') else ''
-        )
         parts.append(
-            f'## Previous `decision.yaml` ({round_label}) failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
-            'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
-            + stalled_note
-            + _repair_hints(raw_errors, ground_doc=eff_ground_doc, checks_doc=checks_doc)
-            + '\n\nVerifier output:\n```\n' + err_block + '\n```'
-            + prev_block
+            _format_retry_feedback(
+                feedback,
+                include_previous_yaml=True,
+                ground_doc=eff_ground_doc,
+                checks_doc=checks_doc,
+                onto=onto,
+            )
         )
+    return '\n\n'.join(parts)
+
+
+def build_delta_prompt(
+    *,
+    new_tool_messages: list[str] | None = None,
+    new_inspected_yaml: str = '',
+    feedback: dict[str, Any] | None = None,
+    include_previous_yaml: bool = False,
+    tool_char_limit: int = MAX_TOOL_CONTEXT_CHARS,
+    onto: Path | str | None = None,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
+) -> str:
+    """Build a budget-bounded delta turn sharing the same structured retry feedback and inventory as full retries."""
+    parts: list[str] = []
+    if new_inspected_yaml.strip():
+        parts.append(
+            f'## Newly Inspected Node Type Definitions (`intent_compile.py type`)\n```yaml\n{new_inspected_yaml.strip()}\n```'
+        )
+    if new_tool_messages:
+        bounded, _ = intent_prompt.bound_tool_messages(new_tool_messages, limit=tool_char_limit)
+        parts.extend(bounded)
+    if feedback:
+        parts.append(
+            _format_retry_feedback(
+                feedback,
+                include_previous_yaml=include_previous_yaml,
+                ground_doc=ground_doc,
+                checks_doc=checks_doc,
+                onto=onto,
+            )
+        )
+    if not parts:
+        return 'Continue and reply with the complete `intent.decision/1` YAML document.'
+    parts.append('Continue using the pinned instructions and packet already in this session.')
     return '\n\n'.join(parts)
 
 
@@ -3997,6 +4647,9 @@ async def compile_intent(
                                 feedback=feedback if turn == 0 else None,
                                 include_previous_yaml=False,
                                 tool_char_limit=MAX_TOOL_CONTEXT_CHARS,
+                                onto=onto,
+                                ground_doc=ground_doc,
+                                checks_doc=checks_doc,
                             )
                         else:
                             prompt = build_prompt(
@@ -4320,6 +4973,8 @@ async def compile_intent(
                     'round': number + 1,
                     'errors': clean_out,
                     'previous_yaml': dec_yaml,
+                    'decision_doc': dec_doc,
+                    'check_findings': check_findings,
                     'stalled': dec_sha == prev_dec_sha,
                 }
                 prev_dec_sha = dec_sha

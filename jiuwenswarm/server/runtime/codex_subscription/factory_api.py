@@ -44,12 +44,24 @@ PC_PRE_DISPATCH = {'subscription_preflight_failed', 'pc_deadline_exhausted', 'cl
 _ERROR_CODE_RE = re.compile(r'[A-Z][A-Z0-9_]{2,48}\Z')
 _DIAGNOSTIC_CLASS_RE = re.compile(r'[a-z0-9_]{1,48}\Z')
 _SAFE_META_STR_RE = re.compile(r'[^\x00-\x1f\x7f]{1,128}\Z')
+_FACTORY_ROLE_RE = re.compile(r'[a-z][a-z0-9_-]{0,47}\Z')
+_ALLOWED_FACTORY_ROLES: frozenset[str] = frozenset({
+    'intent', 'planner', 'scheduler', 'actor', 'reviewer',
+    'node_verifier', 'checker', 'cc_factory', 'cc_factory_actor', 'cc_factory_checker',
+    'agent', 'worker', 'verifier',
+})
 _ALLOWED_PROVIDERS = frozenset({'codex', 'gemini', 'agy'})
 _PROVIDER_ERROR_HTTP: dict[str, tuple[int, str]] = {
     'AUTH_REQUIRED': (401, 'auth_required'),
     'BRIDGE_AUTH_REQUIRED': (401, 'bridge_auth_required'),
     'INVALID_MODEL': (400, 'invalid_model'),
+    'INVALID_MESSAGES': (400, 'invalid_messages'),
+    'INVALID_TOOLS': (400, 'invalid_tool_definition'),
+    'INVALID_REQUEST': (400, 'invalid_completion_request'),
+    'PAYLOAD_TOO_LARGE': (413, 'request_too_large'),
+    'REQUEST_TOO_LARGE': (413, 'request_too_large'),
     'STREAMING_UNSUPPORTED': (400, 'unsupported_streaming_request'),
+    'CLI_NOT_INSTALLED': (503, 'cli_not_installed'),
     'MODEL_UNAVAILABLE': (502, 'model_unavailable'),
     'PROVIDER_UNAVAILABLE': (502, 'provider_unavailable'),
     'TOOLS_UNAVAILABLE': (502, 'tools_unavailable'),
@@ -64,6 +76,9 @@ _NON_RETRYABLE_CODES: frozenset[str] = frozenset({
     'BRIDGE_AUTH_REQUIRED',
     'QUOTA_DEPLETED',
     'INVALID_MODEL',
+    'INVALID_REQUEST',
+    'PAYLOAD_TOO_LARGE',
+    'REQUEST_TOO_LARGE',
     'MODEL_UNAVAILABLE',
     'CLI_NOT_INSTALLED',
     'TOOLS_UNAVAILABLE',
@@ -136,7 +151,35 @@ def _safe_meta_value(value: object) -> str | None:
     return None
 
 
-def _map_provider_error(code: str) -> tuple[int, str, str]:
+def _safe_factory_role(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if _FACTORY_ROLE_RE.fullmatch(val) and val in _ALLOWED_FACTORY_ROLES:
+        return val
+    return None
+
+
+def _infer_initial_provider(requested_model: str, *, standalone_agy: bool, pool: object) -> str | None:
+    if standalone_agy:
+        return 'agy'
+    low = (requested_model or '').strip().lower()
+    if low.startswith('agy/'):
+        return 'agy'
+    if pool is not None:
+        if not low or low in {'pool/auto', 'auto'}:
+            return None
+        if low.startswith(('gemini/', 'gemini-', 'models/gemini', 'auto-gemini')):
+            return 'gemini'
+        if low.startswith(('codex/', 'gpt-', 'o1', 'o3', 'o4')) or low == 'codex':
+            return 'codex'
+        return None
+    return 'codex'
+
+
+def _map_provider_error(code: str, http_status: object = None) -> tuple[int, str, str]:
+    if http_status == 413 and code in {'PAYLOAD_TOO_LARGE', 'REQUEST_TOO_LARGE', 'INVALID_MESSAGES'}:
+        return 413, 'request_too_large', 'PAYLOAD_TOO_LARGE'
     status, public_code = _PROVIDER_ERROR_HTTP.get(code, (502, 'model_transport_failed'))
     return status, public_code, code
 
@@ -319,6 +362,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
         if not hmac.compare_digest(authorization, f'Bearer {token}'.encode()):
             return error(401, 'bridge_auth_required')
         request_id = f'chatcmpl-{uuid.uuid4().hex}'
+        factory_role = _safe_factory_role(request.headers.get('x-factory-role'))
         provider_timeout = 240
         queued = time.monotonic()
         if metered_pc:
@@ -328,6 +372,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
 
         def reject_before_dispatch(status, code, proof, *, reason_code='INVALID_REQUEST'):
             safe_reason = reason_code if isinstance(reason_code, str) and _ERROR_CODE_RE.fullmatch(reason_code) else 'INVALID_REQUEST'
+            role_field = {'role': factory_role} if factory_role else {}
             if not metered_pc:
                 observe({
                     'ts': _utc_ts(),
@@ -342,6 +387,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                     'queue_ms': 0,
                     'model_ms': None,
                     'elapsed_ms': round((time.monotonic() - queued) * 1000),
+                    **role_field,
                 })
                 return error(status, code, reason_code=safe_reason, request_id=request_id)
             result = not_dispatched(request_id, proof, retain_native=True)
@@ -349,7 +395,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                      'outcome': 'not_dispatched:' + proof, 'reason_code': safe_reason, 'http_status': 409,
                      'tokens': {'prompt_tokens': 0, 'completion_tokens': 0, 'prompt_tokens_details': {'cached_tokens': 0}},
                      'tool_call_count': 0, 'queue_ms': 0, 'model_ms': None,
-                     'elapsed_ms': round((time.monotonic() - queued) * 1000)})
+                     'elapsed_ms': round((time.monotonic() - queued) * 1000), **role_field})
             return result
 
         raw_timeout = request.headers.get('x-rsi-provider-timeout-ms')
@@ -457,7 +503,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             invoke_kwargs['wire_id'] = request_id
         if 'deny_native_tools' in signature:
             invoke_kwargs['deny_native_tools'] = True
-        provider_used = 'agy' if (standalone_agy or requested_model.lower().startswith('agy/')) else 'codex'
+        provider_used = _infer_initial_provider(requested_model, standalone_agy=standalone_agy, pool=pool)
         effective_model = requested_model
         failover_from: str | None = None
         http_status = 502
@@ -497,13 +543,19 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 outcome = 'not_dispatched:' + proof
                 http_status = 409
                 return not_dispatched(request_id, proof, retain_native=False)
-            usage = reply.get('usage', {})
+            usage = reply.get('usage') if isinstance(reply.get('usage'), dict) else {}
             tokens = {target: usage[source] for target, source in
                       (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens'))
                       if type(usage.get(source)) is int and usage[source] >= 0}
             cached = usage.get('cached_input_tokens')
             if len(tokens) == 2 and type(cached) is int and 0 <= cached <= tokens['prompt_tokens']:
                 tokens['prompt_tokens_details'] = {'cached_tokens': cached}
+            thinking = usage.get('thinking_tokens')
+            if type(thinking) is int and thinking >= 0:
+                tokens['thinking_tokens'] = thinking
+            reported_total = usage.get('total_tokens')
+            if type(reported_total) is int and reported_total >= 0:
+                tokens['total_tokens'] = reported_total
             if metered_pc and ('prompt_tokens_details' not in tokens or not tokens['prompt_tokens']):
                 tokens = {}
                 raise CodexError('UNCONFIRMED_USAGE')
@@ -543,7 +595,8 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             result = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()), 'model': effective_model,
                       'choices': [{'index': 0, 'message': message, 'finish_reason': finish}]}
             if tokens.keys() >= {'prompt_tokens', 'completion_tokens'}:
-                result['usage'] = dict(tokens, total_tokens=tokens['prompt_tokens'] + tokens['completion_tokens'])
+                total = tokens.get('total_tokens', tokens['prompt_tokens'] + tokens['completion_tokens'])
+                result['usage'] = dict(tokens, total_tokens=total)
             outcome = finish
             http_status = 200
             return JSONResponse(status_code=200, content=result, headers={'X-Request-Id': request_id})
@@ -579,7 +632,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 outcome = 'timeout'
             else:
                 outcome = 'provider_error:' + safe_code + (':' + diagnostic if diagnostic else '')
-            status, public_code, reason_code = _map_provider_error(safe_code)
+            status, public_code, reason_code = _map_provider_error(safe_code, getattr(exc, 'http_status', None))
             http_status = status
             return error(status, public_code, reason_code=reason_code, request_id=request_id)
         finally:
@@ -592,6 +645,8 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                    'elapsed_ms': round((ended - queued) * 1000)}
             if reason_code:
                 obs['reason_code'] = reason_code
+            if factory_role:
+                obs['role'] = factory_role
             if failover_from:
                 obs['failover_from'] = failover_from
             if provenance_extra:
@@ -653,7 +708,7 @@ async def _serve_stdio(app):
                 headers = request.get('headers') or {}
                 # Keep route authentication and correlation while dropping hop headers.
                 headers = {key.lower(): value for key, value in headers.items()
-                           if key.lower() in {'authorization', 'x-rsi-provider-invocation', 'x-rsi-provider-timeout-ms'}}
+                           if key.lower() in {'authorization', 'x-rsi-provider-invocation', 'x-rsi-provider-timeout-ms', 'x-factory-role'}}
                 response = await client.request(method, path, json=request.get('body'), headers=headers)
                 result = {'status': response.status_code, 'body': response.json()}
             except (TypeError, ValueError, KeyError, AttributeError):

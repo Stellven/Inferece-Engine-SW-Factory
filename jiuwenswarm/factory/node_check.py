@@ -2215,6 +2215,39 @@ class CommandReviewer:
 
 
 
+def _reviewer_endpoint_origin(url: str) -> str | None:
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url or '').strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    port = parts.port
+    default_port = 443 if scheme == 'https' else 80
+    host_fmt = f'[{host}]' if ':' in host else host
+    return f'{scheme}://{host_fmt}:{port}' if port is not None and port != default_port else f'{scheme}://{host_fmt}'
+
+
+def _check_reviewer_auth_origin(base_url: str, api_key_env: str, *, exc_cls) -> None:
+    if api_key_env != 'FACTORY_REVIEW_API_KEY':
+        return
+    if not (os.environ.get('FACTORY_REVIEW_API_KEY') or os.environ.get('FACTORY_REVIEW_API_KEY_FILE')):
+        return
+    target_origin = _reviewer_endpoint_origin(base_url)
+    if target_origin is None:
+        raise exc_cls('Reviewer endpoint URL is invalid for bound credential verification')
+    bound_origin = os.environ.get('FACTORY_REVIEW_AUTH_ORIGIN', '').strip()
+    if bound_origin:
+        norm_bound = _reviewer_endpoint_origin(bound_origin)
+        if norm_bound is None or norm_bound != target_origin:
+            raise exc_cls('Reviewer endpoint origin does not match FACTORY_REVIEW_AUTH_ORIGIN credential binding')
+    env_review_url = os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL', '').strip()
+    if env_review_url:
+        env_origin = _reviewer_endpoint_origin(env_review_url)
+        if env_origin is None or env_origin != target_origin:
+            raise exc_cls('Reviewer endpoint origin does not match FACTORY_REVIEW_OPENAI_BASE_URL credential binding')
+
+
 class JiuwenReviewer:
     """Run each review in a fresh Jiuwen agent using the configured model API."""
     def __init__(self, base_url, model, timeout=600, api_key_env='FACTORY_REVIEW_API_KEY'):
@@ -2230,6 +2263,7 @@ class JiuwenReviewer:
         from .deep_agent_runtime import invoke_factory_deep_agent
         from .redact import sanitize
 
+        _check_reviewer_auth_origin(self.base_url, self.api_key_env, exc_cls=ExecutionError)
         key = read_api_key(self.api_key_env)
         try:
             reply = await asyncio.wait_for(
@@ -2262,8 +2296,21 @@ class JiuwenReviewer:
 
 def default_reviewer():
     """An explicit review command or a Jiuwen agent pointed at the model API."""
+    from .gui_wave_executor import PINNABLE_PROVIDERS, _infer_routing_provider
+
     timeout = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600))
+    pinned = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower() or None
+    if pinned is not None and pinned not in PINNABLE_PROVIDERS:
+        raise CheckError(f'Unsupported FACTORY_PINNED_PROVIDER: {pinned!r}')
+    if pinned is None:
+        for base_key in ('FACTORY_REVIEW_MODEL', 'FACTORY_AGENT_MODEL'):
+            base_val = (os.environ.get(base_key) or '').strip()
+            if base_val and _infer_routing_provider(base_val) == 'agy':
+                pinned = 'agy'
+                break
     if os.environ.get('FACTORY_REVIEW_CMD'):
+        if pinned is not None:
+            raise CheckError(f'FACTORY_REVIEW_CMD is disallowed when provider is pinned to {pinned!r}')
         return CommandReviewer(os.environ['FACTORY_REVIEW_CMD'], timeout)
     if endpoint := os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL', '').strip():
         from .agent_runtime import valid_model_endpoint
@@ -2271,6 +2318,9 @@ def default_reviewer():
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint')
         if not (model := os.environ.get('FACTORY_REVIEW_MODEL', '').strip()):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL')
+        if pinned is not None and _infer_routing_provider(model, pinned_provider=pinned) != pinned:
+            raise CheckError(f'Pinned provider {pinned!r} conflicts with FACTORY_REVIEW_MODEL')
+        _check_reviewer_auth_origin(endpoint, 'FACTORY_REVIEW_API_KEY', exc_cls=CheckError)
         return JiuwenReviewer(endpoint, model, timeout)
     return None
 

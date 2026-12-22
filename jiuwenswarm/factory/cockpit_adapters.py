@@ -4385,12 +4385,17 @@ class ContinuousRunController:
 
     @staticmethod
     def _capture_model_snapshot() -> dict[str, Any]:
-        """Freeze active FACTORY_*_MODEL env + routing.json at campaign submit time."""
+        """Freeze active FACTORY_*_MODEL env, pinned_provider, and routing.json at campaign submit time."""
+        allowed_pins = frozenset({'agy', 'codex', 'gemini'})
         env_models: dict[str, str] = {
             key: str(val).strip()
             for key, val in os.environ.items()
             if key.startswith('FACTORY_') and key.endswith('_MODEL') and str(val or '').strip()
         }
+        raw_env_pin = str(os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
+        if raw_env_pin and raw_env_pin not in allowed_pins:
+            raise ValueError(f'Unsupported pinned_provider from env: {raw_env_pin!r}')
+        routing_pin = ''
         default_model = ''
         role_models: dict[str, str] = {}
         try:
@@ -4401,6 +4406,7 @@ class ContinuousRunController:
                 data = json.loads(routing_path.read_text(encoding='utf-8'))
                 if isinstance(data, dict):
                     default_model = str(data.get('default_model') or '').strip()
+                    routing_pin = str(data.get('pinned_provider') or '').strip().lower()
                     raw_roles = data.get('role_models')
                     if isinstance(raw_roles, dict):
                         role_models = {
@@ -4408,8 +4414,14 @@ class ContinuousRunController:
                             for k, v in raw_roles.items()
                             if str(v or '').strip()
                         }
-        except Exception:  # noqa: BLE001
+        except (ImportError, OSError, json.JSONDecodeError):
             pass
+
+        if routing_pin and routing_pin not in allowed_pins:
+            raise ValueError(f'Unsupported pinned_provider from routing.json: {routing_pin!r}')
+        if raw_env_pin and routing_pin and raw_env_pin != routing_pin:
+            raise ValueError('Conflicting pinned_provider settings across env and routing.json')
+        pinned_provider = raw_env_pin or routing_pin or None
 
         if default_model:
             for env_key in (
@@ -4434,6 +4446,7 @@ class ContinuousRunController:
                 env_models[env_key] = val
 
         return {
+            'pinned_provider': pinned_provider,
             'default_model': default_model or None,
             'role_models': dict(sorted(role_models.items())),
             'env': dict(sorted(env_models.items())),

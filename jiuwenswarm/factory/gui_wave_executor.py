@@ -1710,6 +1710,78 @@ def _stage_resident_tree(row, builds, warm_cache, build, key, *, admitted):
     return root / 'by-tree' / key[1]
 
 
+def _verify_contract_attachments(contract: dict, manifest: list[dict]) -> None:
+    """Fail closed if any admitted campaign attachment was dropped or mutated in contract.yaml."""
+    ws_res = contract.get('workspace_resources') if isinstance(contract, dict) else None
+    docs = (ws_res.get('documents') or []) if isinstance(ws_res, dict) else []
+    by_id: dict[str, dict] = {}
+    for entry in docs:
+        if not isinstance(entry, dict):
+            continue
+        did = entry.get('id')
+        if did in by_id:
+            raise ValueError(f'Compiled contract contains duplicate attachment document ID {did!r}')
+        if isinstance(did, str) and did:
+            by_id[did] = entry
+    for item in manifest:
+        did = item['id']
+        got = by_id.get(did)
+        if got is None:
+            raise ValueError(f'Compiled contract dropped campaign attachment {did!r}')
+        for key in ('role', 'format', 'sha256', 'size_bytes'):
+            if got.get(key) != item.get(key):
+                raise ValueError(
+                    f'Compiled contract mutated campaign attachment {did!r} field {key!r}'
+                )
+
+
+def _publish_campaign_attachments(store, task_id: str, resolved_attachments: list[dict]) -> list[dict]:
+    """Re-verify staged attachment files and retain immutable ``attachment:<id>`` artifacts in Store."""
+    from . import attachments
+
+    records: list[dict] = []
+    artifact_ids: list[str] = []
+    for row in resolved_attachments:
+        entry = row['entry']
+        path = Path(row['path'])
+        data = attachments._verify_file_bytes(
+            path,
+            path.parent,
+            expected_sha256=entry['sha256'],
+            expected_size=entry['size_bytes'],
+            label=f"Campaign attachment {entry['id']}",
+        )
+        artifact_id = f"attachment:{entry['id']}"
+        media_type = row['media_type']
+        store.put_artifact(
+            task_id,
+            artifact_id,
+            data,
+            media_type,
+            None,
+            expected=(entry['sha256'], entry['size_bytes']),
+        )
+        artifact_ids.append(artifact_id)
+        records.append({
+            'id': entry['id'],
+            'role': entry['role'],
+            'format': entry['format'],
+            'sha256': entry['sha256'],
+            'size_bytes': entry['size_bytes'],
+            'media_type': media_type,
+            'artifact_id': artifact_id,
+        })
+    if records:
+        store.append_observation(task_id, {
+            'obs_id': f'gui-campaign-attachments-{task_id}',
+            'kind': 'campaign_attachments',
+            'source_artifacts': artifact_ids,
+            'values': {'attachments': records},
+            'limitations': 'Operator-supplied immutable campaign attachments.',
+        })
+    return records
+
+
 def _publish_cuda_profile(store, task, profile, data, *, managed, measured):
     """Keep the same bytes from Intent's document through the source evidence check."""
     task_id = task['task_id']
@@ -1933,7 +2005,7 @@ def _resolve_wave_model_meta(inputs, *, spec=None, fresh_identity=None) -> tuple
 
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
-    from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
+    from . import ai_planner, attachments, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
@@ -2022,6 +2094,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
     managed = not (release or measured)
+    attachment_manifest = attachments.validate_manifest(spec.get('attachments')) if spec.get('attachments') else []
+    if attachment_manifest and not managed:
+        raise ValueError('Campaign attachments are supported on managed Bluezone waves only')
+    resolved_attachments = (
+        attachments.resolve_campaign_attachment_files(directory.parent, spec['campaign_id'], attachment_manifest)
+        if attachment_manifest else []
+    )
+    published_attachments: list[dict] = []
+    doc_citations: list[dict] = []
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
     if spec.get('bluezone_resident') is not None and type(spec.get('bluezone_resident')) is not bool:
         raise ValueError('bluezone_resident must be a bool')
@@ -2197,9 +2278,16 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 }
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
+                doc_specs = [{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}]
+                for row in resolved_attachments:
+                    att = row['entry']
+                    doc_spec = {'id': att['id'], 'path': str(row['path']), 'role': att['role']}
+                    if att.get('note'):
+                        doc_spec['note'] = att['note']
+                    doc_specs.append(doc_spec)
                 status = await intent_compiler.compile_intent(
                     grounding, intent_dir, target=target_id, ontology_dir=ontology,
-                    docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
+                    docs=doc_specs,
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
                     parent_tree=parent.get('head_tree'),
@@ -2219,6 +2307,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 raise ValueError('Compiled intent changed the pinned source revision')
             if requirements.target_info(contract)['profile'] != BLUEZONE:
                 raise ValueError('Compiled intent resolved to a different target')
+            if attachment_manifest:
+                _verify_contract_attachments(contract, attachment_manifest)
+            for cite in requirements.document_citations_info(contract):
+                if cite not in doc_citations:
+                    doc_citations.append(cite)
             on_stage('planner', plan_dir.name)
             batch['plan_id'] = plan_dir.name
             if measured:
@@ -2340,6 +2433,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
             _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            if resolved_attachments:
+                published_attachments = _publish_campaign_attachments(ctrl.store, task_id, resolved_attachments)
             wave_context = {}
             if model_fully_resident is not None:
                 wave_context['model_fully_resident'] = model_fully_resident
@@ -2480,6 +2575,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     }
     if 'attempt_id' in spec:
         handoff['attempt_id'] = spec['attempt_id']
+    if published_attachments:
+        handoff['attachments'] = published_attachments
+    if doc_citations:
+        handoff['doc_citations'] = doc_citations
     if batch_failures:
         handoff['batch_failures'] = batch_failures
     if fast_screen:
@@ -2513,6 +2612,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise
     completion = dict(status='completed', wave_id=directory.name, intent_id=provenance[0]['intent_id'],
                       lab_dispatch=dispatch, report_sha256=dispatch['report_sha256'])
+    if published_attachments:
+        completion['attachments'] = published_attachments
+    if doc_citations:
+        completion['doc_citations'] = doc_citations
     # Keep requested arms stable for dispatcher retries. Use effective settings for predictions.
     if managed:
         deliveries = [dict(row, runtime=arm['runtime'])

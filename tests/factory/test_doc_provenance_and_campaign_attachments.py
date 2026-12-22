@@ -188,7 +188,7 @@ def _base_char_decision(req_id: str, extra_obligations: list[dict[str, Any]] | N
             'id': 'O4',
             'form': 'report',
             'statement': 'Report c-ttft on arm reference.',
-            'from': {'origin': 'target_requirement', 'requirement': 'c-ttft', 'as': 'report'},
+            'from': {'origin': 'kind', 'item': 'CHAR-REPORT', 'requirement': 'c-ttft'},
             'observe': 'TTFT on reference arm',
             'arms': ['reference'],
             'judged_by': 'measurement',
@@ -199,7 +199,7 @@ def _base_char_decision(req_id: str, extra_obligations: list[dict[str, Any]] | N
             'id': 'O5',
             'form': 'report',
             'statement': 'Report c-mem on arm reference.',
-            'from': {'origin': 'target_requirement', 'requirement': 'c-mem', 'as': 'report'},
+            'from': {'origin': 'kind', 'item': 'CHAR-REPORT', 'requirement': 'c-mem'},
             'observe': 'peak memory on reference arm',
             'arms': ['reference'],
             'judged_by': 'measurement',
@@ -229,6 +229,7 @@ def _base_char_decision(req_id: str, extra_obligations: list[dict[str, Any]] | N
             'list': [
                 {'id': 'reference', 'settings': 'Pinned baseline engine, prompt cache disabled, greedy seed 1234.'},
             ],
+            'recorded_settings': ['memory-planning: baseline memory budget tracking'],
         },
         'not_observed': [
             {'requirement': rid, 'because': 'Out of scope for this minimal characterization fixture.'}
@@ -442,7 +443,7 @@ def test_control_06_symlink_escape_extracted_docs_and_staging_rejected(tmp_path:
     from jiuwenswarm.factory import attachments
 
     # 6a. Symlinked chunk file inside extracted_docs/
-    work, _ = _make_base_contract_with_doc_citation(tmp_path)
+    work, _, _ = _make_base_contract_with_doc_citation(tmp_path)
     outside = tmp_path / 'outside.chunks.json'
     chunk_a = work / 'extracted_docs' / 'doc-a.chunks.json'
     outside.write_text(chunk_a.read_text(encoding='utf-8'), encoding='utf-8')
@@ -486,6 +487,27 @@ def test_control_06_symlink_escape_extracted_docs_and_staging_rejected(tmp_path:
         attachments.resolve_campaign_attachment_files(wave_root, 'crun-000000000002', [
             {k: entry[k] for k in ('id', 'role', 'format', 'sha256', 'size_bytes')}
         ])
+
+
+def test_control_06_staging_dir_junction_rejected(tmp_path: Path) -> None:
+    """Real directory symlink / NTFS junction escape inside staging root is rejected."""
+    from jiuwenswarm.factory import attachments
+
+    wave_root = tmp_path / 'waves'
+    md_bytes = (f'# Spec\n{DOC_A_UNIQUE_C1}\n' * 100).encode('utf-8')
+    staged = attachments.stage_campaign_attachments(
+        wave_root,
+        {'docs': [{'filename': 'spec.md', 'id': 'spec-a', 'role': 'design_spec', 'content': md_bytes.decode('utf-8')}]},
+    )
+    entry = {k: staged[0][k] for k in ('id', 'role', 'format', 'sha256', 'size_bytes')}
+    outside_dir = tmp_path / 'outside-dir'
+    outside_dir.mkdir()
+    (outside_dir / 'spec-a.md').write_bytes(md_bytes)
+    camp_dir = wave_root / 'crun-000000000009'
+    camp_dir.mkdir(parents=True)
+    _try_symlink(camp_dir / 'attachments', outside_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink|junction|escape'):
+        attachments.resolve_campaign_attachment_files(wave_root, 'crun-000000000009', [entry])
 
 
 def test_control_07_doc_only_quote_under_non_doc_origin_fails(tmp_path: Path) -> None:
@@ -605,7 +627,7 @@ def test_control_08_request_only_invariants_preserved(tmp_path: Path) -> None:
 
 
 def test_control_09_correct_binding_chunked_and_inline_passes_and_binds_planner(tmp_path: Path) -> None:
-    from jiuwenswarm.factory import ai_planner, plan_compile, plan_ir, requirements
+    from jiuwenswarm.factory import ai_planner, plan_compile, plan_ir, plan_select, requirements
 
     work, docs = _grounded_two_doc_work(tmp_path, inline_doc_b=True)
     # Verify ground_core stamped sha256 on inline ground.yaml and source_sha256 on chunks.json
@@ -641,8 +663,7 @@ def test_control_09_correct_binding_chunked_and_inline_passes_and_binds_planner(
 
     # Plan compile must bind contract:doc-a even though 'doc-a' is NOT named in objective or step text.
     plan = {
-        'schema': plan_ir.SCHEMA,
-        'summary': 'Characterize baseline with cited reference docs.',
+        'format': plan_ir.FORMAT,
         'steps': [
             {
                 'id': 'inspect_base',
@@ -651,14 +672,20 @@ def test_control_09_correct_binding_chunked_and_inline_passes_and_binds_planner(
                 'depends_on': [],
                 'needs': [],
                 'parts': ['memory-planning'],
-                'deliverable': 'baseline report',
+            },
+            {
+                'id': 'deliver',
+                'kind': 'deliver',
+                'objective': 'Deliver baseline characterization report.',
+                'depends_on': ['inspect_base'],
             },
         ],
     }
     assert 'doc-a' not in plan['steps'][0]['objective'].lower()
     assert 'doc-a' not in contract['objective']['request'].lower()
-    graph = plan_compile.compile_plan(plan, contract, cc_root=REPO / 'jiuwenswarm' / 'factory' / 'capability_capsules')
-    inspect_node = next(n for n in graph['nodes'] if n['node_id'] == 'inspect_base')
+    selection = plan_select.context(contract)
+    nc_doc, _, _ = plan_compile.compile_plan(plan, selection, contract)
+    inspect_node = next(n for n in nc_doc['nodes'] if n['node_id'] == 'inspect_base')
     from_refs = {inp['from'] for inp in inspect_node.get('inputs', [])}
     assert 'contract:doc-a' in from_refs, from_refs
     assert 'contract:doc-b' in from_refs, from_refs
@@ -716,9 +743,14 @@ def _make_cockpit_client(wave_root: Path):
     return TestClient(app), service
 
 
-def test_control_11_upload_manifest_validation_crlf_parity_and_tamper_guards(tmp_path: Path) -> None:
+def test_control_11_upload_manifest_validation_crlf_parity_and_tamper_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from jiuwenswarm.factory import attachments, gui_wave_executor
     from jiuwenswarm.factory.store import Store
+
+    if not hasattr(os, 'O_DIRECTORY'):
+        monkeypatch.setattr(Store, '_fsync_dir', staticmethod(lambda _p: None))
 
     wave_root = tmp_path / 'waves'
     client, service = _make_cockpit_client(wave_root)
@@ -831,21 +863,21 @@ def test_control_11_upload_manifest_validation_crlf_parity_and_tamper_guards(tmp
 
     # Store artifact persistence via _publish_campaign_attachments
     with Store(tmp_path / 'store-home') as store:
-        store.create_task('task-t4', {
+        store.create_task({
+            'task_id': 'task-t4',
             'objective': 'Test attachment persistence',
             'constraints': {},
             'allowed_effects': ['workspace.read'],
-            'target': {'target_profile': 'bluezone-sm89'},
             'budget': {},
         })
         pub = gui_wave_executor._publish_campaign_attachments(store, 'task-t4', resolved)
         assert [p['artifact_id'] for p in pub] == ['attachment:campaign-spec', 'attachment:ref-paper']
         assert pub[0]['sha256'] == expected_md_sha
         assert pub[1]['sha256'] == expected_pdf_sha
-        assert store.get_artifact_bytes('task-t4', 'attachment:campaign-spec') == expected_md_lf
-        assert store.get_artifact_bytes('task-t4', 'attachment:ref-paper') == pdf_bytes
-        obs = store.list_observations('task-t4')
-        assert any(o.get('kind') == 'campaign_attachments' for o in obs)
+        assert store.artifact_bytes('task-t4', 'attachment:campaign-spec') == expected_md_lf
+        assert store.artifact_bytes('task-t4', 'attachment:ref-paper') == pdf_bytes
+        obs = store.query('task-t4', kinds=['campaign_attachments'])
+        assert any(o.get('kind') == 'campaign_attachments' for o in obs['items'])
 
     # _verify_contract_attachments fails closed when dropped or mutated
     with pytest.raises(ValueError, match='attachment'):
@@ -872,9 +904,13 @@ def test_control_11_full_e2e_md_attachment_through_intent_planner_store_handoff(
         gui_wave_executor,
         plan_compile,
         plan_ir,
+        plan_select,
         requirements,
     )
     from jiuwenswarm.factory.store import Store
+
+    if not hasattr(os, 'O_DIRECTORY'):
+        monkeypatch.setattr(Store, '_fsync_dir', staticmethod(lambda _p: None))
 
     # Generate >20 KiB CRLF markdown doc
     doc_crlf = (
@@ -927,27 +963,30 @@ def test_control_11_full_e2e_md_attachment_through_intent_planner_store_handoff(
 
     # Also verify plan_compile binds contract:design-spec even though unnamed in prompt
     plan = {
-        'schema': plan_ir.SCHEMA,
-        'summary': 'Inspect baseline.',
-        'steps': [{'id': 'inspect_base', 'kind': 'inspect', 'objective': 'Check baseline constraints.', 'depends_on': [], 'needs': [], 'parts': ['memory-planning'], 'deliverable': 'report'}],
+        'format': plan_ir.FORMAT,
+        'steps': [
+            {'id': 'inspect_base', 'kind': 'inspect', 'objective': 'Check baseline constraints.', 'depends_on': [], 'needs': [], 'parts': ['memory-planning']},
+            {'id': 'deliver', 'kind': 'deliver', 'objective': 'Deliver baseline report.', 'depends_on': ['inspect_base']},
+        ],
     }
-    graph = plan_compile.compile_plan(plan, contract, cc_root=REPO / 'jiuwenswarm' / 'factory' / 'capability_capsules')
-    inspect_node = next(n for n in graph['nodes'] if n['node_id'] == 'inspect_base')
+    selection = plan_select.context(contract)
+    nc_doc, _, _ = plan_compile.compile_plan(plan, selection, contract)
+    inspect_node = next(n for n in nc_doc['nodes'] if n['node_id'] == 'inspect_base')
     assert 'contract:design-spec' in {i['from'] for i in inspect_node.get('inputs', [])}
 
     # Verify artifact publication into Store matches exact SHA-256
     with Store(tmp_path / 'campaign-store') as store:
-        store.create_task('task-e2e', {
+        store.create_task({
+            'task_id': 'task-e2e',
             'objective': 'e2e attachment retention',
             'constraints': {},
             'allowed_effects': ['workspace.read'],
-            'target': {'target_profile': 'bluezone-sm89'},
             'budget': {},
         })
         pub = gui_wave_executor._publish_campaign_attachments(store, 'task-e2e', resolved)
         assert pub[0]['sha256'] == expected_sha
         assert pub[0]['artifact_id'] == 'attachment:design-spec'
-        assert hashlib.sha256(store.get_artifact_bytes('task-e2e', 'attachment:design-spec')).hexdigest() == expected_sha
+        assert hashlib.sha256(store.artifact_bytes('task-e2e', 'attachment:design-spec')).hexdigest() == expected_sha
 
 
 def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result(
@@ -969,6 +1008,9 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
     import jiuwenswarm.factory.agent_runtime as agent_runtime
     from jiuwenswarm.factory.store import Store
 
+    if not hasattr(os, 'O_DIRECTORY'):
+        monkeypatch.setattr(Store, '_fsync_dir', staticmethod(lambda _p: None))
+
     # Stub only POSIX-only fcntl modules + external Lab GPU dispatch on Windows.
     captured: dict[str, Any] = {}
     fake_dispatch = types.ModuleType('jiuwenswarm.factory.bluezone_wave_dispatch')
@@ -977,7 +1019,7 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
 
     def _fake_dispatch_wave(directory, inputs, gpus, deliveries, handoff, **_kw):
         captured['handoff'] = copy.deepcopy(handoff)
-        winner_id = deliveries[0]['combo_id']
+        winner_id = deliveries[0]['id']
         (directory / 'wave-handoff.json').write_text(json.dumps(handoff, indent=2), encoding='utf-8')
         board = {'results': [{'id': winner_id, 'role': 'candidate', 'parity': True, 'decode_tok_s': 42.0}]}
         contenders = [{'id': winner_id, 'task_id': 'task-ew', 'runtime': {'switches': {}}, 'source': deliveries[0]['source']}]
@@ -1018,17 +1060,22 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
     model_file = tmp_path / 'granite.gguf'
     model_file.write_bytes(b'x' * 1024)
     profile_file = tmp_path / 'op_profile.json'
-    profile_file.write_text('{"top_ops": []}\n', encoding='utf-8')
+    profile_file.write_text(
+        json.dumps({'top_ops': [{'op': 'MUL_MAT', 'shape': [256, 256], 'gpu_us_per_token': 12.5}]}) + '\n',
+        encoding='utf-8',
+    )
     stock_file = tmp_path / 'llama-server'
     stock_file.write_bytes(b'bin')
     cuda_bin = tmp_path / 'cuda' / 'bin'
     cuda_bin.mkdir(parents=True)
     (cuda_bin / 'nvcc').write_bytes(b'nvcc')
 
+    from contextlib import nullcontext
     monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *_a, **_kw: [])
     monkeypatch.setattr(tla_check, 'preflight', lambda *_a, **_kw: None)
     monkeypatch.setattr(reviewer_preflight, 'preflight', lambda *_a, **_kw: None)
     monkeypatch.setattr(gui_wave_executor, '_gpu_ids', lambda: {'GPU-00000000-0000-0000-0000-000000000001': '0', 'GPU-00000000-0000-0000-0000-000000000002': '1'})
+    monkeypatch.setattr(gui_wave_executor, 'gpu_locks', lambda _g: nullcontext())
     monkeypatch.setattr(gui_wave_executor, 'check_isolation', lambda: None)
     monkeypatch.setattr(gui_wave_executor, '_source_revision', lambda *_a, **_kw: 'a' * 40)
     monkeypatch.setattr(gui_wave_executor, '_inputs', lambda *_a, **_kw: {'model': model_file, 'profile': profile_file, 'stock': stock_file, 'cuda': tmp_path / 'cuda'})
@@ -1064,7 +1111,11 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
             'schema': 'intent.contract/2',
             'contract': {'id': 'ew-att', 'version': 1, 'state': 'accepted'},
             'objective': {'kind': 'improve', 'request': grounding['intent']['goal']},
-            'subject': {'engine': {'name': 'llama-cpp', 'revision': 'a' * 40}},
+            'subject': {
+                'engine': {'name': 'llama-cpp', 'revision': 'a' * 40},
+                'model': {'name': 'granite'},
+                'machine': {'name': 'bluezone-sm89'},
+            },
             'workspace_resources': {
                 'documents': [
                     {'id': 'cuda-op-profile', 'role': 'benchmark_spec', 'format': 'md', 'sha256': 'e' * 64, 'size_bytes': 64},
@@ -1092,14 +1143,14 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
     def _fake_ingest(graph_path, home, **_kw):
         captured['store_home'] = home
         with Store(home) as store:
-            store.create_task('task-ew', {
+            store.create_task({
+                'task_id': 'task-ew',
                 'objective': 'ew',
                 'constraints': {},
                 'allowed_effects': ['workspace.read'],
-                'target': {'target_profile': 'bluezone-sm89'},
                 'budget': {},
+                'source': {'pre_integration_commit': 'a' * 40},
             })
-            store.update_task('task-ew', source={'pre_integration_commit': 'a' * 40})
         return {'task_id': 'task-ew', 'run_id': 'run-ew'}
 
     # Force a target spec with one MiB gpu_vram memory_budget so execute_wave passes budget check
@@ -1146,7 +1197,7 @@ def test_control_11_execute_wave_forwards_attachments_and_retains_handoff_result
     assert DOC_A_UNIQUE_C1 not in json.dumps(result)
 
     with Store(captured['store_home']) as store:
-        assert hashlib.sha256(store.get_artifact_bytes('task-ew', 'attachment:design-spec')).hexdigest() == expected_sha
+        assert hashlib.sha256(store.artifact_bytes('task-ew', 'attachment:design-spec')).hexdigest() == expected_sha
 
     # Mutate staged file before worker launch -> execute_wave fails closed immediately
     staged_md = wave_root / campaign_id / 'attachments' / 'design-spec.md'

@@ -7,14 +7,11 @@ handoff readiness for the Formal TaskGraph Planner.
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections.abc import Awaitable, Callable
 import contextlib
-from dataclasses import dataclass
 import inspect
 import json
-from pathlib import Path, PureWindowsPath
-import re
+from pathlib import Path
 import shutil
 import threading
 import time
@@ -24,23 +21,16 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 import yaml
 
-from jiuwenswarm.factory import footage, intent_compiler, requirements as req, stage0
+from jiuwenswarm.factory import attachments, footage, intent_compiler, requirements as req, stage0
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
 
 PREFIX = '/api/factory/intent'
 
 
-FILE_LIMIT = 10 * 1024 * 1024
-TOTAL_LIMIT = 25 * 1024 * 1024
-UPLOAD_TYPES = {'docs': ('doc', {'.md', '.txt', '.pdf'}), 'datasets': ('dataset', {'.jsonl', '.json', '.csv', '.txt'})}
-
-
-@dataclass
-class Upload:
-    group: str
-    filename: str
-    data: bytes
-    spec: dict[str, str]
+FILE_LIMIT = attachments.FILE_LIMIT
+TOTAL_LIMIT = attachments.TOTAL_LIMIT
+UPLOAD_TYPES = attachments.UPLOAD_TYPES
+Upload = attachments.Upload
 
 
 def _optional(value):
@@ -48,82 +38,17 @@ def _optional(value):
 
 
 def _metadata(item: dict, kind: str, default_id: str) -> dict[str, str]:
-    rid = _optional(item.get('id'))
-    if rid is None:
-        rid = default_id
-    role = _optional(item.get('role'))
-    if role is None:
-        role = intent_compiler.RESOURCE_ROLES[kind][0]
-    if not isinstance(rid, str) or not intent_compiler.RESOURCE_ID.fullmatch(rid):
-        raise HTTPException(400, f'Invalid {kind} ID')
-    if role not in intent_compiler.RESOURCE_ROLES[kind]:
-        raise HTTPException(400, f'Invalid {kind} role')
-    spec = {'id': rid, 'role': role}
-    need = _optional(item.get('satisfies_need'))
-    if need is not None:
-        if kind != 'dataset' or not isinstance(need, str) or not re.fullmatch(r'N-[a-z0-9-]+', need):
-            raise HTTPException(400, 'Invalid dataset need ID (expected N-[a-z0-9-]+)')
-        spec['satisfies_need'] = need
-    if _optional(item.get('note')) is not None:
-        if not isinstance(item['note'], str):
-            raise HTTPException(400, 'Invalid resource note')
-        spec['note'] = item['note']
-    return spec
+    try:
+        return attachments.validate_metadata(item, kind, default_id)
+    except attachments.AttachmentError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 def _uploads(payload: dict) -> list[Upload]:
-    uploads = []
-    ids = set()
-    total = 0
-    for group, (kind, extensions) in UPLOAD_TYPES.items():
-        items = payload.get(group)
-        if items is None:
-            items = []
-        if not isinstance(items, list):
-            raise HTTPException(400, f'Expected a list of {group}')
-        names = set()
-        for item in items:
-            name = item.get('filename') if isinstance(item, dict) else None
-            if (not isinstance(name, str) or not name.strip() or name != Path(name).name
-                    or name != PureWindowsPath(name).name or PureWindowsPath(name).is_reserved()
-                    or ':' in name or Path(name).suffix.lower() not in extensions):
-                raise HTTPException(400, f'Invalid {kind} filename or extension')
-            filename = re.sub(r'[^\w.-]', '_', name)
-            prefix = 'ds' if kind == 'dataset' else 'doc'
-            rid = intent_compiler.resource_id(f'{prefix}-{Path(name).stem}', prefix)
-            if _optional(item.get('id')) is None:
-                base_id = rid
-                suffix = 2
-                while rid in ids:
-                    rid = f'{base_id}-{suffix}'
-                    suffix += 1
-            spec = _metadata(item, kind, rid)
-            if spec['id'] in ids:
-                raise HTTPException(400, 'Duplicate resource ID')
-            base = Path(filename)
-            suffix = 2
-            while filename.casefold() in names:
-                filename = f'{base.stem}-{suffix}{base.suffix}'
-                suffix += 1
-            ids.add(spec['id'])
-            names.add(filename.casefold())
-            if ('content' in item) == ('content_base64' in item):
-                raise HTTPException(400, 'Supply exactly one of content or content_base64')
-            encoded = 'content_base64' in item
-            content = item['content_base64' if encoded else 'content']
-            if not isinstance(content, str):
-                raise HTTPException(400, 'Expected string file content')
-            if len(content) > (4 * ((FILE_LIMIT + 2) // 3) if encoded else FILE_LIMIT):
-                raise HTTPException(400, 'File exceeds 10 MiB')
-            try:
-                data = base64.b64decode(content, validate=True) if encoded else content.encode('utf-8')
-            except ValueError:
-                raise HTTPException(400, 'Invalid file encoding') from None
-            total += len(data)
-            if len(data) > FILE_LIMIT or total > TOTAL_LIMIT:
-                raise HTTPException(400, 'Upload exceeds file or total size limit')
-            uploads.append(Upload(group, filename, data, spec))
-    return uploads
+    try:
+        return attachments.parse_uploads(payload)
+    except attachments.AttachmentError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 def _local_directory(value: Any, field: str) -> Path:
@@ -204,20 +129,10 @@ def _parse_code_dir_and_uploads(payload: dict[str, Any]) -> tuple[dict[str, Any]
 
 
 def _write_uploads(directory: Path, uploads: list[Upload]) -> dict[str, list[dict[str, Any]]]:
-    staged: dict[str, list[dict[str, Any]]] = {'docs': [], 'datasets': []}
-    root = directory.resolve()
-    for upload in uploads:
-        parent = (root / 'uploads' / upload.group).resolve()
-        if not parent.is_relative_to(root):
-            raise HTTPException(400, 'Invalid upload destination')
-        parent.mkdir(parents=True, exist_ok=True)
-        dest = (parent / upload.filename).resolve()
-        if dest.parent != parent or not dest.is_relative_to(root):
-            raise HTTPException(400, 'Invalid upload destination')
-        with dest.open('xb') as f:
-            f.write(upload.data)
-        staged[upload.group].append(dict(upload.spec, path=str(dest)))
-    return staged
+    try:
+        return attachments.write_intent_uploads(directory, uploads)
+    except attachments.AttachmentError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 class _ActiveRun:

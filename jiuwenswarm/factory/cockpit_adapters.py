@@ -4365,6 +4365,15 @@ class ContinuousRunController:
         self._threads: dict[str, threading.Thread] = {}
         self._history: dict[str, attempts.CampaignHistory] = {}
 
+    def attachment_root(self) -> Path:
+        if self._wave_executor is not None and getattr(self._wave_executor, 'root', None) is not None:
+            return Path(self._wave_executor.root)
+        if self._factory is not None:
+            roots = self._factory._extra_store_roots()
+            if roots:
+                return Path(roots[0])
+        raise ValueError('Managed Bluezone attachment storage is unavailable')
+
     @staticmethod
     def max_concurrent_runs() -> int:
         raw = os.environ.get('FACTORY_MAX_CONCURRENT_RUNS', '2')
@@ -4645,9 +4654,20 @@ class ContinuousRunController:
         if model_path and len(model_path) > 512:
             raise ValueError('model_path is too long')
 
+        raw_attachments = payload.get('attachments')
+        attachment_manifest: list[dict[str, Any]] = []
+        if raw_attachments is not None:
+            if fresh or release_gate:
+                raise ValueError('Campaign attachments are supported on managed Bluezone campaigns only')
+            from . import attachments
+            attachment_manifest = attachments.validate_manifest(raw_attachments)
+
         model_snapshot = self._capture_model_snapshot()
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
+        if attachment_manifest:
+            from . import attachments
+            attachments.materialize_campaign_attachments(self.attachment_root(), campaign_id, attachment_manifest)
         if release_gate:
             from .release_gate.contract import SHAPE, GateError, campaign_id as release_id, validate_submission
             validate_submission(payload)
@@ -4699,6 +4719,7 @@ class ContinuousRunController:
             **({'model_path': model_path} if model_path else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             **({'bluezone_resident': True} if resident else {}),
+            **({'attachments': attachment_manifest} if attachment_manifest else {}),
             'submitted_by': submitted_by,
             'model_snapshot': model_snapshot,
             'carry_over_best': carry_over_best,
@@ -4882,6 +4903,7 @@ class ContinuousRunController:
                     **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
+                    **({'attachments': [dict(a) for a in camp['attachments']]} if camp.get('attachments') else {}),
                     **({'submitted_by': camp['submitted_by']} if camp.get('submitted_by') else {}),
                     **({'model_snapshot': self._snapshot_campaign(camp['model_snapshot'])} if camp.get('model_snapshot') else {}),
                     'parent_winner': parent_token,

@@ -1,0 +1,429 @@
+"""Integration tests for the T1-I <-> T2 seam in ``factory_api.py``.
+
+Exercises real boundaries without mocking ``Path``, HTTP, or subprocesses:
+- real ``agy_relay.py`` subprocess + fake ``agy`` OS launcher (``.cmd`` on Windows)
+- real ``AgyTunnelConfig`` / ``AgyTunnelService`` / ``ModelPoolService``
+- real ``factory_api.main(argv)`` CLI parsing & app construction (``uvicorn.run`` only captured)
+- real loopback HTTP server probed by ``gui_wave_executor._probe_bridge_health()``
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import threading
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+import pytest
+import uvicorn
+
+from jiuwenswarm.factory import gui_wave_executor
+from jiuwenswarm.server.runtime.codex_subscription import factory_api
+from jiuwenswarm.server.runtime.model_pool import ModelPoolService
+from tests.factory.test_agy_transport import _is_pid_alive, _make_fake_agy, _start_relay
+
+
+def _capture_main_app(monkeypatch: pytest.MonkeyPatch, argv: list[str]):
+    captured: dict[str, Any] = {}
+
+    def _fake_run(app, **kwargs):
+        captured['app'] = app
+        captured['uvicorn_kwargs'] = kwargs
+
+    monkeypatch.setattr(uvicorn, 'run', _fake_run)
+    factory_api.main(argv)
+    return captured['app'], captured['uvicorn_kwargs']
+
+
+def _write_bridge_token(tmp_path: Path, name: str = 'bridge.token') -> tuple[Path, str]:
+    token = secrets.token_hex(24)
+    path = tmp_path / name
+    path.write_text(token, encoding='ascii')
+    return path, token
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+def _start_uvicorn_thread(app):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1', 0))
+    port = sock.getsockname()[1]
+    sock.listen(16)
+    config = uvicorn.Config(app, log_level='error', access_log=False)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.started, 'uvicorn test server failed to start'
+    return server, thread, sock, port
+
+
+def test_standalone_agy_cli_healthz_models_provenance_and_stream_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fake = _make_fake_agy(
+        tmp_path,
+        """
+import json, sys
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('2.4.1-seam')
+    raise SystemExit(0)
+raw = sys.stdin.read()
+assert raw.strip(), 'expected stdin NDJSON payload'
+print(json.dumps({
+    'event': 'result',
+    'result': {
+        'status': 'SUCCESS',
+        'response': 'seam-ok',
+        'model': 'gemini-helium-medium',
+    },
+}))
+""",
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        bridge_token_file, bridge_token = _write_bridge_token(tmp_path)
+        timings_path = tmp_path / 'timings.jsonl'
+        app, run_kwargs = _capture_main_app(
+            monkeypatch,
+            [
+                '--agy-relay-url', relay.base_url,
+                '--agy-token-file', str(relay.token_file),
+                '--token-file', str(bridge_token_file),
+                '--model', 'agy/gemini-helium-medium',
+                '--port', '0',
+                '--timings', str(timings_path),
+            ],
+        )
+        assert run_kwargs['host'] == '127.0.0.1'
+        client = TestClient(app)
+
+        health = client.get('/healthz')
+        assert health.status_code == 200
+        assert health.json() == {
+            'status': 'ready',
+            'model': 'agy/gemini-helium-medium',
+            'providers': ['agy'],
+            'models': ['agy/gemini-helium-medium'],
+        }
+
+        models = client.get('/v1/models', headers={'Authorization': f'Bearer {bridge_token}'})
+        assert models.status_code == 200
+        assert models.json()['data'] == [
+            {'id': 'agy/gemini-helium-medium', 'object': 'model', 'owned_by': 'agy', 'ready': True}
+        ]
+
+        ok = client.post(
+            '/v1/chat/completions',
+            headers={'Authorization': f'Bearer {bridge_token}'},
+            json={
+                'model': 'agy/gemini-helium-medium',
+                'messages': [{'role': 'user', 'content': 'ping'}],
+            },
+        )
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body['choices'][0]['message']['content'] == 'seam-ok'
+        assert body['model'] == 'gemini-helium-medium'
+        assert 'usage' not in body
+
+        wrong_provider = client.post(
+            '/v1/chat/completions',
+            headers={'Authorization': f'Bearer {bridge_token}'},
+            json={
+                'model': 'gpt-6.2-sol',
+                'messages': [{'role': 'user', 'content': 'should reject'}],
+            },
+        )
+        assert wrong_provider.status_code == 400
+        assert wrong_provider.json()['error']['code'] == 'invalid_model'
+        assert wrong_provider.json()['error']['reason_code'] == 'INVALID_MODEL'
+
+        stream = client.post(
+            '/v1/chat/completions',
+            headers={'Authorization': f'Bearer {bridge_token}'},
+            json={
+                'model': 'agy/gemini-helium-medium',
+                'messages': [{'role': 'user', 'content': 'no stream'}],
+                'stream': True,
+            },
+        )
+        assert stream.status_code == 400
+        assert stream.json()['error']['code'] == 'unsupported_streaming_request'
+        assert stream.json()['error']['reason_code'] == 'STREAMING_UNSUPPORTED'
+
+        rows = _read_jsonl(timings_path)
+        assert len(rows) == 3
+        ok_row = rows[0]
+        assert ok_row['provider'] == 'agy'
+        assert ok_row['http_status'] == 200
+        assert ok_row['effective_source'] == 'cli_reported'
+        assert ok_row['transport'] == 'agy-stream-json-stdin'
+        assert ok_row['transport_version'] == '2.4.1-seam'
+        assert ok_row['cli_confirmed_model'] == 'gemini-helium-medium'
+        assert ok_row['usage_known'] is False
+        assert rows[1]['reason_code'] == 'INVALID_MODEL'
+        assert rows[2]['reason_code'] == 'STREAMING_UNSUPPORTED'
+    finally:
+        relay.stop()
+
+
+def test_cli_rejects_ambiguous_or_partial_agy_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bridge_token_file, _ = _write_bridge_token(tmp_path)
+    agy_token_file, _ = _write_bridge_token(tmp_path, 'agy.token')
+    timings_path = tmp_path / 'timings.jsonl'
+    profile_dir = tmp_path / 'profile'
+    profile_dir.mkdir()
+    base = [
+        '--token-file', str(bridge_token_file),
+        '--port', '0',
+        '--timings', str(timings_path),
+    ]
+    bad_argvs = [
+        [*base, '--model', 'agy/gemini-helium-medium'],
+        [*base, '--model', 'agy/gemini-helium-medium', '--agy-relay-url', 'http://127.0.0.1:18799'],
+        [*base, '--model', 'agy/gemini-helium-medium', '--agy-token-file', str(agy_token_file)],
+        [*base, '--model', 'agy/gemini-helium-medium', '--agy-relay-url', 'http://127.0.0.1:18799', '--agy-token-file', str(agy_token_file), '--pc-subscription'],
+        [*base, '--model', 'agy/gemini-helium-medium', '--agy-relay-url', 'http://127.0.0.1:18799', '--agy-token-file', str(agy_token_file), '--profile', str(profile_dir)],
+        [*base, '--model', 'agy/gemini-helium-medium', '--agy-relay-url', 'http://127.0.0.1:18799', '--agy-token-file', str(agy_token_file), '--enable-pool'],
+        [*base, '--model', 'gpt-6.2-sol', '--agy-relay-url', 'http://127.0.0.1:18799', '--agy-token-file', str(agy_token_file)],
+    ]
+    for argv in bad_argvs:
+        with pytest.raises(SystemExit):
+            _capture_main_app(monkeypatch, argv)
+
+
+def test_pool_mode_cli_and_healthz_reflect_active_providers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv('FACTORY_AGY_RELAY_URL', raising=False)
+    monkeypatch.delenv('FACTORY_AGY_RELAY_TOKEN_FILE', raising=False)
+    bridge_token_file, _ = _write_bridge_token(tmp_path)
+    agy_token_file, _ = _write_bridge_token(tmp_path, 'agy.token')
+    profile_dir = tmp_path / 'profile'
+    profile_dir.mkdir()
+    pool_root = tmp_path / 'pool'
+    timings_path = tmp_path / 'timings.jsonl'
+
+    # Without --agy-relay-url: strictly codex + gemini
+    app_no_agy, _ = _capture_main_app(
+        monkeypatch,
+        [
+            '--profile', str(profile_dir),
+            '--enable-pool',
+            '--pool-root', str(pool_root),
+            '--token-file', str(bridge_token_file),
+            '--model', 'gpt-6.2-sol',
+            '--port', '0',
+            '--timings', str(timings_path),
+        ],
+    )
+    assert TestClient(app_no_agy).get('/healthz').json()['providers'] == ['codex', 'gemini']
+
+    # With --agy-relay-url + --agy-token-file: codex + gemini + agy
+    app_with_agy, _ = _capture_main_app(
+        monkeypatch,
+        [
+            '--profile', str(profile_dir),
+            '--enable-pool',
+            '--pool-root', str(pool_root),
+            '--agy-relay-url', 'http://127.0.0.1:18799',
+            '--agy-token-file', str(agy_token_file),
+            '--token-file', str(bridge_token_file),
+            '--model', 'gpt-6.2-sol',
+            '--port', '0',
+            '--timings', str(timings_path),
+        ],
+    )
+    assert TestClient(app_with_agy).get('/healthz').json()['providers'] == ['codex', 'gemini', 'agy']
+
+
+def test_nc7c_timeout_through_real_agy_service_and_factory_api_returns_504_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    meta_file = tmp_path / 'pids.json'
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('2.4.1-timeout')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+Path({str(meta_file)!r}).write_text(json.dumps({{
+    'parent_pid': os.getpid(),
+    'grand_pid': grand.pid,
+    'home': os.environ.get('USERPROFILE'),
+    'cwd': os.getcwd(),
+}}), encoding='utf-8')
+time.sleep(30)
+""",
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        bridge_token_file, bridge_token = _write_bridge_token(tmp_path)
+        timings_path = tmp_path / 'timings.jsonl'
+        app, _ = _capture_main_app(
+            monkeypatch,
+            [
+                '--agy-relay-url', relay.base_url,
+                '--agy-token-file', str(relay.token_file),
+                '--token-file', str(bridge_token_file),
+                '--model', 'agy/gemini-helium-medium',
+                '--port', '0',
+                '--timings', str(timings_path),
+            ],
+        )
+        resp = TestClient(app).post(
+            '/v1/chat/completions',
+            headers={
+                'Authorization': f'Bearer {bridge_token}',
+                'X-Rsi-Provider-Timeout-Ms': '3500',
+            },
+            json={
+                'model': 'agy/gemini-helium-medium',
+                'messages': [{'role': 'user', 'content': 'hang forever'}],
+            },
+        )
+        assert resp.status_code == 504
+        assert resp.json()['error']['code'] == 'model_deadline_exceeded'
+        assert resp.json()['error']['reason_code'] == 'RUNTIME_TIMEOUT'
+
+        rows = _read_jsonl(timings_path)
+        assert len(rows) == 1
+        assert rows[0]['provider'] == 'agy'
+        assert rows[0]['http_status'] == 504
+        assert rows[0]['reason_code'] == 'RUNTIME_TIMEOUT'
+        assert rows[0]['outcome'] == 'timeout'
+
+        meta = json.loads(meta_file.read_text(encoding='utf-8'))
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if not _is_pid_alive(meta['parent_pid']) and not _is_pid_alive(meta['grand_pid']):
+                break
+            time.sleep(0.1)
+        assert not _is_pid_alive(meta['parent_pid'])
+        assert not _is_pid_alive(meta['grand_pid'])
+        assert not Path(meta['home']).exists()
+        assert not Path(meta['cwd']).exists()
+    finally:
+        relay.stop()
+
+
+def test_gui_wave_executor_probe_recognizes_factory_api_agy_healthz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv('FACTORY_AGY_RELAY_URL', raising=False)
+    monkeypatch.delenv('FACTORY_AGY_RELAY_TOKEN_FILE', raising=False)
+
+    async def _noop(*_a, **_kw):
+        raise AssertionError('health probe must not invoke model')
+
+    agy_app = factory_api.create_app(
+        _noop,
+        model='agy/gemini-helium-medium',
+        token='probe-token',
+        providers=('agy',),
+    )
+    no_agy_pool = ModelPoolService(tmp_path / 'pool-no-agy')
+    no_agy_app = factory_api.create_app(
+        _noop,
+        model='gpt-6.2-sol',
+        token='probe-token',
+        pool=no_agy_pool,
+    )
+
+    s1, t1, sock1, port_agy = _start_uvicorn_thread(agy_app)
+    s2, t2, sock2, port_no_agy = _start_uvicorn_thread(no_agy_app)
+    try:
+        agy_base = f'http://127.0.0.1:{port_agy}/v1'
+        no_agy_base = f'http://127.0.0.1:{port_no_agy}/v1'
+
+        health = gui_wave_executor._probe_bridge_health(agy_base)
+        assert health is not None
+        assert health['providers'] == ['agy']
+
+        found = gui_wave_executor._discover_model_pool_bridge_with_health(
+            {'FACTORY_MODEL_POOL_OPENAI_BASE_URL': agy_base},
+            required_provider='agy',
+        )
+        assert found is not None
+        assert found[0] == agy_base
+        assert found[2]['providers'] == ['agy']
+
+        # Negative control: pool without agy must NOT satisfy required_provider='agy'.
+        assert (
+            gui_wave_executor._discover_model_pool_bridge_with_health(
+                {'FACTORY_MODEL_POOL_OPENAI_BASE_URL': no_agy_base},
+                required_provider='agy',
+            )
+            is None
+        )
+
+        env = {
+            'FACTORY_MODEL_POOL_OPENAI_BASE_URL': agy_base,
+            'FACTORY_BRIDGE_FAILOVER': '1',
+            'FACTORY_AGENT_MODEL': 'agy/gemini-helium-medium',
+        }
+        record = gui_wave_executor._apply_campaign_model_routing(
+            env,
+            spec={'pinned_provider': 'agy'},
+            routing_data={},
+        )
+        assert env['FACTORY_BRIDGE_FAILOVER'] == '0'
+        assert record['pinned_provider'] == 'agy'
+        assert env['FACTORY_ACTOR_OPENAI_BASE_URL'] == agy_base
+    finally:
+        for server, thread, sock in ((s1, t1, sock1), (s2, t2, sock2)):
+            server.should_exit = True
+            thread.join(timeout=3.0)
+            sock.close()
+
+
+def test_standalone_agy_rejects_cli_confirmed_model_mismatch():
+    async def _mismatch(*_a, **_kw):
+        return {
+            'text': 'wrong-model',
+            'usage': {},
+            'usage_known': False,
+            'identity': {
+                'provider': 'agy',
+                'effective': 'gemini-4-neon-high',
+                'effective_source': 'cli_reported',
+                'transport': 'agy-stream-json-stdin',
+                'transport_version': '2.4.1',
+                'cli_confirmed_model': 'gemini-4-neon-high',
+            },
+        }
+
+    app = factory_api.create_app(
+        _mismatch,
+        model='agy/gemini-helium-medium',
+        token='tok',
+        providers=('agy',),
+    )
+    resp = TestClient(app).post(
+        '/v1/chat/completions',
+        headers={'Authorization': 'Bearer tok'},
+        json={
+            'model': 'agy/gemini-helium-medium',
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        },
+    )
+    assert resp.status_code == 502
+    assert resp.json()['error']['code'] == 'invalid_model_reply'
+    assert resp.json()['error']['reason_code'] == 'INVALID_OUTPUT'

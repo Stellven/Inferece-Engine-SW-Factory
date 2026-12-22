@@ -26,6 +26,13 @@ from referencing.exceptions import Unresolvable
 from .service import SubscriptionService
 from .transport import CodexError, agent_mode_enabled
 from jiuwenswarm.server.runtime.gemini_subscription.transport import GeminiCliError, validate_model_id
+from jiuwenswarm.server.runtime.model_pool.agy_tunnel import (
+    AgyTunnelConfig,
+    AgyTunnelError,
+    AgyTunnelService,
+    is_agy_model,
+    validate_agy_model,
+)
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_PARALLEL_TOOL_CALLS = 8
@@ -84,12 +91,26 @@ def _utc_ts() -> str:
 
 
 def _is_provider_error(exc: BaseException) -> bool:
-    if isinstance(exc, (CodexError, GeminiCliError)):
+    if isinstance(exc, (CodexError, GeminiCliError, AgyTunnelError)):
         return True
     if isinstance(exc, (ValueError, ValidationError, Unresolvable, TimeoutError)):
         return False
     code = getattr(exc, 'code', None)
     return isinstance(code, str) and bool(_ERROR_CODE_RE.fullmatch(code)) and hasattr(exc, 'diagnostic_class')
+
+
+def _resolve_active_providers(pool, providers) -> list[str] | None:
+    if providers is not None:
+        cleaned = [p for p in providers if isinstance(p, str) and p in _ALLOWED_PROVIDERS]
+        return list(dict.fromkeys(cleaned))
+    if pool is not None:
+        raw = getattr(pool, 'active_providers', None)
+        if callable(raw):
+            raw = raw()
+        if raw is None:
+            raw = getattr(pool, '_active_providers', ('codex', 'gemini'))
+        return [p for p in raw if isinstance(p, str) and p in _ALLOWED_PROVIDERS]
+    return None
 
 
 def _safe_error_code(exc: BaseException) -> str:
@@ -234,12 +255,14 @@ def _bridge_concurrency(explicit=None):
 
 
 def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=None, metered_pc=False,
-               observe_native=lambda _: None, pool=None):
+               observe_native=lambda _: None, pool=None, providers=None):
     """Translate a single completion into a text turn and return data for Jiuwen to act on."""
     from jsonschema import SchemaError
 
     if not model or not token:
         raise ValueError('A model and bridge token are required')
+    active_providers = _resolve_active_providers(pool, providers)
+    standalone_agy = pool is None and active_providers == ['agy']
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     slot = asyncio.Semaphore(_bridge_concurrency(max_concurrency))
 
@@ -261,9 +284,12 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
     @app.get('/healthz')
     async def health():
         payload = {'status': 'ready', 'model': model}
+        if active_providers is not None:
+            payload['providers'] = list(active_providers)
         if pool is not None:
-            payload['providers'] = ['codex', 'gemini']
             payload['models'] = pool.accepted_models()
+        elif standalone_agy:
+            payload['models'] = [model]
         return payload
 
     @app.get('/v1/models')
@@ -283,7 +309,8 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 for row in snap['models']
             ]
         else:
-            data = [{'id': model, 'object': 'model', 'owned_by': 'codex', 'ready': True}]
+            owner = 'agy' if standalone_agy else 'codex'
+            data = [{'id': model, 'object': 'model', 'owned_by': owner, 'ready': True}]
         return {'object': 'list', 'data': data}
 
     @app.post('/v1/chat/completions')
@@ -366,6 +393,16 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 if req_model not in allowed_models and not req_model.lower().startswith(('agy/', 'gemini-', 'gemini/', 'gpt-', 'codex/')):
                     raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
                 requested_model = req_model
+            elif standalone_agy:
+                if not isinstance(req_model, str) or not req_model:
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
+                try:
+                    validate_model_id(req_model)
+                except ValueError as exc:
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL') from exc
+                if req_model != model and not is_agy_model(req_model):
+                    raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
+                requested_model = req_model
             elif req_model != model:
                 raise _RequestValidationError(400, 'invalid_model', 'INVALID_MODEL')
             messages = body.get('messages')
@@ -420,7 +457,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             invoke_kwargs['wire_id'] = request_id
         if 'deny_native_tools' in signature:
             invoke_kwargs['deny_native_tools'] = True
-        provider_used = 'agy' if requested_model.lower().startswith('agy/') else 'codex'
+        provider_used = 'agy' if (standalone_agy or requested_model.lower().startswith('agy/')) else 'codex'
         effective_model = requested_model
         failover_from: str | None = None
         http_status = 502
@@ -488,8 +525,16 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 provenance_extra['cli_confirmed_model'] = None if raw_confirmed is None else _safe_meta_value(raw_confirmed)
             if type(reply.get('usage_known')) is bool:
                 provenance_extra['usage_known'] = reply['usage_known']
-            if pool is None and identity.get('effective') != requested_model:
-                raise ValueError('Model identity mismatch')
+            if pool is None:
+                if standalone_agy:
+                    expected_effective = validate_agy_model(requested_model)
+                    cli_confirmed = identity.get('cli_confirmed_model')
+                    if cli_confirmed is not None and cli_confirmed != expected_effective:
+                        raise ValueError('Model identity mismatch')
+                    if identity.get('effective') != expected_effective:
+                        raise ValueError('Model identity mismatch')
+                elif identity.get('effective') != requested_model:
+                    raise ValueError('Model identity mismatch')
             text = reply.get('text')
             if not isinstance(text, str) or not text.strip():
                 raise ValueError('Empty model reply')
@@ -616,11 +661,9 @@ async def _serve_stdio(app):
             print(json.dumps(result, separators=(',', ':')), flush=True)
 
 
-def main():
-    import uvicorn
-
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument('--profile', type=Path)
     source.add_argument('--pc-subscription', action='store_true')
     parser.add_argument('--token-file', type=Path, required=True)
@@ -633,15 +676,45 @@ def main():
     parser.add_argument('--catalog-receipt', type=Path)
     parser.add_argument('--concurrency', type=int, default=None)
     parser.add_argument('--enable-pool', action='store_true',
-                        help='Enable multi-provider model pool (Codex CLI + Gemini CLI) on this bridge')
+                        help='Enable multi-provider model pool (Codex CLI + Gemini CLI, plus optional Agy relay) on this bridge')
     parser.add_argument('--pool-root', type=Path, default=None,
                         help='Root directory for multi-provider pool routing.json and Gemini profile')
-    args = parser.parse_args()
+    parser.add_argument('--agy-relay-url', default=None,
+                        help='Loopback HTTP/HTTPS origin URL for the local Windows agy relay tunnel')
+    parser.add_argument('--agy-token-file', type=Path, default=None,
+                        help='Bearer token file authenticating outbound calls to --agy-relay-url')
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    import uvicorn
+
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if agent_mode_enabled():
         parser.error('The model bridge requires Codex native agent mode to be disabled')
+    if bool(args.agy_relay_url) != bool(args.agy_token_file):
+        parser.error('--agy-relay-url and --agy-token-file must be provided together')
+    agy_service = None
+    if args.agy_relay_url:
+        if args.pc_subscription:
+            parser.error('--agy-relay-url cannot be combined with --pc-subscription')
+        try:
+            agy_service = AgyTunnelService(
+                AgyTunnelConfig(base_url=args.agy_relay_url, token_file=args.agy_token_file)
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    if not args.pc_subscription and args.profile is None and agy_service is None:
+        parser.error('one of --profile, --pc-subscription, or --agy-relay-url/--agy-token-file is required')
+    if (args.enable_pool or args.pool_root is not None) and args.profile is None:
+        parser.error('--enable-pool/--pool-root requires --profile')
+    if args.profile is not None and agy_service is not None and not (args.enable_pool or args.pool_root is not None):
+        parser.error('--profile with --agy-relay-url requires --enable-pool')
     token = args.token_file.read_text(encoding='utf-8').strip()
     native_path = args.native_receipts
     pool_service = None
+    active_providers = None
     if args.pc_subscription:
         native_path = native_path or args.timings.with_suffix('.native.jsonl')
         if not args.stdio:
@@ -666,8 +739,14 @@ def main():
             root=args.pool_root or args.profile.parent / 'model-pool',
             codex_service=SubscriptionService(args.profile),
             codex_profile_dir=args.profile,
+            agy_service=agy_service,
         )
         invoke = pool_service.invoke_governed
+    elif agy_service is not None:
+        if not is_agy_model(args.model):
+            parser.error('Standalone --agy-relay-url mode requires an agy model id')
+        invoke = agy_service.invoke_governed
+        active_providers = ('agy',)
     else:
         invoke = SubscriptionService(args.profile).invoke_governed
 
@@ -684,7 +763,7 @@ def main():
 
     app = create_app(invoke, model=args.model, token=token, observe=observe,
                      max_concurrency=args.concurrency, metered_pc=args.pc_subscription,
-                     observe_native=observe_native, pool=pool_service)
+                     observe_native=observe_native, pool=pool_service, providers=active_providers)
     if args.stdio:
         asyncio.run(_serve_stdio(app))
     else:

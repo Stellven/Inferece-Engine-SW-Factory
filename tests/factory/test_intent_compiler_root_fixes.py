@@ -444,9 +444,14 @@ def test_parse_decision_reply_yaml11_block_scalar_dates_fences_xml_and_strict_bo
     )
     assert chunk_action == ('read_doc', {'doc_id': 'doc-a', 'chunk': 'C1,C2'}, False)
 
-    # Malformed shapes must not crash with TypeError or AttributeError.
-    _, parsed, _, err = compiler.parse_decision_reply(
+    # Malformed shapes must not crash with TypeError or AttributeError:
+    # #524 rejects non-list arms.list cleanly; non-list depends_on is left untouched for schema validation.
+    _, parsed_bad_arms, _, arms_err = compiler.parse_decision_reply(
         'schema: intent.decision/1\narms:\n  list: 42\nobligations:\n  - id: O1\n    from: {origin: kind, item: DECLARE}\n    depends_on: 123\n'
+    )
+    assert parsed_bad_arms is None and arms_err == 'arms.list must be a list'
+    _, parsed, _, err = compiler.parse_decision_reply(
+        'schema: intent.decision/1\nobligations:\n  - id: O1\n    from: {origin: kind, item: DECLARE}\n    depends_on: 123\n'
     )
     assert err is None and parsed is not None and parsed['obligations'][0]['depends_on'] == 123
     _, parsed_str_dep, _, err_str = compiler.parse_decision_reply(

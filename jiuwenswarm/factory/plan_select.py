@@ -8,7 +8,9 @@ with full visibility into the CC Library, and ``plan_compile`` compiles and veri
 from __future__ import annotations
 
 import glob
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -987,8 +989,34 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
     prov = req.provenance_info(task_input)
     digests = req.contract_digest(task_input)
     rev = engine['revision']
-    stock_rev = prov.get('stock_revision') or ''
-    has_parent_lineage = bool(prov.get('parent') and stock_rev)
+    parent_info = prov.get('parent') if isinstance(prov.get('parent'), dict) else {}
+    stock_rev = (
+        prov.get('stock_revision')
+        or parent_info.get('base_commit')
+        or os.environ.get('FACTORY_BLUEZONE_ENGINE_REVISION')
+        or ''
+    )
+    has_parent_lineage = bool(prov.get('parent'))
+    mirror_dir = os.environ.get('FACTORY_SOURCE_MIRROR_DIR') or ''
+    _ancestor_cache: dict[tuple[str, str], bool] = {}
+
+    def _commit_is_ancestor(ancestor: str, descendant: str) -> bool:
+        if not ancestor or not descendant or not mirror_dir or not os.path.isdir(mirror_dir):
+            return False
+        key = (ancestor, descendant)
+        if key not in _ancestor_cache:
+            try:
+                res = subprocess.run(
+                    ['git', '-C', mirror_dir, 'merge-base', '--is-ancestor', ancestor, descendant],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                _ancestor_cache[key] = res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                _ancestor_cache[key] = False
+        return _ancestor_cache[key]
     allowed = set(ec['allowed_effects'])
 
     query_parts = [
@@ -1046,7 +1074,11 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
             rejected_by_cap[cid] = rej
             continue
         base = (spec.get('base') or {}).get('commit')
-        rev_ok = _revision_matches(base, rev) or (has_parent_lineage and _revision_matches(base, stock_rev))
+        rev_ok = (
+            _revision_matches(base, rev)
+            or (has_parent_lineage and bool(stock_rev) and _revision_matches(base, stock_rev))
+            or (has_parent_lineage and _commit_is_ancestor(base, rev))
+        )
         if not rev_ok:
             rej = dict(capsule=cid, rule='H2',
                        reason=f'built against {base[:9]}, the task pins {rev[:9]}')

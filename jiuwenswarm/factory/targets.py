@@ -133,13 +133,17 @@ def _lookup_catalog_vram_gb(task_input: dict, target_profile: str | None) -> flo
         pack.get('id'),
         pack.get('pack_id'),
         model.get('model_id'),
+        model.get('description'),
         model.get('id'),
         model.get('name'),
         model.get('checkpoint') if isinstance(model.get('checkpoint'), str) else None,
         pack_str := (model.get('pack') if isinstance(model.get('pack'), str) else None),
     ):
         if raw and str(raw).strip():
-            candidates.append(str(raw).strip().lower())
+            norm = str(raw).strip().lower()
+            candidates.append(norm)
+            if norm.startswith('model/'):
+                candidates.append(norm[len('model/'):])
     if not candidates:
         return None
 

@@ -81,12 +81,17 @@ def _put_release(store: Store, task_id: str, digest_seed: str) -> str:
         'launch': {'digest': hashlib.sha256(f'launch:{digest_seed}'.encode()).hexdigest(), 'arms': {'stock': {}, 'cand': {}}},
     }
     rel_digest = release_mod.digest_of(doc)
-    store.put_artifact(
-        task_id,
-        f'release:{rel_digest}',
-        (json.dumps(doc) + '\n').encode('utf-8'),
-        'application/vnd.factory.release+json',
-        None,
+    raw = (json.dumps(doc) + '\n').encode('utf-8')
+    sha = hashlib.sha256(raw).hexdigest()
+    # Write directly into Store's blob path + SQLite table so Windows tests avoid POSIX os.O_DIRECTORY.
+    rel_loc = Path('artifacts') / sha[:2] / sha
+    blob_path = store.home / rel_loc
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(raw)
+    store._db.execute(
+        'INSERT INTO artifacts (artifact_id, task_id, sha256, size, media_type, producer_attempt, location, complete, created) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (f'release:{rel_digest}', task_id, sha, len(raw), 'application/vnd.factory.release+json', None, rel_loc.as_posix(), 1, time.time()),
     )
     return rel_digest
 
@@ -465,6 +470,57 @@ def test_nc6_explicit_bluezone_wave_task_linkage_resolves_and_blocks_foreign_tas
     assert wave_tid in lab['linked_wave_task_ids']
     assert foreign_tid not in lab['linked_wave_task_ids']
     assert lab['rows'][0]['value'] == pytest.approx(120.0)
+
+
+def test_bluezone_dispatch_receipt_observation_resolves_when_task_id_is_wave_task(tmp_path: Path) -> None:
+    """Real bluezone_wave_dispatch receipts carry task_id=wave_task_id plus scheduler_task_links."""
+    ns = _load_dispatch_pure_module()
+    wave_tid = ns['wave_task_id'](tmp_path / 'wave-r', 'att-r1')
+    links = ns['scheduler_task_links']({'attempt_id': 'att-r1', 'pipeline': [{'task_id': 'sched-r', 'run_id': 'run-r'}]}, wave_tid)
+    svc, home, run_id = _make_home(tmp_path, 'sched-r', contract=_base_contract('decode_tok_s', 'higher', 'tok/s'))
+    with Store(home) as store:
+        store.create_task({'task_id': wave_tid, 'objective': 'linked wave'})
+        store.append_observation('sched-r', {
+            'obs_id': 'dispatch:receipt',
+            'kind': 'lab_dispatch',
+            'created': 40.0,
+            'values': {
+                'job_id': 'job-1',
+                'task_id': wave_tid,
+                'wave_task_id': wave_tid,
+                'attempt_id': 'att-r1',
+                'scheduler_task_ids': ['sched-r'],
+                'scheduler_task_links': links,
+                'package_id': 'pkg-r',
+                'request_id': 'req-r',
+            },
+        })
+        store.append_observation(wave_tid, {
+            'obs_id': 'req-r:report',
+            'kind': 'lab_report',
+            'created': 41.0,
+            'values': {
+                'request_id': 'req-r',
+                'package_id': 'pkg-r',
+                'lab_task_id': wave_tid,
+                'wave_task_id': wave_tid,
+                'attempt_id': 'att-r1',
+                'scheduler_task_links': links,
+                'valid': True,
+                'verdict': 'pass',
+                'outcome': 'completed',
+                'results': [{'test_id': 'cand-tier1', 'arm': 'cand', 'request': 'tier1', 'metric': 'decode_tok_s', 'unit': 'tok/s', 'value': 88.0}],
+                'checks': [],
+                'not_run': [],
+                'problems': [],
+            },
+        })
+
+    lab = _extract_lab_report(svc, home, 'sched-r', run_id)
+    assert lab['evidence_id'] == 'req-r:report'
+    assert lab['wave_task_id'] == wave_tid
+    assert lab['scheduler_task_id'] == 'sched-r'
+    assert lab['rows'][0]['value'] == pytest.approx(88.0)
 
 
 def test_bluezone_dispatch_emits_explicit_task_linkage_in_compose_report_and_receipt() -> None:

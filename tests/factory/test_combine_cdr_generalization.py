@@ -374,7 +374,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
             'max_deliveries': 8,
             'matrix_wave': True,
         },
-        'candidates': [{'capsule': 'test.cc', 'part': 'decode'}],
+        'candidates': [{'capsule': 'test.cc', 'part': 'decode', 'features': {'slices': []}}],
         'cc_resolution': {'selection_mode': 'task_driven', 'resolved': [], 'part_to_capsule': {}},
         'merge_options': ['M1', 'M2'],
         'risks': [],

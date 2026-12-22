@@ -205,11 +205,14 @@ def _parse_code_dir_and_uploads(payload: dict[str, Any]) -> tuple[dict[str, Any]
 
 def _write_uploads(directory: Path, uploads: list[Upload]) -> dict[str, list[dict[str, Any]]]:
     staged: dict[str, list[dict[str, Any]]] = {'docs': [], 'datasets': []}
+    root = directory.resolve()
     for upload in uploads:
-        parent = directory / 'uploads' / upload.group
+        parent = (root / 'uploads' / upload.group).resolve()
+        if not parent.is_relative_to(root):
+            raise HTTPException(400, 'Invalid upload destination')
         parent.mkdir(parents=True, exist_ok=True)
         dest = (parent / upload.filename).resolve()
-        if dest.parent != parent or not dest.is_relative_to(directory):
+        if dest.parent != parent or not dest.is_relative_to(root):
             raise HTTPException(400, 'Invalid upload destination')
         with dest.open('xb') as f:
             f.write(upload.data)
@@ -540,7 +543,7 @@ class FactoryIntentService:
         try:
             return intent_compiler.compile_options(payload, self.ontology_dir)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, self.public(str(exc))[:400]) from None
 
     def _launch_compile(
         self,
@@ -864,7 +867,7 @@ class FactoryIntentService:
         try:
             intent_compiler.validate_repositories(input_json, repo=repo, ontology_dir=self.ontology_dir)
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            raise HTTPException(400, self.public(str(exc))[:400]) from None
 
         task_dir_value = _optional(payload.get('task_dir'))
         task_dir = _local_directory(task_dir_value, 'task_dir') if task_dir_value is not None else None

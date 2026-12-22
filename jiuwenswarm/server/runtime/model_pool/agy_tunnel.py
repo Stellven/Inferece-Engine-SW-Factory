@@ -132,7 +132,7 @@ def _sanitize_usage(raw_usage: object) -> tuple[dict[str, int], bool]:
     if not isinstance(raw_usage, dict):
         return {}, False
     usage: dict[str, int] = {}
-    for key in ('input_tokens', 'output_tokens', 'cached_input_tokens', 'total_tokens'):
+    for key in ('input_tokens', 'output_tokens', 'cached_input_tokens', 'thinking_tokens', 'total_tokens'):
         val = _nonneg_int(raw_usage.get(key))
         if val is not None:
             usage[key] = val

@@ -751,20 +751,25 @@ def test_b2_lab_manager_emits_wave_attempt_and_distinct_contract_digests(tmp_pat
         report_file.write_text(json.dumps({'ok': True}), encoding='utf-8')
         ref = mailbox.attach(rid, report_file, 'lab-report.json', 'application/json')
         body = {
+            'schema': 'factory.lab-report/1',
             'request_id': rid,
             'package_id': pkg['package_id'],
+            'lab_task_id': wave_tid,
+            'contract': {'id': wave_tid, 'sha256': pkg['contract_sha256']},
             'outcome': 'completed',
             'lab': {'name': 'bluezone-wave', 'kind': 'command'},
             'summary': 'done',
             'results': [{'test_id': 'stock-tier1', 'arm': 'stock', 'request': 'tier1', 'metric': 'decode_tok_s', 'value': 55.0, 'unit': 'tok/s'}],
             'checks': [{'test_id': 'stock-tier1', 'arm': 'stock', 'check': 'parity', 'verdict': 'pass'}],
             'not_run': [],
+            'limits': [],
+            'files': [ref],
         }
-        mailbox.post(rid, 'lab', 'accept', {'note': 'ok'})
+        mailbox.post(rid, 'lab', 'accepted', {'lab': {'name': 'bluezone-wave', 'kind': 'command'}})
         mailbox.post(rid, 'lab', 'report', body, [ref])
         observed = manager.report(wave_tid, rid)
         stored_vals = store.read(wave_tid, observed['evidence_id'])['values']
-        assert observed['valid'] is True
+        assert observed['valid'] is True, observed['problems']
         assert stored_vals['wave_task_id'] == wave_tid
         assert stored_vals['attempt_id'] == 'att-real'
         assert stored_vals['scheduler_task_id'] == 'sched-real'
@@ -773,6 +778,45 @@ def test_b2_lab_manager_emits_wave_attempt_and_distinct_contract_digests(tmp_pat
         assert stored_vals['wave_contract_sha256'] == pkg['contract_sha256']
         assert stored_vals['scheduler_contract_sha256'] == sched_contract_sha
         assert stored_vals['wave_contract_sha256'] != stored_vals['scheduler_contract_sha256']
+
+    # Full end-to-end two-store readback: Scheduler DB reads the REAL LabManager.report() observation from wave-lab DB.
+    sched_root = tmp_path / 'sched-e2e'
+    svc, sched_home, run_id = _make_home(
+        sched_root,
+        'sched-real',
+        contract=_base_contract('decode_tok_s', 'higher', 'tok/s'),
+        meta_extra={'contract_sha256': sched_contract_sha, 'attempt_id': 'att-real'},
+    )
+    svc.wave_lab_roots = (wave_home.resolve(),)
+    with Store(sched_home) as sstore:
+        sstore.append_observation('sched-real', {
+            'obs_id': f'dispatch:{wave_tid}:{rid}',
+            'kind': 'lab_dispatch',
+            'created': 60.0,
+            'values': {
+                'task_id': wave_tid,
+                'wave_task_id': wave_tid,
+                'scheduler_task_id': 'sched-real',
+                'scheduler_task_ids': ['sched-real'],
+                'scheduler_task_links': links,
+                'attempt_id': 'att-real',
+                'package_id': pkg['package_id'],
+                'request_id': rid,
+                'evidence_id': observed['evidence_id'],
+                'wave_contract_sha256': pkg['contract_sha256'],
+                'scheduler_contract_sha256': sched_contract_sha,
+                'manager_report_sha256': observed['report_sha256'],
+                'report_sha256': ref['sha256'],
+            },
+        })
+    lab = _extract_lab_report(svc, sched_home, 'sched-real', run_id)
+    assert lab is not None
+    assert lab['valid'] is True
+    assert lab['source_store'] == 'wave-lab'
+    assert lab['evidence_id'] == observed['evidence_id']
+    assert lab['wave_task_id'] == wave_tid
+    assert lab['scheduler_task_id'] == 'sched-real'
+    assert lab['rows'][0]['value'] == pytest.approx(55.0)
 
 
 def test_bluezone_dispatch_receipt_observation_resolves_when_task_id_is_wave_task(tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import logging
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -223,7 +224,8 @@ def try_direct_reuse_inspect(host, task_id, node):
                              graph['rev'], 0, scheduler=True)
             return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
                         reused_from=decision['record'])
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning('direct_reuse_inspect failed for %s: %s', node.get('node_id'), exc)
             return None
     if os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() not in ('1', 'true', 'yes'):
         return None
@@ -266,7 +268,8 @@ def try_direct_reuse_inspect(host, task_id, node):
                          graph['rev'], 0, scheduler=True)
         return dict(mode='direct_fast_inspect', node_id=node['node_id'], evidence_id=ev_id,
                     artifact_id=artifact_id)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning('direct_fast_inspect failed for %s: %s', node.get('node_id'), exc)
         return None
 
 

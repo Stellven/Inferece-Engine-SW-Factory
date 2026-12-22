@@ -21,7 +21,7 @@ from .redact import sanitize
 from .telemetry import home_path
 
 
-BackendKind = Literal['local_bluezone', 'remote_spark']
+BackendKind = Literal['local_bluezone', 'remote_bluezone', 'remote_spark']
 JobState = Literal['queued', 'leased', 'running', 'completed', 'failed', 'cancelled']
 ResultState = Literal['running', 'completed', 'failed', 'cancelled']
 _TERMINAL = {'completed', 'failed', 'cancelled'}
@@ -39,7 +39,7 @@ class LabTarget:
 
     def __post_init__(self):
         gpu_ids = tuple(self.gpu_ids)
-        if (not self.target_id or self.backend_kind not in {'local_bluezone', 'remote_spark'}
+        if (not self.target_id or self.backend_kind not in {'local_bluezone', 'remote_bluezone', 'remote_spark'}
                 or not gpu_ids or not all(isinstance(gpu, str) and gpu for gpu in gpu_ids)
                 or len(set(gpu_ids)) != len(gpu_ids) or self.vram_mib_per_gpu <= 0):
             raise ValueError('Lab target requires a supported backend, distinct GPU IDs and positive VRAM')
@@ -113,7 +113,7 @@ class BluezoneLocalLabBackend:
         self.replay_submission = self.wave_task_id is not None
 
     def accepts(self, payload):
-        return payload.get('bluezone_wave_task') == self.wave_task_id
+        return 'external_agent' not in payload and payload.get('bluezone_wave_task') == self.wave_task_id
 
     def submit(self, job: LabJob) -> LabResult:
         if self.runner is None:
@@ -134,6 +134,33 @@ class BluezoneLocalLabBackend:
 
     def poll(self, job: LabJob) -> LabResult | None:
         return None  # The local runner always produces a terminal result in submit.
+
+
+class BluezoneRemoteLabBackend:
+    """Keep a queue reservation while an independent Lab Agent owns the physical GPUs."""
+
+    replay_submission = True
+
+    def __init__(self, runner):
+        self.runner = runner
+        self.wave_task_id = runner.wave_task_id
+        self.external_agent = runner.external_agent
+        if not all(isinstance(value, str) and value.strip() for value in (self.wave_task_id, self.external_agent)):
+            raise ValueError('Remote Bluezone execution requires a wave task and an expected Agent')
+
+    def accepts(self, payload):
+        return (payload.get('bluezone_wave_task') == self.wave_task_id
+                and payload.get('external_agent') == self.external_agent)
+
+    def submit(self, job: LabJob) -> LabResult:
+        if not self.accepts(job.payload):
+            raise ValueError('Remote Bluezone job belongs to a different wave task or Agent')
+        return self.runner.submit(job)
+
+    def poll(self, job: LabJob) -> LabResult | None:
+        if not self.accepts(job.payload):
+            raise ValueError('Remote Bluezone job belongs to a different wave task or Agent')
+        return self.runner.poll(job)
 
 
 class SparkRemoteLabBackend:
@@ -334,6 +361,11 @@ class HeterogeneousLabDispatcher:
             task = payload['bluezone_wave_task']
             if not isinstance(task, str) or not task.strip():
                 raise ValueError('bluezone_wave_task must be a nonempty string')
+        if 'external_agent' in payload:
+            agent = payload['external_agent']
+            if (target_profile != 'bluezone-sm89' or required_gpus != 2 or not payload.get('bluezone_wave_task')
+                    or not isinstance(agent, str) or not agent.strip()):
+                raise ValueError('Remote Bluezone jobs require a wave task, an Agent and two GPUs')
         if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
             raise ValueError('idempotency_key must be a nonempty string')
         job_id = uuid4().hex if idempotency_key is None else _job_id(idempotency_key)
@@ -364,6 +396,24 @@ class HeterogeneousLabDispatcher:
         with self._db() as db:
             return self._get(db, job_id)
 
+    def external_retirements(self):
+        with self._db() as db:
+            jobs = [_job(row) for row in db.execute(
+                "SELECT * FROM jobs WHERE target_profile='bluezone-sm89' AND state='running'",
+            )]
+        return [job for job in jobs if (job.receipt or {}).get('external_cancel_pending') is True]
+
+    def confirm_external_retirement(self, job, request_id):
+        """Release the logical reservation after the caller verifies a remote fence or terminal state."""
+        with ExitStack() as stack, self._db(write=True) as db:
+            current = self._get(db, job.job_id)
+            if (current == job and current.state == 'running' and 'external_agent' in current.payload
+                    and (current.receipt or {}).get('external_cancel_pending') is True
+                    and self._try_lock(job.job_id, stack)):
+                return self._finish_locked(db, current, LabResult(
+                    'cancelled', {'request_id': request_id}, 'remote_lab_cancelled',
+                ))
+
     def retry_bluezone_collection(self, job):
         """Reacquire the pair through normal scheduling, retaining the original report pins."""
         with self._db(write=True) as db:
@@ -378,6 +428,13 @@ class HeterogeneousLabDispatcher:
             job = self._get(db, _job_id(task_id))
             if (job is None or job.target_profile != 'bluezone-sm89'
                     or job.payload.get('bluezone_wave_task') != task_id):
+                return
+            if job.state == 'running' and 'external_agent' in job.payload:
+                # A remote submission may have committed before the coordinator exited.
+                # Preserve the reservation until the Agent's terminal outcome is collected.
+                if cancelled and self._try_lock(job.job_id, stack):
+                    receipt = dict(job.receipt or {}, external_cancel_pending=True)
+                    self._finish_locked(db, job, LabResult('running', receipt))
                 return
             retire_pending = cancelled and job.state == 'failed' and job.bluezone_collection_pending
             if (job.state in _TERMINAL and not retire_pending) or not self._try_lock(job.job_id, stack):
@@ -407,7 +464,10 @@ class HeterogeneousLabDispatcher:
                 if target_id not in self._targets:
                     continue
                 target, backend = self._targets[target_id]
-                if isinstance(backend, BluezoneLocalLabBackend) and not backend.accepts(json.loads(row['payload'])):
+                payload = json.loads(row['payload'])
+                if ('external_agent' in payload) != isinstance(backend, BluezoneRemoteLabBackend):
+                    continue
+                if isinstance(backend, (BluezoneLocalLabBackend, BluezoneRemoteLabBackend)) and not backend.accepts(payload):
                     continue
                 busy = leased.get(target_id, set()) | unavailable.get(target_id, set())
                 gpus = [gpu for gpu in target.gpu_ids if gpu not in busy][:row['required_gpus']]
@@ -495,10 +555,14 @@ class HeterogeneousLabDispatcher:
             with ExitStack() as stack:
                 with self._db(write=True) as db:
                     job = self._get(db, job_id)
-                    if (job.state not in {'leased', 'running'} or job.assigned_target not in self._targets
-                            or not self._try_lock(job_id, stack)):
+                    if job.state not in {'leased', 'running'} or job.assigned_target not in self._targets:
                         continue
                     _, backend = self._targets[job.assigned_target]
+                    remote = isinstance(backend, BluezoneRemoteLabBackend)
+                    if ('external_agent' in job.payload) != remote or (remote and not backend.accepts(job.payload)):
+                        continue
+                    if not self._try_lock(job_id, stack):
+                        continue
                     # Resolve abandoned leases in this transaction so a concurrent
                     # Cockpit retirement cannot race with a requeue.
                     if job.state == 'leased':
@@ -560,24 +624,37 @@ class HeterogeneousLabDispatcher:
         return dict(queue_depth=sum(queued.values()), active_leases=active, targets=targets)
 
 
-def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None, factory_home=None):
+def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None, factory_home=None,
+                       bluezone_backend=None, bluezone_gpu_ids=None):
     """Build the default inventory without contacting the GPU driver or Spark.
 
-    FACTORY_BLUEZONE_GPU_IDS supplies comma-separated GPU UUIDs. Without it, use
-    the two provisioned UUID lock files from FACTORY_GPU_LOCK_DIR when available.
+    A remote Bluezone backend uses the explicitly pinned bluezone_gpu_ids.
+    For a local runner, use FACTORY_BLUEZONE_GPU_IDS or the two provisioned
+    UUID lock files from FACTORY_GPU_LOCK_DIR when available.
     FACTORY_SPARK_GPU_ID names the admission slot. The Manager assigns the devices.
     FACTORY_LAB_DISPATCH_DB overrides the shared queue in the Factory home.
     """
-    lock_dir = os.environ.get('FACTORY_GPU_LOCK_DIR')
-    configured = os.environ.get('FACTORY_BLUEZONE_GPU_IDS')
-    if configured is not None:
-        bluezone_ids = tuple(gpu.strip() for gpu in configured.split(','))
-        if len(set(bluezone_ids)) != 2 or len(bluezone_ids) != 2 or not all(map(GPU_UUID.fullmatch, bluezone_ids)):
-            raise ValueError('FACTORY_BLUEZONE_GPU_IDS must contain two distinct NVIDIA GPU UUIDs')
+    if bluezone_backend is not None:
+        if not isinstance(bluezone_backend, BluezoneRemoteLabBackend) or bluezone_runner is not None:
+            raise ValueError('Configure a remote Bluezone backend or a local runner')
+        bluezone_ids = tuple(bluezone_gpu_ids or ())
+        if (len(bluezone_ids) != 2 or bluezone_ids[0] == bluezone_ids[1]
+                or any(not isinstance(gpu, str) or not GPU_UUID.fullmatch(gpu) for gpu in bluezone_ids)):
+            raise ValueError('Remote Bluezone requires two distinct pinned NVIDIA GPU UUIDs')
+        bluezone_kind = 'remote_bluezone'
     else:
-        provisioned = tuple(sorted(path.stem for path in Path(lock_dir).glob('GPU-*.lock')
-                                   if GPU_UUID.fullmatch(path.stem))) if lock_dir else ()
-        bluezone_ids = provisioned if len(provisioned) == 2 else ('0', '1')
+        lock_dir = os.environ.get('FACTORY_GPU_LOCK_DIR')
+        configured = os.environ.get('FACTORY_BLUEZONE_GPU_IDS')
+        if configured is not None:
+            bluezone_ids = tuple(gpu.strip() for gpu in configured.split(','))
+            if len(set(bluezone_ids)) != 2 or len(bluezone_ids) != 2 or not all(map(GPU_UUID.fullmatch, bluezone_ids)):
+                raise ValueError('FACTORY_BLUEZONE_GPU_IDS must contain two distinct NVIDIA GPU UUIDs')
+        else:
+            provisioned = tuple(sorted(path.stem for path in Path(lock_dir).glob('GPU-*.lock')
+                                       if GPU_UUID.fullmatch(path.stem))) if lock_dir else ()
+            bluezone_ids = provisioned if len(provisioned) == 2 else ('0', '1')
+        bluezone_kind = 'local_bluezone'
+        bluezone_backend = BluezoneLocalLabBackend(bluezone_runner, lock_dir=lock_dir)
     endpoint = manager_url()
     if endpoint is None:
         configured_mailbox = os.environ.get('FACTORY_LAB_MAILBOX', '')
@@ -587,8 +664,8 @@ def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None
         db_path = os.environ.get('FACTORY_LAB_DISPATCH_DB') or home_path(factory_home) / 'lab-dispatch.sqlite'
     dispatcher = HeterogeneousLabDispatcher(db_path)
     dispatcher.register_target(
-        LabTarget('bluezone-sm89', 'local_bluezone', bluezone_ids, 16376, capabilities={'granite', 'nsys', 'ncu'}),
-        BluezoneLocalLabBackend(bluezone_runner, lock_dir=lock_dir),
+        LabTarget('bluezone-sm89', bluezone_kind, bluezone_ids, 16376, capabilities={'granite', 'nsys', 'ncu'}),
+        bluezone_backend,
     )
     dispatcher.register_target(
         LabTarget('spark-gb10', 'remote_spark', (os.environ.get('FACTORY_SPARK_GPU_ID') or '0',), 131072,

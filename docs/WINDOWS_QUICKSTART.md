@@ -26,6 +26,21 @@ Launch the executable or override individual config values on the command line.
 
 Flags take precedence over the JSON file, followed by the `FACTORY_LAB_MANAGER_URL`, `COCKPIT_STUDIO_URL`, and `FACTORY_AGENT_OPENAI_BASE_URL` environment variables. Each endpoint is optional. The desktop uses Cockpit's read-only mode by default; pass `--allow-writes` to enable authenticated write sessions (guarded by an `HttpOnly` session cookie). Close the native window to stop the server, or press Ctrl+C in the launcher console when using a browser.
 
+## Use the Linux Factory as a thin client
+
+For a writable desktop that delegates both Lab discovery and launches to the
+Linux Factory, configure `studio_url` alone. Leave `lab_url` and
+`FACTORY_LAB_MANAGER_URL` unset. For an operator-protected Factory, set
+`COCKPIT_OPERATOR_TOKEN_FILE` to the path of its private operator token file
+before launching the desktop with `--allow-writes`. The file takes precedence
+over `COCKPIT_OPERATOR_TOKEN`.
+
+The desktop uses this credential for requests to the configured Factory.
+Verify the destination before launch and use HTTPS or a trusted private tunnel.
+The browser signs in locally with its launch cookie. Keep the operator token
+out of the URL, command line and JSON configuration. Restart the desktop after
+changing the credential.
+
 ## Install & build the executable from source
 
 On Windows, install Python 3.11+, Node.js, and Git. From the repository root, run the installer in PowerShell (see also `docs/INSTALL_GUIDE.md` for Linux laptop and target GPU machine `scripts/install_lab_agent.sh` setup):

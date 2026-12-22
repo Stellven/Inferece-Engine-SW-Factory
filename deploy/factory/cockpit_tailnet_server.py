@@ -173,8 +173,11 @@ def create_cockpit_app(
     if release_gate and (read_only or not os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT')):
         raise ValueError('Release Cockpit needs --allow-writes and an explicit campaign root')
 
+    # A writable thin desktop authenticates locally with its launch cookie.
+    # Its configured operator credential belongs to the fixed upstream Factory.
+    desktop_upstream = bool(session_operator and remote_cockpit_proxy and studio)
     operator_token = ''
-    if not read_only and not session_operator and (
+    if not read_only and (not session_operator or desktop_upstream) and (
         os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
@@ -305,7 +308,8 @@ def create_cockpit_app(
         normalized = posixpath.normpath(decoded_path)
         if path.endswith(b'/') and normalized != '/':
             normalized += '/'
-        if not normalized.startswith('/api/factory/'):
+        lab_discovery = thin_remote_proxy and request.method == 'GET' and normalized == '/api/lab/targets'
+        if not normalized.startswith('/api/factory/') and not lab_discovery:
             raise HTTPException(400, 'Invalid Studio request path')
         if studio:
             raw_path = studio_prefix + normalized
@@ -329,6 +333,8 @@ def create_cockpit_app(
                 if key.lower() not in {'origin', 'referer'}
             }
             fwd_headers['origin'] = upstream_origin
+            if desktop_upstream and expected_auth is not None:
+                fwd_headers['authorization'] = 'Basic ' + expected_auth.decode('ascii')
         try:
             if request.method.upper() == 'GET':
                 status_code, resp_headers, body = await asyncio.to_thread(
@@ -353,6 +359,12 @@ def create_cockpit_app(
         for key, value in resp_headers:
             response.headers.append(key, value)
         return response
+
+    if thin_remote_proxy:
+        # Only the Linux Factory has the mailbox credentials for target discovery.
+        @app.get('/api/lab/targets')
+        async def proxy_lab_targets(request: Request) -> Response:
+            return await proxy_factory_read('', request)
 
     @app.get('/{full_path:path}')
     async def serve_spa(full_path: str) -> Response:

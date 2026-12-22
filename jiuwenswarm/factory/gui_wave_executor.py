@@ -45,6 +45,12 @@ CAPSULES = (
 )
 
 
+def external_enabled() -> bool:
+    # Incomplete external setup must fail preflight, never fall back to local GPU execution.
+    return any(os.environ.get(key, '').strip() for key in
+               ('FACTORY_BLUEZONE_EXTERNAL_AGENT', 'FACTORY_BLUEZONE_EXTERNAL_ROOT'))
+
+
 def read_object(path):
     value = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(value, dict):
@@ -78,7 +84,7 @@ def _gpu_ids():
     return cards
 
 
-def _inputs(root, *, release=False, spec=None):
+def _inputs(root, *, release=False, spec=None, require_cuda=True):
     from . import model_catalog
     from .release_gate.deployment import release_model
 
@@ -109,7 +115,7 @@ def _inputs(root, *, release=False, spec=None):
     if resolved_model_meta is not None:
         paths['model_meta'] = resolved_model_meta
     missing = [name for name in ('profile', 'model', 'stock') if not paths[name].is_file()]
-    if not (paths['cuda'] / 'bin/nvcc').is_file():
+    if require_cuda and not (paths['cuda'] / 'bin/nvcc').is_file():
         missing.append('CUDA toolkit')
     if missing:
         raise ValueError('Bluezone lab inputs unavailable: ' + ', '.join(missing))
@@ -307,12 +313,14 @@ class WaveExecutor:
         roots = [root for root in (directory, directory / 'qualification') if (root / 'wave-lab').is_dir()]
         if not roots:
             return
-        from .bluezone_wave_dispatch import wave_task_id
+        from .bluezone_wave_dispatch import reconcile_external_retirements, wave_task_id
         from .lab_dispatcher import default_dispatcher
 
         dispatcher = default_dispatcher()
         for root in roots:
             dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id), cancelled=cancelled)
+        if cancelled and external_enabled():
+            reconcile_external_retirements(dispatcher, directory.parent)
 
     def close(self):
         with self._process_lock:
@@ -320,11 +328,14 @@ class WaveExecutor:
             for proc in list(self._processes):
                 self._terminate(proc)
 
-    def reviewer_blocker(self):
-        configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip().lower()
-        if configured in {'off', 'mock', '0'}:
-            return None
+    @staticmethod
+    def _executor_setting():
         if os.environ.get('FACTORY_CONTINUOUS_RUN_MOCK', '').lower() in {'1', 'true', 'yes'}:
+            return 'mock'
+        return os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip()
+
+    def reviewer_blocker(self):
+        if self._executor_setting().lower() in {'off', 'mock', '0'}:
             return None
         try:
             reviewer_preflight.preflight()
@@ -332,10 +343,17 @@ class WaveExecutor:
             return exc.detail
         return None
 
-    def command_for(self, target):
-        configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip()
-        if os.environ.get('FACTORY_CONTINUOUS_RUN_MOCK', '').lower() in {'1', 'true', 'yes'}:
+    def supports_profile(self, target):
+        """Describe live profile support without running launch preflights."""
+        configured = self._executor_setting().lower()
+        if configured in {'off', 'mock', '0'}:
+            return False
+        if configured not in {'', 'auto', 'builtin', '1', 'true'}:
             return None
+        return target == BLUEZONE
+
+    def command_for(self, target):
+        configured = self._executor_setting()
         if configured.lower() in {'off', 'mock', '0'}:
             return None
         if configured and configured.lower() not in {'auto', 'builtin', '1', 'true'}:
@@ -1552,6 +1570,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise ValueError('Wave request differs from the managed directory identity')
     spec = dict(spec, iteration=iteration)
     release = spec.get('release_gate')
+    external = external_enabled()
+    if external and (release or (spec.get('profiling') or {}).get('profile_tier', 'off') != 'off'):
+        raise bluezone_wave_dispatch.ExternalLabError('remote_lab_unsupported_mode')
+    if external:
+        bluezone_wave_dispatch.external_preflight(directory.parent, probe=True)
     if release:
         from . import telemetry
         from .release_gate.contract import MODEL, validate_wave_request, wave_scope, workload
@@ -1570,7 +1593,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         if release or spec.get('parent') or spec.get('iteration') != 1 or spec.get('wave_id') != directory.name:
             raise ValueError('Fresh Bluezone wave identity is invalid')
         fresh_bluezone.request({key: spec[key] for key in fresh_bluezone.PUBLIC_FIELDS if key in spec})
-        fresh = fresh_bluezone.preflight(directory.parent)
+        fresh = (fresh_bluezone.preflight(directory.parent, external=True) if external
+                 else fresh_bluezone.preflight(directory.parent))
         if fresh.identity != fresh_pin:
             raise ValueError('Bluezone inputs changed between Cockpit admission and worker launch')
         quant = fresh.identity['model']['quant']
@@ -1582,19 +1606,27 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     if measured:
         inputs = fresh.files
     else:
-        inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
+        if release:
+            inputs = _inputs(directory.parent, release=True)
+        elif external:
+            inputs = _inputs(directory.parent, spec=spec, require_cuda=False)
+        else:
+            inputs = _inputs(directory.parent, spec=spec)
         model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
         if not release:
             quant = staged_quant(inputs['model'])
-    gpus = _gpu_ids()
-    check_isolation()
-    try:
-        with gpu_locks(gpus):
-            pass  # Check provisioning before invoking any model.
-    except GpuLeaseBusy:
-        pass  # The dispatcher waits for the complete pair after source custody.
-    if os.environ.get('FACTORY_GPU_LOCK_DIR'):
-        bluezone_wave_dispatch.preflight(directory, gpus)
+    if external:
+        gpus = bluezone_wave_dispatch.external_gpus()
+    else:
+        gpus = _gpu_ids()
+        check_isolation()
+        try:
+            with gpu_locks(gpus):
+                pass  # Check provisioning before invoking any model.
+        except GpuLeaseBusy:
+            pass  # The dispatcher waits for the complete pair after source custody.
+        if os.environ.get('FACTORY_GPU_LOCK_DIR'):
+            bluezone_wave_dispatch.preflight(directory, gpus)
     if measured:
         revision = fresh.identity['seed']['commit']
     else:
@@ -1699,7 +1731,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     head_trees = set()
     parent = spec.get('parent') or {}
     from . import gui_kernel_profile, kernel_profile
-    profiling = kernel_profile.policy(spec.get('profiling', {'profile_tier': 'tier3a'} if enrollment else {}))
+    profiling = kernel_profile.policy(spec.get('profiling', {'profile_tier': 'tier3a'} if enrollment and not external else {}))
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
     if measured:
         seed = fresh.identity['seed']
@@ -2159,14 +2191,17 @@ def main():
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
-        import traceback
-        traceback.print_exc(file=sys.stderr)
         failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
         if stage in ('planner', 'intent') and stage == failure['stage']:
             evidence = stage_evidence(output.parent)
             if evidence.get('stage') == stage and 'stage_status' in evidence:
                 failure.update(evidence)
         failure['error'] = failure.pop('reason')
+        if failure['error_id'].startswith('remote_lab_'):
+            print(f"{failure['error_id']}: {failure['error']}", file=sys.stderr)
+        else:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
         write_json(output, dict(identity, status='failed', finished_at=time.time(), **failure))
         return 1
     if result['status'] == 'failed':

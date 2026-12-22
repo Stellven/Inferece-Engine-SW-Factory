@@ -265,6 +265,55 @@ distinct `FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE` and
 `FACTORY_BLUEZONE_LAB_AGENT_TOKEN_FILE`. Keep that mailbox separate from
 the Scheduler custody and Spark endpoints. Host paths stay on Bluezone.
 
+#### Independent Bluezone Agent
+
+Use a dedicated authenticated HTTP mailbox for an independent Bluezone Agent.
+Configure both sides with the same `FACTORY_BLUEZONE_LAB_MAILBOX_URL`, unique
+`FACTORY_BLUEZONE_EXTERNAL_AGENT` name and comma-separated
+`FACTORY_BLUEZONE_GPU_IDS`. Set `FACTORY_BLUEZONE_EXTERNAL_ROOT` to an absolute,
+operator-owned directory with the same canonical path for both processes.
+The Factory must set `FACTORY_CONTINUOUS_RUN_ROOT` to that directory. It holds
+the admitted bundles, pinned candidate inputs and retained wave evidence. Run
+the services under the same provisioned UID so the Agent can access the
+Factory's private wave directories.
+
+- Give Cockpit `FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE`. The Factory submits
+  and polls with that role and can start without NVIDIA tools or a physical GPU
+  lock directory for managed waves. Keep its normal planner and source-delivery
+  settings. The dedicated Factory credential and mailbox URL must be set
+  together. A general Manager token cannot substitute for this credential.
+  Fresh seed qualification also checks the staged CUDA toolkit and library
+  identities on the Factory host.
+- Give the independent worker `FACTORY_BLUEZONE_LAB_AGENT_TOKEN_FILE`, the
+  provisioned `FACTORY_GPU_LOCK_DIR` and the installed build, model, stock and
+  measurement inputs. Use the same physical lock directory as other Bluezone
+  GPU jobs. A model selected by catalog ID must resolve to the same staged
+  pack on both sides. Give the worker private, persistent report state.
+
+```bash
+python -m jiuwenswarm.factory.bluezone_external_worker --state /path/to/private/agent-state
+```
+
+Point Cockpit target discovery at the queue-enabled Manager and configure the
+dedicated Bluezone mailbox above. The dedicated worker publishes a heartbeat
+for both GPUs through its mailbox. Keep operator authentication enabled for a
+Cockpit exposed to the laptop. A live test should retain the campaign, wave,
+package and request IDs, the accepting Agent identity, both report digests and
+evidence that the pair was released. Read the completed wave with
+`python -m deploy.lab_agent.verify_bluezone_wave --check-wave /path/to/wave`.
+
+This mode requires the shared directory for the wave data. It covers the
+built-in Bluezone wave, including seed qualification. Spark package dispatch
+continues through the existing Spark submitter. The built-in release and
+finalist profiling paths still use the co-located Bluezone executor.
+
+The Factory retries interrupted mailbox operations for the same sealed
+request. After three consecutive transport failures it reports the error
+and tries to cancel the request. A pending cancellation retains its queue
+reservation until the mailbox confirms that the request cannot start or the
+Agent reports a terminal outcome. Restore mailbox connectivity and check the
+original request before submitting more work.
+
 The wave result retains both the SHA-256 of the native `lab-report.json`
 attachment and the Manager's report digest in `lab_dispatch`. Every measured
 candidate tier requires stock measurements for the same tier, quantization

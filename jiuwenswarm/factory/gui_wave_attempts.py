@@ -41,6 +41,16 @@ _REMEDIES = {
     'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
     'model_bridge_unavailable': 'The model request failed. Check model availability before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
+    'remote_lab_config': 'Check the external Agent name, HTTP Lab URL, GPU UUIDs and shared wave root.',
+    'remote_lab_auth': 'Check the Factory bearer token for the configured Lab mailbox.',
+    'remote_lab_offline': 'The Lab mailbox is unreachable. Check its endpoint and network connection.',
+    'remote_lab_timeout': 'The Lab mailbox timed out. Check the existing request before retrying.',
+    'remote_lab_report_invalid': 'The Lab report failed verification. Check the sealed request and evidence.',
+    'remote_lab_inputs_invalid': 'Wave inputs differ from the sealed plan. Check the shared workspace and staged files.',
+    'remote_lab_agent_mismatch': 'A different Agent accepted or reported the wave. Check the dedicated mailbox and Agent name.',
+    'remote_lab_execution_failed': 'The remote Agent could not complete the wave. Check its admission and execution records.',
+    'remote_lab_cancelled': 'The remote Lab request was cancelled.',
+    'remote_lab_unsupported_mode': 'Release-gated launches and finalist profiling require the local Bluezone execution mode.',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
     'worker_timeout': 'The worker exceeded its execution budget. Check the last recorded stage.',
     'invalid_result': 'Wave evidence could not be verified. Check the request, result and leaderboard.',
@@ -69,6 +79,8 @@ def model_bridge_failed(error, *, stage) -> bool:
 def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     """Classify legacy worker errors without copying exception text, argv or paths."""
     text = str(error).lower()
+    if text.startswith('remote_lab_') and text in _REMEDIES:
+        return diagnostic(text, 'lab', exit_code)
     if text == _REMEDIES['report_mismatch'].lower():
         return diagnostic('report_mismatch', 'lab')
     if text.startswith('scheduler did not settle ') and 'iteration_exhausted' in text:

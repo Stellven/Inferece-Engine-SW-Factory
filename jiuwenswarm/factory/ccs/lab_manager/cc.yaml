@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.lab_manager
-version: 1.1.7
+version: 1.2.0
 materials:
   product_check:
     path: check.py
@@ -43,6 +43,18 @@ capabilities:
     - python
     changes:
     - process.exec
+  lane_probe:
+    does: During a managed Bluezone integration, ask Lab to compile your current change
+      and compare short decode speeds with stock. Pass arm settings on submission.
+      Poll by probe_id only. Use the result or compiler diagnostic to refine the
+      patch before delivery. This cannot certify, promote or deliver an engine.
+    takes:
+      arm: {kind: json, optional: true, description: "Optional env, args and activation_markers for this candidate only."}
+      probe_id: {kind: text, optional: true, description: "Poll an existing probe of this node without rebuilding."}
+    gives:
+      result: json
+    needs: [python]
+    changes: [process.exec, workspace.read]
   source_bundle:
     does: Bundle a checkout in your workspace as the diff from a base commit the lab can fetch
       (any repository, branch or fork), with a lab build recipe and source dependencies. The

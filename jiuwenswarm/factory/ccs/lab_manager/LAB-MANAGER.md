@@ -4,6 +4,20 @@ You do not run the lab. You say what to test, the lab manager sends it to a lab 
 
 Until a lab agent is set up, requests the factory's own lab queue can run (format-1 contracts on images the factory built) are worked by that queue automatically; `status` shows the route. Everything else waits for a lab agent.
 
+## Try a change before delivery
+
+On a managed Bluezone integration node with this kit, edit the assigned checkout
+and call `lane_probe` with `{"arm":{"env":{"LLAMA_MOE_BLOCK_FUSE":"1"},"activation_markers":["fused path active"]}}`.
+Use the actual switch and log message from your change. Omit the arm to infer
+supported switches from added lines, or pass an empty arm to request no overrides.
+The host pins the checkout, model, GPU and workloads.
+
+Poll with only `{"probe_id":"<returned id>"}`. Omit the previous `cc_call` key.
+Use a compiler diagnostic to fix
+the change. Compare the short decode rates on the same GPU and check the marker
+hits before drawing conclusions. Resubmit after an edit. These diagnostics
+never replace delivery, formal measurements or accuracy evaluation.
+
 ## Steps
 
 1. **Draft** (format-2 contracts): `draft_task` with `arm_subjects` (contract arm → subject name) and `subjects`. It returns a lab task that runs every contract check and metric on those arms, plus any problems. Remove the tests you do not need and add `steps` the lab must follow.

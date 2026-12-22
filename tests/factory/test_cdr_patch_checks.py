@@ -1,4 +1,5 @@
 """Exploratory matrix lanes earn a native patch receipt, never a synthetic review."""
+from pathlib import Path
 import pytest
 
 from jiuwenswarm.factory import node_check, plan_catalog, plan_compile, plan_select

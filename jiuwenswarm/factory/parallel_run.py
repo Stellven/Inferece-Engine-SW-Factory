@@ -18,7 +18,6 @@ An asyncio supervisor over the same guarantees as the serial loop in controller.
 from __future__ import annotations
 
 import asyncio
-import os
 import json
 
 from .run_pause import unworked_turns
@@ -280,13 +279,6 @@ async def serial_node_turn(c, task, state, item, timeout):
 
 
 async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
-    raw_repair_cap = os.getenv('FACTORY_LANE_MAX_REPAIR_TURNS', '').strip()
-    if raw_repair_cap:
-        try:
-            lane_turn_cap = max(1, int(raw_repair_cap) + 1)
-            per_node = lane_turn_cap if per_node is None else min(per_node, lane_turn_cap)
-        except ValueError:
-            pass
     from . import scheduler as sched
     from . import scheduler_actions as actions
     from .controller import ACTIVE, STALL_TURNS, SESSION_ERRORS

@@ -10,6 +10,7 @@ from openjiuwen.harness.deep_agent import DeepAgent
 
 from jiuwenswarm.factory.deep_agent_runtime import (
     FactoryDecisionWrapUpRail,
+    FactoryDuplicateToolCallRail,
     FactoryReceiptCompactionRail,
     build_factory_deep_agent,
     compact_text_payload,
@@ -28,6 +29,7 @@ def test_build_factory_deep_agent_mounts_deep_agent_and_rails_for_all_roles():
         assert isinstance(agent, DeepAgent)
         rail_types = {type(r) for r in rails}
         assert FactoryReceiptCompactionRail in rail_types
+        assert FactoryDuplicateToolCallRail in rail_types
         assert FactoryDecisionWrapUpRail in rail_types
 
 
@@ -90,6 +92,51 @@ def test_receipt_compaction_rail_bounds_400kb_check_packet_preserving_verdict_an
     assert parsed['node_id'] == 'inspect_engine'
     assert parsed['verdict'] == 'fail'
     assert parsed['error'] == 'Missing checkout evidence'
+
+
+def test_duplicate_tool_call_rail_redirects_after_threshold():
+    rail = FactoryDuplicateToolCallRail(max_repeats=3)
+
+    async def run():
+        for i in range(1, 5):
+            msg = SimpleNamespace(content='orig')
+            inp = SimpleNamespace(
+                tool_name='cc_call',
+                tool_args={'cc': 'factory.source_workbench', 'inputs': {'path': 'a.cpp'}},
+                tool_result='orig',
+                tool_msg=msg,
+            )
+            await rail.after_tool_call(SimpleNamespace(inputs=inp))
+            if i <= 3:
+                assert inp.tool_result == 'orig'
+            else:
+                assert 'FactoryDuplicateToolCallRail' in inp.tool_result
+                assert 'FactoryDuplicateToolCallRail' in msg.content
+
+    asyncio.run(run())
+    assert rail.triggered_count == 1
+
+
+def test_duplicate_tool_call_rail_preserves_changed_results_and_resets_on_new_turn():
+    rail = FactoryDuplicateToolCallRail(max_repeats=2)
+
+    async def call(result):
+        msg = SimpleNamespace(content=result)
+        inputs = SimpleNamespace(tool_name='status', tool_args={'id': 'job'}, tool_result=result, tool_msg=msg)
+        await rail.after_tool_call(SimpleNamespace(inputs=inputs))
+        assert msg.content == inputs.tool_result
+        return msg.content
+
+    async def run():
+        for _ in range(2):
+            assert await call('pending') == 'pending'
+        assert 'FactoryDuplicateToolCallRail' in await call('pending')
+        for _ in range(2):
+            assert await call('finished') == 'finished'
+        await rail.before_invoke(SimpleNamespace())
+        assert await call('finished') == 'finished'
+
+    asyncio.run(run())
 
 
 def test_compact_text_payload_counts_escaped_multibyte_preview():

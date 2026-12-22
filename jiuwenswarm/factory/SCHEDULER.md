@@ -230,15 +230,18 @@ work and the evidence that governed it.
 
 When a preliminary node contract sets `verifier.review: false` (e.g., custody or exploratory source delivery), preserve `verifier.review: false` and bind only the preliminary CCs without adding extra CCs or turning on whole-node semantic review.
 
-## Doctrine (Anti-Fragility & Lab-First)
+## Scheduler and Lab responsibilities
 
-1. **A lane's job is one thing:** produce a patch that compiles and prints its active marker.
-2. **The Lab is the judge** of speed, TTFT, and exact same-quant parity. Do not re-argue them in prose.
-3. **Code decides what code can decide:** hashes, diff paths, compile exit codes, flag names, arm env, and matrix cells are set by host code — no LLM turn re-derives them.
-4. **No new check without deleting a check** (or citing a real defect the Lab would have missed).
-5. **Checkers/verifiers are cursory and fast:** block only on compile failure, missing active marker, unowned file edit, or empty/unapplicable patch.
-6. **One repair turn** on raw host error; a second failure ends that lane so sibling lanes and the matrix keep moving.
-7. **Contracts are inherited, not rewritten.** Preserve `verifier.review: false` and do not add criteria beyond the planner's.
-8. **Default-on candidate arms:** each lane's opt-in flag ships enabled in its arm env. Stock is the control arm.
-9. **No failbaiting & no prose bloat:** keep user intent clean; pass profiles and past-run deltas as structured data.
-10. **Measure the machinery:** report wall time per stage, LLM turns per node, and check attempts per node.
+1. Each source lane owns its assigned files, a buildable patch and evidence that its optimization activated.
+2. Use Lab results to judge speed, time to first token and same-quantization parity against stock.
+3. Use host records for hashes, diff paths, build exits, runtime flags and matrix cells.
+4. Carry forward the planner's criteria, checker tools and explicit review decisions.
+5. With `FACTORY_FAST_INSPECT_ENGINE=1`, the host may handle a deterministic `inspect_engine` source-pin check.
+   It must verify the clean checkout and publish a passing `engine_map` verdict. Other inspections use the normal path.
+6. Use the recorded fix budget. `FACTORY_LANE_MAX_REPAIR_TURNS` can lower the number of repair turns per
+   parallel lane for the current final. Ordinary work and verification handoffs retain their own budgets.
+7. Keep independent lanes running while a failed lane follows the contract's repair and halt policy.
+8. Enable declared optimization flags on their candidate arms. Preserve the stock control and reject conflicting values.
+9. Use structured profiles and matching `past_run_deltas` to choose the next experiment. Check the recorded
+   `decode_gain_pct` reference before comparing it with stock.
+10. Report elapsed time by stage, actor turns by node and the number of check attempts.

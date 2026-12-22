@@ -10,6 +10,7 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any
@@ -170,10 +171,8 @@ class FactoryReceiptCompactionRail(DeepAgentRail):
         self.compacted_count += 1
 
 
-
-
 class FactoryDuplicateToolCallRail(DeepAgentRail):
-    """Circuit breaker that redirects models repeating identical tool calls inside one turn."""
+    """Nudge a looping model only while identical calls return the same result."""
 
     def __init__(self, *, max_repeats: int | None = None):
         super().__init__()
@@ -183,8 +182,11 @@ class FactoryDuplicateToolCallRail(DeepAgentRail):
             except ValueError:
                 max_repeats = 3
         self.max_repeats = max(int(max_repeats), 2)
-        self._seen_counts: dict[str, int] = {}
+        self._seen_counts: dict[str, tuple[bytes, int]] = {}
         self.triggered_count = 0
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._seen_counts.clear()
 
     @staticmethod
     def _fingerprint(inputs) -> str | None:
@@ -212,8 +214,14 @@ class FactoryDuplicateToolCallRail(DeepAgentRail):
         fp = self._fingerprint(inputs)
         if fp is None:
             return
-        count = self._seen_counts.get(fp, 0) + 1
-        self._seen_counts[fp] = count
+        # A status poll, read after edit or retry can return new evidence.
+        message = getattr(inputs, 'tool_msg', None)
+        result = getattr(inputs, 'tool_result', None)
+        content = getattr(message, 'content', None)
+        digest = hashlib.sha256(_json([result, content]).encode()).digest()
+        previous, repeats = self._seen_counts.get(fp, (None, 0))
+        count = repeats + 1 if digest == previous else 1
+        self._seen_counts[fp] = (digest, count)
         if count <= self.max_repeats:
             return
         self.triggered_count += 1
@@ -223,7 +231,6 @@ class FactoryDuplicateToolCallRail(DeepAgentRail):
             'submit your patch / node_check, or commit your final response now.'
         )
         inputs.tool_result = notice
-        message = getattr(inputs, 'tool_msg', None)
         if message is not None:
             message.content = notice
 

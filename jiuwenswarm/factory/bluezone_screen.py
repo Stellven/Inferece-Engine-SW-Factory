@@ -9,7 +9,7 @@ from urllib.request import Request
 
 from .capability_capsules.cuda_op_timer.run import HTTP
 from .contract_v2 import HOST_PATH
-from .fresh_bluezone import RUNTIME_SWITCHES, runtime_launch
+from .fresh_bluezone import RUNTIME_SWITCHES, speculation_launch
 from .lab_quality import requires_quality
 
 SCREEN = 'screen'
@@ -201,7 +201,7 @@ def _speculation(flags, env):
         spec = dict(mode=mode, lookup=int(lookup), batch=int(proposals) + 1)
     if env.get('LLAMA_M6_MAMBA_SPEC_EXACT') == '1':
         spec['exact'] = True
-    args, switches = runtime_launch({'speculation': spec})
+    args, switches = speculation_launch(spec)
     for flag, value in zip(args[::2], args[1::2], strict=True):
         if flags.pop(flag, None) != value:
             raise ValueError('Bluezone ngram settings differ from the capsule')
@@ -271,7 +271,7 @@ def launch(runtime, *, allowed_env_keys=None):
         validate_activation_markers(runtime['activation_markers'])
     spec_args = []
     if 'speculation' in runtime:
-        spec_args, spec_env = runtime_launch({'speculation': runtime['speculation']})
+        spec_args, spec_env = speculation_launch(runtime['speculation'])
         for key, value in spec_env.items():
             if key in env_map and env_map[key] != value:
                 raise ValueError('Conflicting Bluezone speculation environment')

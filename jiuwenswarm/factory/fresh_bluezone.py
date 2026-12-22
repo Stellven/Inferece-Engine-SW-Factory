@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -109,46 +110,31 @@ def _object(path):
     return value
 
 
-def _safe_runtime_env_key(name):
-    from . import bluezone_screen
-
-    return (
-        isinstance(name, str)
-        and bool(bluezone_screen.SAFE_ENV_KEY_RE.fullmatch(name))
-        and not bluezone_screen._is_forbidden_env_key(name)
-    )
-
-
 def runtime_launch(runtime):
-    from .capability_capsules.speculative_decode_suite.run import configuration
+    """Normalize fresh-wave scalar values, then use the same checks as managed screening."""
+    from .bluezone_screen import launch
 
     if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'env', 'speculation'}:
         raise ValueError('Invalid Bluezone runtime settings')
-    switches = runtime.get('switches', {})
-    if (not isinstance(switches, dict)
-            or any(not _safe_runtime_env_key(k) or type(value) is not bool for k, value in switches.items())):
-        raise ValueError('Bluezone runtime switches must be safe allowlisted booleans')
-    env = {name: str(int(enabled)) for name, enabled in switches.items()}
     raw_env = runtime.get('env', {})
     if not isinstance(raw_env, dict):
         raise ValueError('Bluezone runtime env must be a mapping')
+    env = {}
     for key, value in raw_env.items():
-        if not _safe_runtime_env_key(key):
-            raise ValueError(f'Disallowed Bluezone runtime env key: {key}')
-        if isinstance(value, bool):
-            env[key] = str(int(value))
-        elif isinstance(value, (str, int, float)):
-            env[key] = str(value)
-        else:
+        if not isinstance(value, (str, int, float)) or (isinstance(value, float) and not math.isfinite(value)):
             raise ValueError(f'Invalid Bluezone runtime env value for {key}')
-    if 'speculation' not in runtime:
-        return [], env
-    spec = runtime['speculation']
+        env[key] = str(int(value)) if isinstance(value, bool) else str(value)
+    return launch(dict(runtime, env=env))
+
+
+def speculation_launch(spec):
+    from .capability_capsules.speculative_decode_suite.run import configuration
+
     if (not isinstance(spec, dict) or spec.keys() - {'mode', 'batch', 'lookup', 'exact'}
             or 'batch' not in spec or spec.get('mode') not in ('ngram-mod', 'ngram-cache', 'ngram-simple', 'ngram-map-k')):
         raise ValueError('Bluezone allows bounded self-speculation through the ngram modes')
     selected = configuration(**spec)
-    return selected['argv'], dict(env, **selected['env'])
+    return selected['argv'], selected['env']
 
 
 def _build_pin(source, binary, evidence):

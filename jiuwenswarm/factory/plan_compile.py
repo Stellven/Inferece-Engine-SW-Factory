@@ -116,9 +116,6 @@ def _cdr_patch_policy(entry, step, review_ids):
         return False
     if any(out['kind'] != 'diff' for out in entry['outputs']):
         return False
-    facts = entry['briefing'].setdefault('facts', [])
-    if 'cdr_patch_input=true' not in facts:
-        facts.append('cdr_patch_input=true')
     if (review_ids.intersection(entry.get('requirement_ids', ())) or step.get('review')
             or (step.get('verifier') or {}).get('review')
             or 'semantic_assessment' in (step.get('evidence_obligations') or ())
@@ -129,6 +126,11 @@ def _cdr_patch_policy(entry, step, review_ids):
               and row.get('stage') == 'native CC execution' for name in row['outputs']}
     if any(out['name'] not in native for out in entry['outputs']):
         return False
+    # Only tag cdr_patch_input=true once all guards pass; tagging early disables
+    # fast verification on lanes that still require review.
+    facts = entry.setdefault('briefing', {}).setdefault('facts', [])
+    if 'cdr_patch_input=true' not in facts:
+        facts.append('cdr_patch_input=true')
     entry['evidence_obligations'] = [ev for ev in entry['evidence_obligations'] if ev != 'semantic_assessment']
     entry['verifier']['review'] = False
     return True
@@ -1395,7 +1397,14 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 ]
                 entry['verifier'] = dict(review=False)
                 entry['ccs'] = [dict(cc='scheduler.select_cdr_wave', outputs=['combined'], checker=dict(tools=[]))]
-                review_ids = {str(o['id']) for o in obligations if o.get('judged_by') == 'review'}
+                # Generic ontology node_type_rule reminders (e.g. MUST-DECLARED / combined-engine
+                # must-rules) are emitted on every contract and judged at wave/Lab level, not by
+                # an LLM reviewer on each exploratory single-axis diff lane feeding combine_cdr.
+                review_ids = {
+                    str(o['id']) for o in obligations
+                    if o.get('judged_by') == 'review'
+                    and str((o.get('from') or {}).get('origin') or '') != 'node_type_rule'
+                }
                 for parent in ordered_steps:
                     pid = parent['id']
                     if pid in preds and _cdr_patch_policy(node_by_id[pid], parent, review_ids):

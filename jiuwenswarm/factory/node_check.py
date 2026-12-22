@@ -1791,8 +1791,10 @@ def _subject(host, task_id, kind, inputs):
     if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
         raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
     if kind == 'diff':
-        if not inputs.get('checkout') or 'refs' in inputs:
+        if not inputs.get('checkout'):
             raise CheckError('A diff candidate requires a checkout')
+        if inputs.get('refs'):
+            raise CheckError('A diff candidate accepts checkout (not refs); pass supporting evidence_ids at the top level')
         path = inputs.get('diff_path')
         _, base = _diff_base(host, host.get_task(task_id), inputs['checkout'])
         data = Path(path).read_bytes() if path else working_diff(inputs['checkout'], base=base)
@@ -4037,8 +4039,7 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
-        workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
-        if workbench and 'base_commit' in takes:
+        if 'base_commit' in takes and request.get('head'):
             inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:
             # Capped workers have a separate job directory. The verified store blob is the same

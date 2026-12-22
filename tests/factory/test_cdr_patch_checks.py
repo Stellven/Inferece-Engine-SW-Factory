@@ -14,15 +14,40 @@ def test_matrix_only_uses_native_lane_checks(matrix):
         _matrix_merge_ir(model, target), plan_select.context(doc, catalog), doc, catalog=catalog)
     lanes = [n for n in graph['nodes'] if n['node_id'].startswith('integrate_')]
     assert len(lanes) == 2
-    # O11 is an explicit review obligation in the fixture, bound to just one lane.
-    assert sum('O11' in lane['requirement_ids'] for lane in lanes) == 1
+    # O11 in the fixture has from.origin == 'node_type_rule' (boilerplate ontology reminder),
+    # so on matrix_wave=True exploratory lanes feeding combine_cdr use native checks rather
+    # than forcing an LLM review that cannot prove downstream Lab parity yet.
     for lane in lanes:
-        needs_review = not matrix or 'O11' in lane['requirement_ids']
+        needs_review = not matrix
         assert lane['verifier']['review'] is needs_review
         assert ('semantic_assessment' in lane['evidence_obligations']) is needs_review
+        assert ('cdr_patch_input=true' in (lane.get('briefing') or {}).get('facts', ())) is matrix
         assert 'mandatory_checks' in lane['evidence_obligations']
         assert any(tool['verifier'] == 'factory.source_workbench.verify_change'
                    for tool in node_check.tool_entries(lane))
+
+
+def test_matrix_lane_preserves_explicit_task_review_obligation():
+    model, target = 'Granite-4.0-H-Tiny', 'bluezone-sm89'
+    doc = _make_matrix_contract(model, target, matrix_wave=True)
+    doc.setdefault('obligations', []).append({
+        'id': 'O99',
+        'form': 'report',
+        'statement': 'Explicit human/agent code review required for prefix cache safety.',
+        'from': {'origin': 'task', 'part': 'prefix-reuse'},
+        'judged_by': 'review',
+    })
+    catalog = plan_catalog.load()
+    graph, *_ = plan_compile.compile_plan_with_resolution(
+        _matrix_merge_ir(model, target), plan_select.context(doc, catalog), doc, catalog=catalog)
+    lanes = [n for n in graph['nodes'] if n['node_id'].startswith('integrate_')]
+    assert len(lanes) == 2
+    assert any('O99' in lane['requirement_ids'] for lane in lanes)
+    for lane in lanes:
+        needs_review = 'O99' in lane['requirement_ids']
+        assert lane['verifier']['review'] is needs_review
+        assert ('semantic_assessment' in lane['evidence_obligations']) is needs_review
+        assert ('cdr_patch_input=true' in (lane.get('briefing') or {}).get('facts', ())) is (not needs_review)
 
 
 @pytest.mark.parametrize('reason', ['review', 'semantic', 'missing_checker', 'mixed'])
@@ -40,6 +65,12 @@ def test_lane_keeps_review_when_native_check_is_insufficient(reason):
         lane['outputs'].append(dict(kind='evidence', name='pack'))
     assert not plan_compile._cdr_patch_policy(lane, step, {'O1'} if reason == 'review' else set())
     assert lane['verifier']['review'] and 'semantic_assessment' in lane['evidence_obligations']
+    assert 'cdr_patch_input=true' not in (lane.get('briefing') or {}).get('facts', ())
+
+
+def test_diff_subject_error_clarifies_refs_vs_checkout():
+    with pytest.raises(node_check.CheckError, match='not refs'):
+        node_check._subject(None, 't1', 'diff', {'checkout': '/tmp/repo', 'refs': {'evidence_ids': ['e1']}})
 
 
 @pytest.mark.parametrize('result', ['pass', 'fail', 'changed'])

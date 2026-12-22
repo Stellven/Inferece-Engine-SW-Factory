@@ -1126,3 +1126,769 @@ elif mode == 'unreported':
         assert r_un['identity']['effective_source'] == 'cli_unreported'
     finally:
         relay.stop()
+
+
+# =============================================================================
+# Wave 3.5 (T8 review #55) regression tests: B1, H1, H4, H5, H6, M5
+# =============================================================================
+
+START_TUNNEL_SCRIPT = Path(r'C:\Users\HuaWeiClient\.local\bin\bluezone-agy\start_agy_tunnel.ps1')
+BLUEZONE_SCRIPT = Path(r'C:\Users\HuaWeiClient\.local\bin\bluezone.ps1')
+
+
+def _find_free_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
+
+def _load_relay_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('agy_relay_under_test', RELAY_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _start_mock_http_server(handler_cls):
+    from http.server import ThreadingHTTPServer
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
+    host, port = server.server_address[0], server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f'http://{host}:{port}', thread
+
+
+def _ps_ast_errors(ps_path: Path) -> list[str]:
+    script = (
+        f"$tokens = $null; $errs = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile('{str(ps_path)}', [ref]$tokens, [ref]$errs) | Out-Null; "
+        f"if ($errs) {{ $errs | ForEach-Object {{ Write-Output $_.Message }}; exit 1 }}"
+    )
+    proc = subprocess.run(
+        ['powershell', '-NoProfile', '-Command', script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [ln for ln in (proc.stdout + '\n' + proc.stderr).splitlines() if ln.strip()]
+    return []
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows PowerShell launcher tests')
+def test_b1_start_agy_tunnel_ast_no_duplicate_nul_and_real_isolated_check(tmp_path: Path):
+    assert START_TUNNEL_SCRIPT.is_file()
+    assert BLUEZONE_SCRIPT.is_file()
+    assert _ps_ast_errors(START_TUNNEL_SCRIPT) == []
+    assert _ps_ast_errors(BLUEZONE_SCRIPT) == []
+
+    # Static check: never redirect stdout and stderr to the same NUL destination.
+    src = START_TUNNEL_SCRIPT.read_text(encoding='utf-8')
+    assert not (
+        '-RedirectStandardOutput "NUL"' in src and '-RedirectStandardError "NUL"' in src
+    ), 'start_agy_tunnel.ps1 still redirects stdout and stderr to identical NUL path'
+
+    # Test-RelayReady must reject signed_in=false even when ok=true and protocol=agy-relay/1.
+    from http.server import BaseHTTPRequestHandler
+    class _SignedOutHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            raw = json.dumps({'ok': True, 'protocol': 'agy-relay/1', 'signed_in': False}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, base_url, _ = _start_mock_http_server(_SignedOutHandler)
+    try:
+        port = int(base_url.rsplit(':', 1)[1])
+        ps_check = (
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{str(START_TUNNEL_SCRIPT)}', [ref]$null, [ref]$null); "
+            f"$fn = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-RelayReady' }}, $true); "
+            f"if (-not $fn) {{ exit 2 }}; "
+            f"Invoke-Expression $fn.Extent.Text; "
+            f"$r = Test-RelayReady -ListenPort {port} -Bearer 'tok-0123456789abcdef'; "
+            f"if ($r) {{ Write-Output 'READY_TRUE' }} else {{ Write-Output 'READY_FALSE' }}"
+        )
+        res = subprocess.run(['powershell', '-NoProfile', '-Command', ps_check], capture_output=True, text=True, timeout=15, check=False)
+        assert res.returncode == 0, res.stderr
+        assert 'READY_FALSE' in res.stdout, f'Test-RelayReady accepted signed_in=false: {res.stdout!r}'
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Real start_agy_tunnel.ps1 -CheckOnly exercises isolated login --status, ACL token file, relay startup,
+    # authenticated /healthz with signed_in=true, and clean exit with zero leaked email/token/files.
+    auth_capture = tmp_path / 'auth_env.json'
+    real_home = os.environ.get('USERPROFILE', '')
+    fake_agy = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    Path({str(auth_capture)!r}).write_text(json.dumps({{
+        'userprofile': os.environ.get('USERPROFILE'),
+        'has_secret_env': 'PARENT_SECRET_B1' in os.environ,
+        'has_bridge_tok': 'AGY_BRIDGE_TOKEN' in os.environ,
+    }}), encoding='utf-8')
+    print('signed in as leaked.b1@example.com')
+    sys.stderr.write('stderr.b1@example.com\\n')
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raise SystemExit(1)
+""",
+        name='fake_agy_b1',
+    )
+    free_port = _find_free_port()
+    token_dir = tmp_path / 'tokdir'
+    token_dir.mkdir()
+    run_token = token_dir / 'per-run.token'
+    env = dict(os.environ)
+    env['AGY_BIN'] = str(fake_agy)
+    env['PARENT_SECRET_B1'] = 'do-not-leak'
+    proc = subprocess.run(
+        [
+            'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', str(START_TUNNEL_SCRIPT),
+            '-Port', str(free_port),
+            '-TokenFile', str(run_token),
+            '-CheckOnly',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    combined = proc.stdout + '\n' + proc.stderr
+    assert proc.returncode == 0, f'start_agy_tunnel.ps1 -CheckOnly failed: {combined}'
+    assert 'leaked.b1@example.com' not in combined
+    assert 'stderr.b1@example.com' not in combined
+    assert not run_token.exists(), 'token file was not cleaned up after -CheckOnly'
+    seen = json.loads(auth_capture.read_text(encoding='utf-8'))
+    assert seen['userprofile'] and Path(seen['userprofile']).resolve() != Path(real_home).resolve()
+    assert seen['has_secret_env'] is False
+    assert seen['has_bridge_tok'] is False
+
+
+def test_h1_base_url_loopback_only_and_token_file_custody(tmp_path: Path):
+    tok_file = tmp_path / 'valid.token'
+    tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+
+    # Non-loopback URLs MUST be rejected even over https://.
+    for bad_url in ('https://example.com', 'https://10.0.0.5:48888', 'https://attacker.invalid:443', 'http://10.0.0.5:48888'):
+        with pytest.raises(ValueError):
+            AgyTunnelConfig(base_url=bad_url, token_file=tok_file)
+
+    for good_url in ('http://127.0.0.1:48888', 'http://[::1]:48888', 'https://localhost:48888'):
+        cfg = AgyTunnelConfig(base_url=good_url, token_file=tok_file)
+        assert cfg.base_url == good_url
+
+    # Directory token path rejected.
+    dir_path = tmp_path / 'as_dir'
+    dir_path.mkdir()
+    with pytest.raises(AgyTunnelError) as dir_err:
+        AgyTunnelTransport(AgyTunnelConfig(base_url='http://127.0.0.1:48888', token_file=dir_path))._read_token()
+    assert dir_err.value.code == AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
+
+    # Oversized token file rejected.
+    big_tok = tmp_path / 'big.token'
+    big_tok.write_text('a' * 5000, encoding='ascii')
+    with pytest.raises(AgyTunnelError) as big_err:
+        AgyTunnelTransport(AgyTunnelConfig(base_url='http://127.0.0.1:48888', token_file=big_tok))._read_token()
+    assert big_err.value.code == AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
+
+    # Real reparse-point / junction ancestor or symlink rejected.
+    if os.name == 'nt':
+        real_dir = tmp_path / 'real_tok_dir'
+        real_dir.mkdir()
+        (real_dir / 'tok').write_text(secrets.token_hex(32), encoding='ascii')
+        junction = tmp_path / 'junction_dir'
+        mk = subprocess.run(['cmd', '/c', 'mklink', '/J', str(junction), str(real_dir)], capture_output=True, text=True, check=False)
+        assert mk.returncode == 0, mk.stderr
+        # Passing a token inside a junction directory or a file symlink must be rejected.
+        with pytest.raises(AgyTunnelError) as j_err:
+            AgyTunnelTransport(AgyTunnelConfig(base_url='http://127.0.0.1:48888', token_file=junction / 'tok'))._read_token()
+        assert j_err.value.code == AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
+    else:
+        link = tmp_path / 'tok.link'
+        link.symlink_to(tok_file)
+        with pytest.raises(AgyTunnelError) as s_err:
+            AgyTunnelTransport(AgyTunnelConfig(base_url='http://127.0.0.1:48888', token_file=link))._read_token()
+        assert s_err.value.code == AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows launcher and bluezone.ps1 checks')
+def test_h1_bluezone_no_temp_fallback_unverified_listener_and_refuse_overwrite(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler
+    seen_auth: list[str] = []
+
+    class _SpyHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            auth = self.headers.get('Authorization', '')
+            if auth:
+                seen_auth.append(auth)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            raw = b'{"ok":true,"protocol":"agy-relay/1","signed_in":true}'
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, base_url, _ = _start_mock_http_server(_SpyHandler)
+    try:
+        port = int(base_url.rsplit(':', 1)[1])
+        fake_localappdata = tmp_path / 'localappdata'
+        fake_temp = tmp_path / 'temp'
+        (fake_localappdata / 'bluezone').mkdir(parents=True)
+        fake_temp.mkdir(parents=True)
+        legacy_secret = 'legacy-temp-secret-' + secrets.token_hex(16)
+        (fake_temp / 'agy-bridge-token.txt').write_text(legacy_secret, encoding='ascii')
+
+        env = dict(os.environ)
+        env['LOCALAPPDATA'] = str(fake_localappdata)
+        env['TEMP'] = str(fake_temp)
+        env['TMP'] = str(fake_temp)
+        proc = subprocess.run(
+            ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(BLUEZONE_SCRIPT), '-Action', 'status', '-AgyPort', str(port)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert seen_auth == [], f'bluezone.ps1 sent bearer token to unverified listener / used legacy TEMP fallback: {seen_auth}'
+        assert legacy_secret not in (proc.stdout + proc.stderr)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # start_agy_tunnel.ps1 MUST refuse to overwrite an existing token file.
+    existing = tmp_path / 'preexisting.token'
+    existing.write_text('KEEP_ME_UNTOUCHED', encoding='ascii')
+    fake_agy = _make_fake_agy(tmp_path, "raise SystemExit(0)\n", name='fake_agy_h1')
+    env2 = dict(os.environ)
+    env2['AGY_BIN'] = str(fake_agy)
+    res = subprocess.run(
+        [
+            'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', str(START_TUNNEL_SCRIPT),
+            '-Port', str(_find_free_port()),
+            '-TokenFile', str(existing),
+            '-CheckOnly',
+        ],
+        env=env2,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert existing.read_text(encoding='ascii') == 'KEEP_ME_UNTOUCHED'
+
+
+def test_h4_strict_identity_envelope_and_nullable_health_counters(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler
+    tok_file = tmp_path / 'h4.token'
+    tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+    state: dict[str, Any] = {'health': {}, 'invoke': {}}
+
+    class _MockRelay(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            raw = json.dumps(state['health']).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            _ = self.rfile.read(length)
+            raw = json.dumps(state['invoke']).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, base_url, _ = _start_mock_http_server(_MockRelay)
+    try:
+        transport = AgyTunnelTransport(AgyTunnelConfig(base_url=base_url, token_file=tok_file))
+
+        # Missing health counters stay None (never coerced to 0).
+        state['health'] = {'ok': True, 'protocol': 'agy-relay/1', 'signed_in': True}
+        h_missing = asyncio.run(transport.health())
+        assert h_missing['active_turns'] is None
+        assert h_missing['queued_turns'] is None
+        assert h_missing['max_concurrency'] is None
+
+        # Explicit zero stays 0.
+        state['health'] = {'ok': True, 'protocol': 'agy-relay/1', 'signed_in': True, 'active_turns': 0, 'queued_turns': 0, 'max_concurrency': 4}
+        h_zero = asyncio.run(transport.health())
+        assert h_zero['active_turns'] == 0
+        assert h_zero['queued_turns'] == 0
+        assert h_zero['max_concurrency'] == 4
+
+        valid_identity = {
+            'provider': 'agy',
+            'transport': 'agy-stream-json-stdin',
+            'transport_version': '1.6.2',
+            'bridge_sha256': 'abc',
+            'requested': 'gemini-helium-low',
+            'cli_reported_model': 'gemini-helium-low',
+            'effective_source': 'cli_reported',
+        }
+        bad_payloads = [
+            ('missing_identity', {'request_id': 'w1', 'text': 'hi', 'usage': {}}),
+            ('wrong_provider', {'request_id': 'w1', 'text': 'hi', 'usage': {}, 'identity': {**valid_identity, 'provider': 'codex'}}),
+            ('wrong_requested', {'request_id': 'w1', 'text': 'hi', 'usage': {}, 'identity': {**valid_identity, 'requested': 'other-model'}}),
+            ('malformed_reported', {'request_id': 'w1', 'text': 'hi', 'usage': {}, 'identity': {**valid_identity, 'cli_reported_model': 'bad model!'}}),
+            ('int_reported', {'request_id': 'w1', 'text': 'hi', 'usage': {}, 'identity': {**valid_identity, 'cli_reported_model': 123}}),
+            ('source_mismatch', {'request_id': 'w1', 'text': 'hi', 'usage': {}, 'identity': {**valid_identity, 'effective_source': 'cli_unreported'}}),
+            ('wire_id_mismatch', {'request_id': 'wrong', 'text': 'hi', 'usage': {}, 'identity': valid_identity}),
+        ]
+        for label, payload in bad_payloads:
+            state['invoke'] = payload
+            with pytest.raises(AgyTunnelError, match='INVALID_OUTPUT') as exc_info:
+                asyncio.run(transport.invoke_text('hi', model='gemini-helium-low', wire_id='w1'))
+            assert exc_info.value.code == AgyErrorCode.INVALID_OUTPUT.value, label
+
+        # Relay-level malformed/conflicting init.model vs result.model fail closed with INVALID_OUTPUT.
+        mode_file = tmp_path / 'h4_mode.txt'
+        fake = _make_fake_agy(
+            tmp_path,
+            f"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+mode = Path({str(mode_file)!r}).read_text(encoding='ascii').strip()
+if mode == 'bad_init':
+    print(json.dumps({{'event': 'init', 'init': {{'model': 'bad model!'}}}}))
+    print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'OK'}}}}))
+elif mode == 'bad_result':
+    print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'OK', 'model': 42}}}}))
+elif mode == 'conflict':
+    print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-low'}}}}))
+    print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'OK', 'model': 'gemini-helium-medium'}}}}))
+elif mode == 'tokens':
+    print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-low'}}}}))
+    print(json.dumps({{'event': 'result', 'result': {{
+        'status': 'SUCCESS', 'response': 'OK', 'model': 'gemini-helium-low',
+        'usage': {{'input_tokens': 10, 'output_tokens': 5, 'thinking_tokens': 7, 'total_tokens': 22}},
+    }}}}))
+""",
+            name='fake_agy_h4',
+        )
+        relay = _start_relay(tmp_path, fake)
+        try:
+            svc = relay.make_service()
+            for bad_mode in ('bad_init', 'bad_result', 'conflict'):
+                mode_file.write_text(bad_mode, encoding='ascii')
+                with pytest.raises(AgyTunnelError) as err:
+                    asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+                assert err.value.code == AgyErrorCode.INVALID_OUTPUT.value, bad_mode
+                assert err.value.http_status == 502, bad_mode
+
+            mode_file.write_text('tokens', encoding='ascii')
+            ok = asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+            assert ok['usage']['thinking_tokens'] == 7
+            assert ok['usage']['total_tokens'] == 22
+        finally:
+            relay.stop()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_h5_minimal_allowlisted_env_for_agy(tmp_path: Path):
+    capture = tmp_path / 'env_keys.json'
+    extra_path_dir = tmp_path / 'dev-tools-bin'
+    extra_path_dir.mkdir()
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+Path({str(capture)!r}).write_text(json.dumps({{
+    'keys': sorted(os.environ.keys()),
+    'path': os.environ.get('PATH', ''),
+    'userprofile': os.environ.get('USERPROFILE', ''),
+    'appdata': os.environ.get('APPDATA', ''),
+    'localappdata': os.environ.get('LOCALAPPDATA', ''),
+    'temp': os.environ.get('TEMP', ''),
+}}), encoding='utf-8')
+print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'OK'}}}}))
+""",
+        name='fake_agy_h5',
+    )
+    extra = {
+        'ANTIGRAVITY_CSRF_TOKEN': 'secret-csrf',
+        'CUSTOM_PARENT_SECRET': 'secret-parent',
+        'OPENAI_API_KEY': 'sk-secret',
+        'GEMINI_API_KEY': 'gm-secret',
+        'PATH': str(extra_path_dir) + os.pathsep + os.environ.get('PATH', ''),
+    }
+    relay = _start_relay(tmp_path, fake, extra_env=extra)
+    try:
+        res = asyncio.run(relay.make_service().invoke_governed('hi', model='gemini-helium-low'))
+        assert res['text'] == 'OK'
+        seen = json.loads(capture.read_text(encoding='utf-8'))
+        keys = set(seen['keys'])
+        for forbidden in ('ANTIGRAVITY_CSRF_TOKEN', 'CUSTOM_PARENT_SECRET', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'AGY_BRIDGE_TOKEN'):
+            assert forbidden not in keys, f'leaked env key {forbidden}'
+        assert str(extra_path_dir).lower() not in seen['path'].lower()
+        home_p = Path(seen['userprofile']).resolve()
+        for sub_key in ('appdata', 'localappdata', 'temp'):
+            if seen[sub_key]:
+                assert home_p in Path(seen[sub_key]).resolve().parents, f'{sub_key} not isolated under per-turn home'
+    finally:
+        relay.stop()
+
+
+def test_h6_auth_generation_race_timeout_output_cap_orphan_kill_and_m5_413(tmp_path: Path):
+    mod = _load_relay_module()
+
+    # 1) AuthGate single-flight + stale ok cannot overwrite invalidate().
+    count_file = tmp_path / 'auth_count.txt'
+    gate_flag = tmp_path / 'release_auth.flag'
+    fake_slow_auth = _make_fake_agy(
+        tmp_path,
+        f"""
+import sys, time
+from pathlib import Path
+cnt_p = Path({str(count_file)!r})
+flag_p = Path({str(gate_flag)!r})
+if sys.argv[1:3] == ['login', '--status']:
+    prev = int(cnt_p.read_text(encoding='ascii')) if cnt_p.exists() else 0
+    cnt_p.write_text(str(prev + 1), encoding='ascii')
+    for _ in range(50):
+        if flag_p.exists():
+            break
+        time.sleep(0.05)
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+        name='fake_auth_race',
+    )
+    gate = mod.AuthGate(str(fake_slow_auth), ok_ttl_s=20.0, fail_ttl_s=2.0)
+    results: list[bool] = []
+    def _run_check():
+        results.append(gate.check(timeout_s=5.0))
+    threads = [threading.Thread(target=_run_check) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.4)
+    # Invalidate while the stale probe is in flight!
+    gate.invalidate()
+    gate_flag.write_text('go', encoding='ascii')
+    for t in threads:
+        t.join(timeout=6.0)
+    # Only one subprocess should have been spawned for the concurrent miss burst,
+    # and the stale ok=True probe MUST NOT leave the cache marked ok=True.
+    assert int(count_file.read_text(encoding='ascii')) == 1, 'concurrent auth misses launched multiple subprocesses'
+    assert gate._ok is False, 'stale ok probe overwrote invalidate()'
+
+    # 2) Auth probe timeout raises RUNTIME_TIMEOUT (NOT AUTH_REQUIRED / False).
+    fake_hang_auth = _make_fake_agy(
+        tmp_path,
+        """
+import sys, time
+if sys.argv[1:3] == ['login', '--status']:
+    time.sleep(5)
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+        name='fake_auth_timeout',
+    )
+    hang_gate = mod.AuthGate(str(fake_hang_auth), ok_ttl_s=20.0, fail_ttl_s=2.0)
+    with pytest.raises(mod.AgyRelayError) as t_err:
+        hang_gate.check(timeout_s=0.4)
+    assert t_err.value.code == mod.AgyErrorCode.RUNTIME_TIMEOUT
+
+    # End-to-end via relay HTTP: auth timeout -> HTTP 504 RUNTIME_TIMEOUT.
+    relay_hang = _start_relay(tmp_path, fake_hang_auth)
+    try:
+        r_to = httpx.post(
+            f'{relay_hang.base_url}/v1/invoke',
+            headers=relay_hang.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': 'hi', 'timeout_s': 1.0},
+            timeout=8.0,
+            trust_env=False,
+        )
+        assert r_to.status_code == 504, f'expected 504 RUNTIME_TIMEOUT, got {r_to.status_code} {r_to.text}'
+        assert r_to.json()['error']['code'] == 'RUNTIME_TIMEOUT'
+    finally:
+        relay_hang.stop()
+
+    # 3) Parent exited early while grandchild lives: kill_process_tree MUST still reap grandchild.
+    pid_file = tmp_path / 'orphan_grand.pid'
+    spawner = _make_fake_agy(
+        tmp_path,
+        f"""
+import subprocess, sys
+from pathlib import Path
+g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+Path({str(pid_file)!r}).write_text(str(g.pid), encoding='ascii')
+raise SystemExit(0)
+""",
+        name='fake_orphan_spawner',
+    )
+    popen_kw: dict[str, Any] = {}
+    if os.name == 'nt':
+        popen_kw['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    else:
+        popen_kw['start_new_session'] = True
+    p = subprocess.Popen([str(spawner)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kw)
+    job = mod.attach_job_object(p) if hasattr(mod, 'attach_job_object') else None
+    p.wait(timeout=5)
+    assert p.poll() is not None
+    grand_pid = int(pid_file.read_text(encoding='ascii'))
+    assert _is_pid_alive(grand_pid)
+    if job is not None:
+        mod.kill_process_tree(p, job)
+    else:
+        mod.kill_process_tree(p)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and _is_pid_alive(grand_pid):
+        time.sleep(0.1)
+    assert not _is_pid_alive(grand_pid), 'grandchild survived kill_process_tree after parent exited early'
+
+    # 4) Subprocess stdout size cap + M5 413 PAYLOAD_TOO_LARGE semantics.
+    fake_flood = _make_fake_agy(
+        tmp_path,
+        """
+import sys
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+chunk = 'X' * 65536
+for _ in range(200):  # ~12.8 MiB (> 8 MiB cap)
+    sys.stdout.write(chunk)
+sys.stdout.flush()
+""",
+        name='fake_flood',
+    )
+    relay = _start_relay(tmp_path, fake_flood)
+    try:
+        r_flood = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': 'flood', 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_flood.status_code == 502, r_flood.text
+        assert r_flood.json()['error']['code'] == 'INVALID_OUTPUT'
+
+        # M5: oversized body returns HTTP 413 with PAYLOAD_TOO_LARGE (NOT INVALID_MESSAGES).
+        import http.client
+        hp = relay.base_url.split('://', 1)[1].split(':')
+        conn = http.client.HTTPConnection(hp[0], int(hp[1]), timeout=5.0)
+        conn.putrequest('POST', '/v1/invoke')
+        conn.putheader('Authorization', f'Bearer {relay.token}')
+        conn.putheader('Content-Type', 'application/json')
+        conn.putheader('Content-Length', str(3 * 1024 * 1024))
+        conn.endheaders()
+        r413 = conn.getresponse()
+        body413 = json.loads(r413.read().decode('utf-8'))
+        conn.close()
+        assert r413.status == 413
+        assert body413['error']['code'] == 'PAYLOAD_TOO_LARGE'
+
+        # Client preserves 413 PAYLOAD_TOO_LARGE via AgyTunnelTransport.
+        with pytest.raises(AgyTunnelError) as e413:
+            asyncio.run(relay.make_service().invoke_governed('A' * (2 * 1024 * 1024 + 128), model='gemini-helium-low'))
+        assert e413.value.code == 'PAYLOAD_TOO_LARGE'
+        assert e413.value.http_status == 413
+    finally:
+        relay.stop()
+
+    # 5) Bounded HTTP worker threads reject excess simultaneous connections instead of unbounded spawning.
+    assert hasattr(mod, 'BoundedThreadingHTTPServer'), 'agy_relay.py lacks BoundedThreadingHTTPServer'
+    import socket
+    class _SlowOkHandler(mod.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_GET(self):
+            time.sleep(0.5)
+            raw = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    bsrv = mod.BoundedThreadingHTTPServer(('127.0.0.1', 0), _SlowOkHandler, max_workers=2)
+    bport = bsrv.server_address[1]
+    bt = threading.Thread(target=bsrv.serve_forever, daemon=True)
+    bt.start()
+    try:
+        def _hit(_: int) -> int:
+            try:
+                r = httpx.get(f'http://127.0.0.1:{bport}/healthz', timeout=3.0, trust_env=False)
+                return r.status_code
+            except httpx.HTTPError:
+                return 0
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            codes = list(ex.map(_hit, range(6)))
+        assert any(c in (429, 503) for c in codes), f'expected overload rejection above max_workers=2, got {codes}'
+    finally:
+        bsrv.shutdown()
+        bsrv.server_close()
+
+
+def test_m5_bare_client_error_statuses_preserved(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler
+    tok_file = tmp_path / 'm5.token'
+    tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+    cur = {'status': 413}
+
+    class _BareStatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            _ = self.rfile.read(length)
+            self.send_response(cur['status'])
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    srv, base_url, _ = _start_mock_http_server(_BareStatusHandler)
+    try:
+        transport = AgyTunnelTransport(AgyTunnelConfig(base_url=base_url, token_file=tok_file))
+        for status, expected_code in (
+            (413, 'PAYLOAD_TOO_LARGE'),
+            (429, 'PROVIDER_OVERLOADED'),
+            (408, 'RUNTIME_TIMEOUT'),
+            (404, 'MODEL_UNAVAILABLE'),
+        ):
+            cur['status'] = status
+            with pytest.raises(AgyTunnelError) as exc_info:
+                asyncio.run(transport.invoke_text('hi', model='gemini-helium-low'))
+            assert exc_info.value.code == expected_code, status
+            assert exc_info.value.http_status == status
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows SSH/relay supervision test')
+def test_h6_start_agy_tunnel_supervises_relay_death_and_strips_token_from_ssh(tmp_path: Path):
+    ssh_meta = tmp_path / 'ssh_meta.json'
+    fake_ssh_src = tmp_path / 'fake_ssh.cs'
+    fake_ssh_exe = tmp_path / 'ssh.exe'
+    fake_ssh_src.write_text(
+        f"""
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+class Program {{
+    static void Main(string[] args) {{
+        var pid = Process.GetCurrentProcess().Id;
+        var hasTok = Environment.GetEnvironmentVariable("AGY_BRIDGE_TOKEN") != null;
+        File.WriteAllText(@"{str(ssh_meta)}", "{{\\"pid\\":" + pid + ",\\"has_token\\":" + (hasTok ? "true" : "false") + "}}");
+        Thread.Sleep(60000);
+    }}
+}}
+""",
+        encoding='utf-8',
+    )
+    compile_ps = f"Add-Type -Path '{str(fake_ssh_src)}' -OutputAssembly '{str(fake_ssh_exe)}' -OutputType ConsoleApplication"
+    cp = subprocess.run(['powershell', '-NoProfile', '-Command', compile_ps], capture_output=True, text=True, timeout=20, check=False)
+    assert cp.returncode == 0, cp.stderr
+
+    fake_agy = _make_fake_agy(
+        tmp_path,
+        """
+import sys
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raise SystemExit(1)
+""",
+        name='fake_agy_sup',
+    )
+    free_port = _find_free_port()
+    token_file = tmp_path / 'sup.token'
+    env = dict(os.environ)
+    env['AGY_BIN'] = str(fake_agy)
+    env['PATH'] = str(tmp_path) + os.pathsep + env.get('PATH', '')
+
+    launcher = subprocess.Popen(
+        [
+            'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', str(START_TUNNEL_SCRIPT),
+            '-Port', str(free_port),
+            '-Remote', 'dummy@127.0.0.1',
+            '-TokenFile', str(token_file),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not ssh_meta.exists():
+            if launcher.poll() is not None:
+                raise AssertionError(f'launcher exited early: {launcher.stdout.read()} {launcher.stderr.read()}')
+            time.sleep(0.15)
+        assert ssh_meta.exists(), 'fake ssh.exe was never started'
+        meta = json.loads(ssh_meta.read_text(encoding='utf-8'))
+        assert meta['has_token'] is False, 'AGY_BRIDGE_TOKEN leaked into ssh.exe environment'
+        ssh_pid = int(meta['pid'])
+
+        # Find and kill the relay listening on free_port.
+        find_ps = f"(Get-NetTCPConnection -LocalPort {free_port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"
+        rp = subprocess.run(['powershell', '-NoProfile', '-Command', find_ps], capture_output=True, text=True, timeout=10, check=False)
+        relay_pid = int(rp.stdout.strip())
+        subprocess.run(['taskkill', '/F', '/PID', str(relay_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+        # Launcher MUST detect relay death, exit non-zero promptly, kill fake ssh.exe, and delete its token file.
+        launcher.wait(timeout=8.0)
+        assert launcher.returncode != 0
+        dl2 = time.monotonic() + 3.0
+        while time.monotonic() < dl2 and _is_pid_alive(ssh_pid):
+            time.sleep(0.1)
+        assert not _is_pid_alive(ssh_pid), 'fake ssh.exe lingered after relay died'
+        assert not token_file.exists(), 'token file was not cleaned up after relay died'
+    finally:
+        if launcher.poll() is None:
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(launcher.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if ssh_meta.exists():
+            try:
+                sp = int(json.loads(ssh_meta.read_text(encoding='utf-8'))['pid'])
+                subprocess.run(['taskkill', '/F', '/PID', str(sp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except Exception:
+                pass
+

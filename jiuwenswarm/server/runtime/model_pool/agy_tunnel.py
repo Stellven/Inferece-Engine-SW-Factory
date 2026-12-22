@@ -11,8 +11,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import json
+import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,7 +25,11 @@ import httpx
 PROTOCOL_VERSION = 'agy-relay/1'
 TRANSPORT_NAME = 'agy-stream-json-stdin'
 _MODEL_SUFFIX_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', re.ASCII)
+_WIRE_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,80}$', re.ASCII)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({'127.0.0.1', '::1', 'localhost'})
+_MAX_TOKEN_FILE_BYTES = 4096
+_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x0400)
 
 AGY_MODEL_IDS: frozenset[str] = frozenset({
     'gemini-helium-low',
@@ -45,6 +52,7 @@ class AgyErrorCode(str, Enum):
     INVALID_MESSAGES = 'INVALID_MESSAGES'
     INVALID_TOOLS = 'INVALID_TOOLS'
     INVALID_MODEL = 'INVALID_MODEL'
+    PAYLOAD_TOO_LARGE = 'PAYLOAD_TOO_LARGE'
     MODEL_UNAVAILABLE = 'MODEL_UNAVAILABLE'
     AUTH_REQUIRED = 'AUTH_REQUIRED'
     BRIDGE_AUTH_REQUIRED = 'BRIDGE_AUTH_REQUIRED'
@@ -117,8 +125,8 @@ def _validate_base_url(raw: str) -> str:
         raise ValueError('Agy relay base_url must not contain query or fragment.')
     if not parsed.hostname:
         raise ValueError('Agy relay base_url must include a host.')
-    if parsed.scheme == 'http' and parsed.hostname.lower() not in _LOOPBACK_HOSTS:
-        raise ValueError('Plaintext http agy relay URLs must bind loopback only.')
+    if parsed.hostname.lower() not in _LOOPBACK_HOSTS:
+        raise ValueError('Agy relay base_url must target loopback only.')
     if parsed.path not in {'', '/'}:
         raise ValueError('Agy relay base_url must be the origin root without a path prefix.')
     return text
@@ -160,19 +168,76 @@ class AgyTunnelTransport:
         self.config = config
         self._http_client = http_client
 
+    @staticmethod
+    def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        attrs = int(getattr(st, 'st_file_attributes', 0) or 0)
+        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
     def _read_token(self) -> str:
         path = self.config.token_file
         try:
-            if path.is_symlink() or not path.is_file():
+            # Reject symlinks/reparse points on every existing ancestor component as well as the target.
+            cur = Path(os.path.abspath(str(path)))
+            for component in (cur, *cur.parents):
+                lst_c = os.lstat(component)
+                if self._is_reparse_or_symlink(lst_c):
+                    raise AgyTunnelError(
+                        AgyErrorCode.BRIDGE_AUTH_REQUIRED,
+                        diagnostic_class='token_unavailable',
+                        http_status=401,
+                    )
+            if hasattr(os, 'O_NOFOLLOW'):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+                fd = os.open(path, flags)
+                with os.fdopen(fd, 'rb') as fh:
+                    st = os.fstat(fh.fileno())
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_uid != os.getuid()
+                        or (st.st_mode & 0o077) != 0
+                        or st.st_size > _MAX_TOKEN_FILE_BYTES
+                    ):
+                        raise AgyTunnelError(
+                            AgyErrorCode.BRIDGE_AUTH_REQUIRED,
+                            diagnostic_class='token_unavailable',
+                            http_status=401,
+                        )
+                    raw = fh.read(_MAX_TOKEN_FILE_BYTES + 1)
+            else:
+                lst = os.lstat(path)
+                if self._is_reparse_or_symlink(lst) or not stat.S_ISREG(lst.st_mode):
+                    raise AgyTunnelError(
+                        AgyErrorCode.BRIDGE_AUTH_REQUIRED,
+                        diagnostic_class='token_unavailable',
+                        http_status=401,
+                    )
+                flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0)
+                fd = os.open(path, flags)
+                with os.fdopen(fd, 'rb') as fh:
+                    st = os.fstat(fh.fileno())
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or not os.path.samestat(lst, st)
+                        or st.st_size > _MAX_TOKEN_FILE_BYTES
+                    ):
+                        raise AgyTunnelError(
+                            AgyErrorCode.BRIDGE_AUTH_REQUIRED,
+                            diagnostic_class='token_unavailable',
+                            http_status=401,
+                        )
+                    raw = fh.read(_MAX_TOKEN_FILE_BYTES + 1)
+            if len(raw) > _MAX_TOKEN_FILE_BYTES:
                 raise AgyTunnelError(
                     AgyErrorCode.BRIDGE_AUTH_REQUIRED,
-                    diagnostic_class='token_unavailable',
+                    diagnostic_class='token_invalid',
                     http_status=401,
                 )
-            token = path.read_text(encoding='utf-8').strip()
+            token = raw.decode('utf-8').strip()
         except AgyTunnelError:
             raise
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise AgyTunnelError(
                 AgyErrorCode.BRIDGE_AUTH_REQUIRED,
                 diagnostic_class='token_unavailable',
@@ -207,8 +272,9 @@ class AgyTunnelTransport:
                     headers=headers,
                     json=json_body,
                     timeout=timeout_s,
+                    follow_redirects=False,
                 )
-            async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=timeout_s, trust_env=False, follow_redirects=False) as client:
                 return await client.request(method, url, headers=headers, json=json_body)
         except httpx.TimeoutException as exc:
             raise AgyTunnelError(
@@ -237,6 +303,14 @@ class AgyTunnelTransport:
         if not code:
             if resp.status_code == 401:
                 code = AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
+            elif resp.status_code == 404:
+                code = AgyErrorCode.MODEL_UNAVAILABLE.value
+            elif resp.status_code == 408:
+                code = AgyErrorCode.RUNTIME_TIMEOUT.value
+            elif resp.status_code == 413:
+                code = AgyErrorCode.PAYLOAD_TOO_LARGE.value
+            elif resp.status_code == 429:
+                code = AgyErrorCode.PROVIDER_OVERLOADED.value
             elif resp.status_code == 504:
                 code = AgyErrorCode.RUNTIME_TIMEOUT.value
             elif resp.status_code == 503:
@@ -274,9 +348,9 @@ class AgyTunnelTransport:
             'signed_in': body.get('signed_in') is True,
             'cli_version': cli_version if isinstance(cli_version, str) else None,
             'bridge_sha256': bridge_sha if isinstance(bridge_sha, str) else '',
-            'active_turns': _nonneg_int(body.get('active_turns')) or 0,
-            'queued_turns': _nonneg_int(body.get('queued_turns')) or 0,
-            'max_concurrency': _nonneg_int(body.get('max_concurrency')) or 0,
+            'active_turns': _nonneg_int(body.get('active_turns')),
+            'queued_turns': _nonneg_int(body.get('queued_turns')),
+            'max_concurrency': _nonneg_int(body.get('max_concurrency')),
         }
 
     async def list_models(self, *, timeout_s: float = 3.0) -> list[str]:
@@ -328,6 +402,9 @@ class AgyTunnelTransport:
         else:
             relay_timeout_s = max(1.0, remaining_s - 0.5)
 
+        # NOTE (H5, agy.exe 1.6.2): CLI offers no pre-exec built-in tool disable flag;
+        # `deny_native_tools` is relayed as intent while enforcement relies on isolated env/cwd
+        # and post-hoc tool-event/num_turns rejection inside agy_relay.py.
         req_body: dict[str, Any] = {
             'model': clean_model,
             'system': str(system or ''),
@@ -338,6 +415,14 @@ class AgyTunnelTransport:
         }
         if wire_id:
             req_body['request_id'] = str(wire_id)
+
+        encoded_body = json.dumps(req_body, ensure_ascii=False).encode('utf-8')
+        if len(encoded_body) > _MAX_REQUEST_BODY_BYTES:
+            raise AgyTunnelError(
+                AgyErrorCode.PAYLOAD_TOO_LARGE,
+                diagnostic_class='payload_too_large',
+                http_status=413,
+            )
 
         resp = await self._request('POST', '/v1/invoke', timeout_s=remaining_s, json_body=req_body)
         if resp.status_code != 200:
@@ -364,24 +449,87 @@ class AgyTunnelTransport:
                 http_status=502,
             )
         usage, usage_known = _sanitize_usage(body.get('usage'))
-        raw_id = body.get('identity') if isinstance(body.get('identity'), dict) else {}
+        raw_id = body.get('identity')
+        if not isinstance(raw_id, dict):
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='invalid_identity',
+                http_status=502,
+            )
+        if wire_id is not None:
+            wire_clean = str(wire_id).strip()
+            if _WIRE_ID_RE.fullmatch(wire_clean) and body.get('request_id') != wire_clean:
+                raise AgyTunnelError(
+                    AgyErrorCode.INVALID_OUTPUT,
+                    diagnostic_class='request_id_mismatch',
+                    http_status=502,
+                )
+        if raw_id.get('provider') != 'agy':
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='provider_identity_mismatch',
+                http_status=502,
+            )
+        if raw_id.get('transport') != TRANSPORT_NAME:
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='transport_identity_mismatch',
+                http_status=502,
+            )
+        if raw_id.get('requested') != clean_model:
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='requested_model_mismatch',
+                http_status=502,
+            )
+        if 'cli_reported_model' not in raw_id:
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='invalid_identity',
+                http_status=502,
+            )
         raw_reported = raw_id.get('cli_reported_model')
-        cli_reported_model = (
-            raw_reported if isinstance(raw_reported, str) and _MODEL_SUFFIX_RE.fullmatch(raw_reported) else None
-        )
-        effective_source = 'cli_reported' if cli_reported_model is not None else 'cli_unreported'
+        if raw_reported is None:
+            cli_reported_model: str | None = None
+        elif isinstance(raw_reported, str) and _MODEL_SUFFIX_RE.fullmatch(raw_reported):
+            cli_reported_model = raw_reported
+        else:
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='invalid_reported_model',
+                http_status=502,
+            )
+        expected_source = 'cli_reported' if cli_reported_model is not None else 'cli_unreported'
+        if raw_id.get('effective_source') != expected_source:
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='identity_source_mismatch',
+                http_status=502,
+            )
         transport_ver = raw_id.get('transport_version')
+        if transport_ver is not None and (not isinstance(transport_ver, str) or not transport_ver):
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='invalid_identity',
+                http_status=502,
+            )
         bridge_sha = raw_id.get('bridge_sha256')
+        if bridge_sha is not None and not isinstance(bridge_sha, str):
+            raise AgyTunnelError(
+                AgyErrorCode.INVALID_OUTPUT,
+                diagnostic_class='invalid_identity',
+                http_status=502,
+            )
         identity: dict[str, Any] = {
             'provider': 'agy',
-            'transport': str(raw_id.get('transport') or TRANSPORT_NAME),
-            'transport_version': transport_ver if isinstance(transport_ver, str) else None,
-            'bridge_sha256': bridge_sha if isinstance(bridge_sha, str) else '',
+            'transport': TRANSPORT_NAME,
+            'transport_version': transport_ver,
+            'bridge_sha256': bridge_sha if bridge_sha is not None else '',
             'requested': clean_model,
             'effective': cli_reported_model if cli_reported_model is not None else clean_model,
             'cli_reported_model': cli_reported_model,
             'cli_confirmed_model': cli_reported_model,
-            'effective_source': effective_source,
+            'effective_source': expected_source,
             'failover_from': None,
         }
         return {

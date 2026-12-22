@@ -1801,29 +1801,38 @@ def test_m5_bare_client_error_statuses_preserved(tmp_path: Path):
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows SSH/relay supervision test')
 def test_h6_start_agy_tunnel_supervises_relay_death_and_strips_token_from_ssh(tmp_path: Path):
-    ssh_meta = tmp_path / 'ssh_meta.json'
-    fake_ssh_src = tmp_path / 'fake_ssh.cs'
-    fake_ssh_exe = tmp_path / 'ssh.exe'
-    fake_ssh_src.write_text(
-        f"""
-using System;
-using System.IO;
-using System.Diagnostics;
-using System.Threading;
-class Program {{
-    static void Main(string[] args) {{
-        var pid = Process.GetCurrentProcess().Id;
-        var hasTok = Environment.GetEnvironmentVariable("AGY_BRIDGE_TOKEN") != null;
-        File.WriteAllText(@"{str(ssh_meta)}", "{{\\"pid\\":" + pid + ",\\"has_token\\":" + (hasTok ? "true" : "false") + "}}");
-        Thread.Sleep(60000);
-    }}
-}}
-""",
-        encoding='utf-8',
-    )
-    compile_ps = f"Add-Type -Path '{str(fake_ssh_src)}' -OutputAssembly '{str(fake_ssh_exe)}' -OutputType ConsoleApplication"
-    cp = subprocess.run(['powershell', '-NoProfile', '-Command', compile_ps], capture_output=True, text=True, timeout=20, check=False)
-    assert cp.returncode == 0, cp.stderr
+    import socket
+
+    # Static AST/source guard: launcher must never assign AGY_BRIDGE_TOKEN to its own env,
+    # and must remove AGY_BRIDGE_TOKEN from ssh.exe's ProcessStartInfo environment.
+    launcher_src = START_TUNNEL_SCRIPT.read_text(encoding='utf-8')
+    assert '$env:AGY_BRIDGE_TOKEN' not in launcher_src
+    assert '$sshPsi.EnvironmentVariables.Remove("AGY_BRIDGE_TOKEN")' in launcher_src
+
+    # Use the real signed ssh.exe against a loopback TCP tarpit (no unsigned temp binaries).
+    tarpit = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tarpit.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tarpit.bind(('127.0.0.1', 0))
+    tarpit.listen(4)
+    tarpit_port = int(tarpit.getsockname()[1])
+    accepted_conns: list[socket.socket] = []
+    accepted_evt = threading.Event()
+    stop_tarpit = threading.Event()
+
+    def _accept_loop() -> None:
+        tarpit.settimeout(0.2)
+        while not stop_tarpit.is_set():
+            try:
+                conn, _ = tarpit.accept()
+                accepted_conns.append(conn)
+                accepted_evt.set()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+    accept_thread.start()
 
     fake_agy = _make_fake_agy(
         tmp_path,
@@ -1842,7 +1851,6 @@ raise SystemExit(1)
     token_file = tmp_path / 'sup.token'
     env = dict(os.environ)
     env['AGY_BIN'] = str(fake_agy)
-    env['PATH'] = str(tmp_path) + os.pathsep + env.get('PATH', '')
 
     launcher = subprocess.Popen(
         [
@@ -1850,6 +1858,7 @@ raise SystemExit(1)
             '-File', str(START_TUNNEL_SCRIPT),
             '-Port', str(free_port),
             '-Remote', 'dummy@127.0.0.1',
+            '-SshPort', str(tarpit_port),
             '-TokenFile', str(token_file),
         ],
         env=env,
@@ -1857,16 +1866,23 @@ raise SystemExit(1)
         stderr=subprocess.PIPE,
         text=True,
     )
+    ssh_pid = 0
     try:
         deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline and not ssh_meta.exists():
+        while time.monotonic() < deadline and not accepted_evt.is_set():
             if launcher.poll() is not None:
                 raise AssertionError(f'launcher exited early: {launcher.stdout.read()} {launcher.stderr.read()}')
             time.sleep(0.15)
-        assert ssh_meta.exists(), 'fake ssh.exe was never started'
-        meta = json.loads(ssh_meta.read_text(encoding='utf-8'))
-        assert meta['has_token'] is False, 'AGY_BRIDGE_TOKEN leaked into ssh.exe environment'
-        ssh_pid = int(meta['pid'])
+        assert accepted_evt.is_set(), 'real ssh.exe never connected to loopback tarpit'
+
+        # Resolve the real ssh.exe PID holding the connection to tarpit_port.
+        find_ssh_ps = (
+            f"(Get-NetTCPConnection -RemotePort {tarpit_port} -State Established "
+            f"-ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"
+        )
+        sp = subprocess.run(['powershell', '-NoProfile', '-Command', find_ssh_ps], capture_output=True, text=True, timeout=10, check=False)
+        ssh_pid = int(sp.stdout.strip())
+        assert _is_pid_alive(ssh_pid)
 
         # Find and kill the relay listening on free_port.
         find_ps = f"(Get-NetTCPConnection -LocalPort {free_port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"
@@ -1874,21 +1890,27 @@ raise SystemExit(1)
         relay_pid = int(rp.stdout.strip())
         subprocess.run(['taskkill', '/F', '/PID', str(relay_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-        # Launcher MUST detect relay death, exit non-zero promptly, kill fake ssh.exe, and delete its token file.
+        # Launcher MUST detect relay death, exit non-zero promptly, kill real ssh.exe, and delete its token file.
         launcher.wait(timeout=8.0)
         assert launcher.returncode != 0
         dl2 = time.monotonic() + 3.0
         while time.monotonic() < dl2 and _is_pid_alive(ssh_pid):
             time.sleep(0.1)
-        assert not _is_pid_alive(ssh_pid), 'fake ssh.exe lingered after relay died'
+        assert not _is_pid_alive(ssh_pid), 'real ssh.exe lingered after relay died'
         assert not token_file.exists(), 'token file was not cleaned up after relay died'
     finally:
+        stop_tarpit.set()
+        for c in accepted_conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            tarpit.close()
+        except OSError:
+            pass
         if launcher.poll() is None:
             subprocess.run(['taskkill', '/T', '/F', '/PID', str(launcher.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if ssh_meta.exists():
-            try:
-                sp = int(json.loads(ssh_meta.read_text(encoding='utf-8'))['pid'])
-                subprocess.run(['taskkill', '/F', '/PID', str(sp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            except Exception:
-                pass
+        if ssh_pid > 0 and _is_pid_alive(ssh_pid):
+            subprocess.run(['taskkill', '/F', '/PID', str(ssh_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 

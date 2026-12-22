@@ -388,6 +388,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
     # 1) Rejects missing merge step with 8 parallel deliver leaves (TLC explosion pattern)
     bad_parallel = {
         'format': 'factory.plan-ir/1',
+        'selected_capsules': [{'capsule': 'test.cc', 'why': 'test'}],
         'steps': [
             *base_steps,
             *[
@@ -402,6 +403,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
     # 2) Rejects chained integrate_b -> integrate_a under matrix_wave=true (causes source_checkout_blocked)
     bad_chained = {
         'format': 'factory.plan-ir/1',
+        'selected_capsules': [{'capsule': 'test.cc', 'why': 'test'}],
         'merge': {'option': 'M1', 'why': 'Combine orthogonal lanes'},
         'steps': [
             {'id': 'inspect_engine', 'kind': 'inspect', 'objective': 'Inspect stock engine', 'depends_on': []},
@@ -417,6 +419,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
     # 3) Accepts compact orthogonal integrate_* -> combine_cdr -> single deliver
     good_compact = {
         'format': 'factory.plan-ir/1',
+        'selected_capsules': [{'capsule': 'test.cc', 'why': 'test'}],
         'merge': {'option': 'M1', 'why': 'Combine orthogonal lanes'},
         'steps': [
             *base_steps,
@@ -430,6 +433,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
 
 def test_direct_combine_cdr_resolves_target_profile_from_options_and_constraints(tmp_path):
     """Track C: scheduler_direct.try_direct_combine_cdr resolves target_profile from selection_options/constraints."""
+    import json
     from jiuwenswarm.factory import scheduler_direct
 
     node = {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': [], 'capsules': ['scheduler.select_cdr_wave']}
@@ -440,7 +444,7 @@ def test_direct_combine_cdr_resolves_target_profile_from_options_and_constraints
         wave_dir=tmp_path,
         selection_options={'target_profile': 'spark-gb10'},
     )
-    assert res is not None and res['cdr_report']['target_profile'] == 'spark-gb10'
+    assert res is not None and json.loads(Path(res['report_path']).read_text())['target_profile'] == 'spark-gb10'
 
     res_custom = scheduler_direct.try_direct_combine_cdr(
         host=None,
@@ -450,4 +454,4 @@ def test_direct_combine_cdr_resolves_target_profile_from_options_and_constraints
         selection_options={'target_profile': 'custom-h200-node'},
         predictor=lambda _c: 42.0,
     )
-    assert res_custom is not None and res_custom['cdr_report']['target_profile'] == 'custom-h200-node'
+    assert res_custom is not None and json.loads(Path(res_custom['report_path']).read_text())['target_profile'] == 'custom-h200-node'

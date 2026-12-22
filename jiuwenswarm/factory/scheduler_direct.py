@@ -251,12 +251,14 @@ def try_direct_reuse_inspect(host, task_id, node):
                 task_id,
                 dict(
                     kind='direct_fast_inspect',
-                    node_id=node['node_id'],
                     source_artifacts=[artifact_id],
-                    summary=f'Host-direct fast inspect completed for {node["node_id"]} (0 LLM turns).',
+                    values=dict(
+                        node_id=node['node_id'],
+                        summary=f'Host-direct fast inspect completed for {node["node_id"]} (0 LLM turns).',
+                    ),
                 ),
             )
-        ev_id = (obs.get('observation_id') or obs.get('id')) if isinstance(obs, dict) else artifact_id
+        ev_id = (obs.get('obs_id') or obs.get('observation_id') or obs.get('id')) if isinstance(obs, dict) else artifact_id
         graph = plan_get(host, task_id)
         with host._transaction():
             _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[ev_id])]},

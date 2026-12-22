@@ -174,11 +174,13 @@ def test_try_direct_combine_cdr_hydrates_live_context_and_records_predictor_cont
         tactics_ledger.record_tactic(
             store,
             't-hydrate',
-            tactic_id='tac-repeat',
-            hypothesis='Test repeat combo penalty',
-            outcome='rejected',
-            target_profile='bluezone-sm89',
-            matrix_options={'C_base': 'stock', 'D_data': 'stock', 'R_runtime': 'cuda_graph'},
+            {
+                'tactic_id': 'tac-repeat',
+                'hypothesis': 'Test repeat combo penalty',
+                'outcome': 'rejected',
+                'target_profile': 'bluezone-sm89',
+                'matrix_options': {'C_base': 'stock', 'D_data': 'stock', 'R_runtime': 'cuda_graph'},
+            },
         )
         kp = {
             'schema': 'factory.kernel-profile/1',

@@ -865,11 +865,12 @@ def try_direct_combine_cdr(
             graph = plan_get(host, task_id)
             if any(n['node_id'] == node['node_id'] and n.get('state') in {'proposed', 'ready', 'running'}
                    for n in graph['nodes']):
-                obs_id = host_record(
+                rec = host_record(
                     host, task_id, 'direct_combine_cdr', result,
                     by='controller', module=__name__,
                     limitations='Host-direct CDR matrix selection and source composition.',
                 )
+                obs_id = rec['obs_id']
                 with host._transaction():
                     _apply_patch(
                         host, task_id,

@@ -34,3 +34,7 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [R_spec]
+regime:
+  axis: R
+  memory_regime: resident
+  exact_parity: true

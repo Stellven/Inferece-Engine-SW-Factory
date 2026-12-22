@@ -296,3 +296,5 @@ capabilities:
     changes:
     - workspace.read
     - workspace.write
+regime:
+  requires_opt_in: true

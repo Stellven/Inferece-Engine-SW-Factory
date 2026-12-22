@@ -43,3 +43,7 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [D.draft_depth, D.verify_batch, L6.accepted_tokens]
+regime:
+  axis: R
+  memory_regime: resident
+  exact_parity: true

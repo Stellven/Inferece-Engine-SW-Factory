@@ -26,3 +26,7 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [C_mamba_block_fuse]
+regime:
+  axis: C
+  memory_regime: any
+  exact_parity: true

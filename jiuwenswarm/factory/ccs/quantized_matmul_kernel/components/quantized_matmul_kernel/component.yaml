@@ -41,3 +41,7 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [B.quantized_kernel, B.kernel_switch, L4.selected_expert]
+regime:
+  axis: C
+  memory_regime: any
+  exact_parity: true

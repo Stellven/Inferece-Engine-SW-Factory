@@ -41,3 +41,7 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [M.host_expert_tier, M.admission_policy, M.memory_budget, L4.selected_expert]
+regime:
+  axis: D
+  memory_regime: out_of_core
+  exact_parity: true

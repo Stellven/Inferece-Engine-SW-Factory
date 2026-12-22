@@ -15,6 +15,7 @@ import yaml
 
 from . import plan_catalog
 from . import requirements as req
+from . import targets
 
 CLUSTER_WEIGHT = 6          # M2 merges units joined by at least this much interference first
 STOP = {
@@ -198,6 +199,7 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
         'declared_model_families': tuple(sorted(declared_families)),
         'is_rust_workbench': is_rust_workbench,
         'scope_label': comp_name or ', '.join(combined_touches[:2]) or capsule['id'],
+        'regime': capsule.get('regime') or plan_catalog.default_regime(),
     }
 
 
@@ -270,6 +272,7 @@ def _candidate(capsule, spec, query_text, target, must_include=False):
         verify=f"{capsule['id']}.{primary_cap}" if primary_cap else '',
         verifiers=[f"{capsule['id']}.{v}" for v in capsule['verifiers']],
         component=comp_name, must_include=must_include,
+        regime=capsule.get('regime') or plan_catalog.default_regime(),
         features=dict(
             hardware=_hardware(spec, target) if spec else dict(match=None, declared=None, target=None,
                                                                detail='tool capsule (host-independent)'),
@@ -510,10 +513,66 @@ def _capsule_scope_incompatibility(
     return None
 
 
+def _scorecard_prior(cid: str, cc_lifecycle: dict | None, lifecycle_releases: dict | None = None) -> dict | None:
+    """Extract compact lifecycle prior dict for a capsule from a cc-scorecard."""
+    if not isinstance(cc_lifecycle, dict):
+        return None
+    scores = cc_lifecycle.get('capsules')
+    if not isinstance(scores, dict):
+        return None
+    row = None
+    if isinstance(lifecycle_releases, dict) and cid in lifecycle_releases:
+        cand_row = scores.get(lifecycle_releases[cid])
+        if isinstance(cand_row, dict):
+            row = cand_row
+    if row is None:
+        matches = [r for r in scores.values() if isinstance(r, dict) and r.get('cc_id') == cid]
+        if matches:
+            matches.sort(key=lambda r: (int(r.get('measured_waves') or 0), int(r.get('dispatches') or 0)), reverse=True)
+            row = matches[0]
+    if row is None:
+        return None
+    return {
+        'state': row.get('state'),
+        'measured_waves': int(row.get('measured_waves') or 0),
+        'median_tok_s_delta': row.get('median_tok_s_delta'),
+        'best_speedup': row.get('best_speedup'),
+        'build_pass_rate': row.get('build_pass_rate'),
+        'parity_pass_rate': row.get('parity_pass_rate'),
+    }
+
+
+def _prior_bonus(prior: dict | None) -> float:
+    """Bounded uncertainty-shrunk bonus/penalty from a CC scorecard prior."""
+    if not isinstance(prior, dict):
+        return 0.0
+    state = prior.get('state')
+    if state == 'rsi_repair':
+        return -3.0
+    if state == 'archive':
+        return -2.0
+    n = max(0, int(prior.get('measured_waves') or 0))
+    shrink = n / (n + 3.0) if n > 0 else 0.0
+    signal = 0.0
+    best_speedup = prior.get('best_speedup')
+    delta = prior.get('median_tok_s_delta')
+    if isinstance(best_speedup, (int, float)) and best_speedup > 1.0:
+        signal += min(2.0, (float(best_speedup) - 1.0) * 4.0)
+    elif isinstance(delta, (int, float)):
+        signal += max(-1.5, min(2.0, float(delta) / 10.0))
+    if state == 'promote':
+        signal += 1.0
+    return max(-3.0, min(3.0, shrink * signal))
+
+
 def _rank_open_means_candidates(
     task_input: dict,
     candidates: list[dict],
     profiles: dict[str, dict],
+    *,
+    residency: dict | None = None,
+    cc_lifecycle: dict | None = None,
+    lifecycle_releases: dict | None = None,
 ) -> list[dict]:
     """Rank eligible implementation means for an ``open-means`` (``improve`` / ``enable``) contract."""
     obj_info = req.objective_info(task_input)
@@ -534,6 +593,12 @@ def _rank_open_means_candidates(
     prompt_cache_off = 'prompt cache off' in workload_def and 'prefix' not in obj_text
     req_toks = _tokens(obj_text)
     source_only = req.delivery_info(task_input)['source_only']
+    residency_mode = (residency or {}).get('regime') if isinstance(residency, dict) else 'unknown'
+    explicit_opt_in_tokens = (
+        'safetensors', 'convert', 'reader', 'ingest', 'scale wiring',
+        'quantiz', 'requantiz', 'q2_k', 'weight pack', 'pack compiler',
+        'precision_bank', 'expert_precision', 'hot bank', 'mixed precision',
+    )
 
     ranked: list[tuple[float, dict]] = []
     for cand in candidates:
@@ -546,38 +611,25 @@ def _rank_open_means_candidates(
         acc = cand['features'].get('acceptance')
         prof = profiles.get(cid) or {}
         head_toks = prof.get('head_tokens') or set()
+        regime = cand.get('regime') or prof.get('regime') or plan_catalog.default_regime()
 
         # Observability-only capsules cannot satisfy an improve objective on their own.
         if obj_kind == 'improve' and (acc == 'observability' or cid.startswith('observability.')):
             continue
-        # Format-enablement converters/readers/scale-wiring belong to enable/change unless conversion/reader is explicitly requested.
-        if obj_kind == 'improve' and cid in {'weights.build_muse_nvfp4_reader', 'weights.build_expert_scale_wiring'} and not any(
-            k in obj_text for k in ('safetensors', 'convert', 'reader', 'ingest', 'scale wiring')
+        # Declarative opt-in converters/readers belong to enable/change unless explicitly requested.
+        if obj_kind == 'improve' and regime.get('requires_opt_in') and not any(
+            k in obj_text for k in explicit_opt_in_tokens
         ):
             continue
-        if cid == 'weights.build_muse_nvfp4_reader' and not ('muse' in model_blob and 'nvfp4' in model_blob):
+        if obj_kind == 'improve' and cid == 'weights.build_expert_scale_wiring' and not any(
+            k in obj_text for k in ('safetensors', 'convert', 'reader', 'ingest', 'scale wiring')
+        ):
             continue
         if cid == 'weights.build_expert_scale_wiring' and not any(
             k in model_blob for k in ('nvfp4', '.scale', 'scale wiring', 'expert scale')
         ):
             continue
-        if cid == 'backend.build_cpu_weight_repack' and not any(k in model_blob for k in ('iq2_xxs', 'mxfp4', 'repack')):
-            continue
-        if cid == 'decode.build_speculative_decoder' and not any(
-            k in model_blob for k in ('speculative', 'drafter', 'draft')
-        ):
-            continue
-        if cid == 'weights.build_expert_precision_bank' and not any(
-            k in model_blob for k in ('precision_bank', 'expert_precision', 'hot bank', 'mixed precision')
-        ):
-            continue
-        if obj_kind == 'improve' and cid == 'weights.build_weight_pack_compiler' and not any(
-            k in obj_text for k in ('quantiz', 'requantiz', 'q2_k', 'weight pack', 'pack compiler')
-        ):
-            continue
-        if cid == 'backend.build_cpu_weight_repack' and not any(
-            k in model_blob for k in ('iq2_xxs', 'iq2')
-        ):
+        if cid == 'backend.build_cpu_weight_repack' and not any(k in model_blob for k in ('iq2_xxs', 'iq2')):
             continue
         if prompt_cache_off and cid == 'memory.build_prefix_state_cache':
             continue
@@ -606,6 +658,22 @@ def _rank_open_means_candidates(
             score += 3.5
         if (has_moe_misfit or has_mem_misfit) and ({'expert', 'placement', 'workspace', 'cache', 'host'} & comp_toks):
             score += 2.5
+
+        axis = regime.get('axis')
+        mem_regime = regime.get('memory_regime') or 'any'
+        if residency_mode == 'resident':
+            if axis in {'C', 'R'}:
+                score += 3.0
+            if mem_regime == 'out_of_core':
+                score -= 3.0
+        elif residency_mode == 'out_of_core':
+            if axis == 'D' or mem_regime == 'out_of_core':
+                score += 3.0
+
+        prior = _scorecard_prior(cid, cc_lifecycle, lifecycle_releases)
+        if prior is not None:
+            score += _prior_bonus(prior)
+
         if acc == 'performance':
             score += 1.5
         elif acc == 'prerequisite':
@@ -613,28 +681,39 @@ def _rank_open_means_candidates(
         if cand['features']['hardware']['match'] is True:
             score += 0.5
 
-        ranked.append((
-            score,
-            {
-                'capsule': cid,
-                'unit': cand['unit'],
-                'kind': cand['kind'],
-                'acceptance': acc,
-                'node_types': non_locked_nts or matching_node_types,
-                'score': round(score, 2),
-                'hardware_risk': (
-                    None if cand['features']['hardware']['match'] is not False
-                    else cand['features']['hardware']['detail']
-                ),
-            },
-        ))
+        row = {
+            'capsule': cid,
+            'unit': cand['unit'],
+            'kind': cand['kind'],
+            'acceptance': acc,
+            'node_types': non_locked_nts or matching_node_types,
+            'score': round(score, 2),
+            'regime': regime,
+            'hardware_risk': (
+                None if cand['features']['hardware']['match'] is not False
+                else cand['features']['hardware']['detail']
+            ),
+        }
+        if prior is not None:
+            row['prior'] = prior
+        ranked.append((score, row))
 
     ranked.sort(key=lambda pair: (-pair[0], pair[1]['capsule']))
     return [row for _, row in ranked]
 
 
-def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], rejected_by_cap: dict[str, dict]) -> dict:
+def resolve_task_ccs(
+    task_input: dict,
+    catalog: dict,
+    candidates: list[dict],
+    rejected_by_cap: dict[str, dict],
+    *,
+    residency: dict | None = None,
+    cc_lifecycle: dict | None = None,
+    lifecycle_releases: dict | None = None,
+) -> dict:
     """Resolve required task capabilities purely from ``intent.contract/2`` against the live catalog."""
+    residency = targets.residency_context(task_input)
     pure_build = req.is_pure_build_or_delivery_task(task_input)
     open_means = req.is_open_means_task(task_input)
     obj_kind = str(req.objective_info(task_input).get('kind') or '').strip().lower()
@@ -665,7 +744,17 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
     optional_gaps: list[dict] = []
     part_to_capsule: dict[str, str] = {}
     used_caps: set[str] = set()
-    open_means_candidates = _rank_open_means_candidates(task_input, candidates, profiles) if open_means else []
+    open_means_candidates = (
+        _rank_open_means_candidates(
+            task_input,
+            candidates,
+            profiles,
+            residency=residency,
+            cc_lifecycle=cc_lifecycle,
+            lifecycle_releases=lifecycle_releases,
+        )
+        if open_means else []
+    )
     if open_means and not open_means_candidates:
         gaps.append({
             'part': 'open-means',
@@ -923,6 +1012,7 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
         )
     )
 
+    residency = targets.residency_context(task_input)
     pure_build = req.is_pure_build_or_delivery_task(task_input)
     for capsule in all_capsules:
         cid = capsule['id']
@@ -1009,7 +1099,15 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
         used_units.add(uid)
         cand['unit'] = uid
     unrealizable = _policy_contradictions(task_input, allowed, changed_parts, obligations)
-    cc_resolution = resolve_task_ccs(task_input, catalog, candidates, rejected_by_cap)
+    cc_resolution = resolve_task_ccs(
+        task_input,
+        catalog,
+        candidates,
+        rejected_by_cap,
+        residency=residency,
+        cc_lifecycle=cc_lifecycle,
+        lifecycle_releases=lifecycle_offers or None,
+    )
     if lifecycle_blockers:
         cc_resolution['gaps'] = [gap for gap in cc_resolution['gaps'] if gap.get('part') != 'open-means']
 
@@ -1031,6 +1129,7 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
         engine_description_status=engine['description_status'],
         engine_description_stale=req.is_stale_description_status(engine['description_status']),
         target=target,
+        residency_regime=residency,
         delivery=dinfo,
         model_pack=pinfo,
         provenance=prov,

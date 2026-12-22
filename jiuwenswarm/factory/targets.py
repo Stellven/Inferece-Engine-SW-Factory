@@ -105,3 +105,168 @@ def hardware_spec(target) -> dict:
     """Return declarative roofline & memory specs for a registered target profile."""
     name = profile(target)
     return dict(HARDWARE_SPECS[name])
+
+
+def _positive_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0 or num != num or num == float('inf'):
+        return None
+    return num
+
+
+def _lookup_catalog_vram_gb(task_input: dict, target_profile: str | None) -> float | None:
+    """Best-effort deterministic VRAM lookup from shipped ``pack-catalog.json``."""
+    import json
+    from . import model_catalog
+
+    subject = (task_input.get('subject') or {}) if isinstance(task_input, dict) else {}
+    model = subject.get('model') if isinstance(subject.get('model'), dict) else {}
+    pack = model.get('pack') if isinstance(model.get('pack'), dict) else {}
+    candidates: list[str] = []
+    for raw in (
+        model.get('pack_id'),
+        pack.get('id'),
+        pack.get('pack_id'),
+        model.get('model_id'),
+        model.get('id'),
+        model.get('name'),
+        model.get('checkpoint') if isinstance(model.get('checkpoint'), str) else None,
+        pack_str := (model.get('pack') if isinstance(model.get('pack'), str) else None),
+    ):
+        if raw and str(raw).strip():
+            candidates.append(str(raw).strip().lower())
+    if not candidates:
+        return None
+
+    cat_path = model_catalog.find_pack_catalog_path()
+    if cat_path is None:
+        return None
+    try:
+        data = json.loads(cat_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    targets_map = data.get('targets') if isinstance(data, dict) else None
+    if not isinstance(targets_map, dict):
+        return None
+
+    ordered_targets: list[tuple[str, dict]] = []
+    if target_profile and isinstance(targets_map.get(target_profile), dict):
+        ordered_targets.append((target_profile, targets_map[target_profile]))
+    for tname, tspec in targets_map.items():
+        if tname != target_profile and isinstance(tspec, dict):
+            ordered_targets.append((tname, tspec))
+
+    for _, tspec in ordered_targets:
+        packs = tspec.get('packs')
+        if not isinstance(packs, dict):
+            continue
+        for pack_key, pspec in packs.items():
+            if not isinstance(pspec, dict):
+                continue
+            keys = {str(pack_key).strip().lower()}
+            for field in ('pack_id', 'model_id', 'label', 'quant', 'recipe'):
+                val = pspec.get(field)
+                if val:
+                    keys.add(str(val).strip().lower())
+            for alias in (pspec.get('aliases') or []):
+                if alias:
+                    keys.add(str(alias).strip().lower())
+            if any(c in keys for c in candidates):
+                explicit_vram = _positive_float(pspec.get('vram_gb'))
+                if explicit_vram is not None:
+                    return explicit_vram
+                total_bytes = _positive_float(pspec.get('total_bytes'))
+                if total_bytes is not None:
+                    return total_bytes / (1024.0 ** 3)
+    return None
+
+
+def _extract_model_vram_gb(task_input: dict, target_profile: str | None) -> float | None:
+    if not isinstance(task_input, dict):
+        return None
+    ec = task_input.get('execution_constraints') if isinstance(task_input.get('execution_constraints'), dict) else {}
+    constraints = task_input.get('constraints') if isinstance(task_input.get('constraints'), dict) else {}
+    subject = task_input.get('subject') if isinstance(task_input.get('subject'), dict) else {}
+    model = subject.get('model') if isinstance(subject.get('model'), dict) else {}
+    pack = model.get('pack') if isinstance(model.get('pack'), dict) else {}
+    mprofile = model.get('profile') if isinstance(model.get('profile'), dict) else {}
+
+    for raw in (
+        constraints.get('model_vram_gb'),
+        ec.get('model_vram_gb'),
+        model.get('vram_gb'),
+        model.get('model_vram_gb'),
+        model.get('size_gb'),
+        pack.get('vram_gb'),
+        pack.get('size_gb'),
+        mprofile.get('vram_gb'),
+        mprofile.get('size_gb'),
+    ):
+        val = _positive_float(raw)
+        if val is not None:
+            return val
+
+    for raw_bytes in (
+        pack.get('total_bytes'),
+        model.get('total_bytes'),
+        model.get('size_bytes'),
+        mprofile.get('total_bytes'),
+    ):
+        bval = _positive_float(raw_bytes)
+        if bval is not None:
+            return bval / (1024.0 ** 3)
+
+    return _lookup_catalog_vram_gb(task_input, target_profile)
+
+
+def residency_context(task_input, *, model_vram_gb=None, target_profile=None) -> dict:
+    """Resolve deterministic memory-residency regime for a task and target profile."""
+    ti = task_input if isinstance(task_input, dict) else {}
+    ec = ti.get('execution_constraints') if isinstance(ti.get('execution_constraints'), dict) else {}
+    constraints = ti.get('constraints') if isinstance(ti.get('constraints'), dict) else {}
+
+    explicit_resident = None
+    if isinstance(constraints.get('model_fully_resident'), bool):
+        explicit_resident = constraints['model_fully_resident']
+    elif isinstance(ec.get('model_fully_resident'), bool):
+        explicit_resident = ec['model_fully_resident']
+
+    resolved_target = target_profile
+    if resolved_target is None:
+        from . import requirements as req
+        tinfo = req.target_info(ti)
+        resolved_target = tinfo.get('profile') if isinstance(tinfo, dict) else None
+
+    target_budget = None
+    if isinstance(resolved_target, str) and resolved_target in HARDWARE_SPECS:
+        spec = HARDWARE_SPECS[resolved_target]
+        target_budget = float(spec['usable_vram_gib']) - float(spec['kv_reserve_gib'])
+
+    resolved_vram = _positive_float(model_vram_gb)
+    if resolved_vram is None:
+        resolved_vram = _extract_model_vram_gb(ti, resolved_target)
+
+    margin = (target_budget - resolved_vram) if (target_budget is not None and resolved_vram is not None) else None
+
+    if explicit_resident is not None:
+        fully_resident = explicit_resident
+        regime = 'resident' if explicit_resident else 'out_of_core'
+    elif target_budget is not None and resolved_vram is not None:
+        fully_resident = bool(resolved_vram <= target_budget)
+        regime = 'resident' if fully_resident else 'out_of_core'
+    else:
+        fully_resident = None
+        regime = 'unknown'
+
+    return {
+        'model_fully_resident': fully_resident,
+        'regime': regime,
+        'model_vram_gb': round(resolved_vram, 2) if resolved_vram is not None else None,
+        'target_vram_budget_gb': round(target_budget, 2) if target_budget is not None else None,
+        'margin_gb': round(margin, 2) if margin is not None else None,
+    }

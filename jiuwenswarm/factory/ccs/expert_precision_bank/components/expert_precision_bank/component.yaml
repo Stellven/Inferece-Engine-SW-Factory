@@ -52,3 +52,5 @@ rollback:
 acceptance:
   type: performance
 modifies_region: [W.pack_layout, W.expert_precision, R.expert_dispatch, M.memory_budget]
+regime:
+  requires_opt_in: true

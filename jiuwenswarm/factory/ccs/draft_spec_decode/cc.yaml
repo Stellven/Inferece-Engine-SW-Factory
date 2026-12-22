@@ -69,3 +69,7 @@ capabilities:
     - python
     changes:
     - process.exec
+regime:
+  axis: R
+  memory_regime: resident
+  exact_parity: true

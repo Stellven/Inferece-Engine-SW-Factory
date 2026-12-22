@@ -66,3 +66,7 @@ quantities:
   - preload.retained_experts
   - preload.warming_headroom_slots
   - preload.evictions_deferred
+regime:
+  axis: D
+  memory_regime: out_of_core
+  exact_parity: true

@@ -10,7 +10,7 @@
     "contract": {
       "type": "object", "additionalProperties": false, "required": ["id", "version", "state"],
       "properties": {
-        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "id": {"type": "string", "maxLength": 128, "pattern": "^[a-z0-9][a-z0-9-]*$"},
         "version": {"type": "integer", "minimum": 1},
         "state": {"enum": ["draft", "accepted", "resolved"]},
         "disposition": {"enum": ["resolved", "clarification_required"]},
@@ -63,7 +63,7 @@
       "type": "object", "additionalProperties": false, "required": ["kind", "request", "in_target_terms"],
       "properties": {
         "kind": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
-        "request": {"type": "string"},
+        "request": {"type": "string", "minLength": 1},
         "in_target_terms": {
           "type": "object", "additionalProperties": false, "minProperties": 1,
           "properties": {
@@ -105,9 +105,9 @@
         "engine": {
           "type": "object", "additionalProperties": false, "required": ["name", "repository", "revision", "description_status"],
           "properties": {
-            "name": {"type": "string"},
-            "repository": {"type": "string"},
-            "revision": {"type": "string"},
+            "name": {"type": "string", "minLength": 1},
+            "repository": {"type": "string", "minLength": 1},
+            "revision": {"type": "string", "minLength": 4},
             "stock_revision": {"type": "string", "minLength": 4},
             "description_status": {"type": "string"},
             "local_workspace": {
@@ -199,14 +199,14 @@
         "machine": {
           "type": "object", "additionalProperties": false, "required": ["name", "hardware", "environment", "platform"],
           "properties": {
-            "name": {"type": "string"},
+            "name": {"type": "string", "minLength": 1},
             "physical_target": {"type": "string", "minLength": 1},
             "hardware": {"type": "string"},
             "environment": {"type": "string"},
             "platform": {
               "type": "object", "additionalProperties": false,
               "properties": {
-                "arch": {"type": "string"},
+                "arch": {"type": "string", "minLength": 1},
                 "cpu_count": {"type": "integer", "minimum": 1},
                 "gpu": {"type": "string"},
                 "gpu_count": {"type": "integer", "minimum": 1},
@@ -353,8 +353,8 @@
           "items": {
             "type": "object", "additionalProperties": false, "required": ["node_type", "role", "meaning"],
             "properties": {
-              "node_type": {"type": "string"},
-              "role": {"enum": ["changed", "relied_on", "acted_through"]},
+              "node_type": {"type": "string", "minLength": 1},
+              "role": {"type": "string", "minLength": 1, "enum": ["changed", "relied_on", "acted_through"]},
               "meaning": {"type": "string", "minLength": 8},
               "why": {"type": "string"},
               "optional": {"type": "boolean"},
@@ -413,7 +413,7 @@
           "items": {
             "type": "object", "additionalProperties": false, "required": ["id", "is", "settings"],
             "properties": {
-              "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+              "id": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
               "role": {"enum": ["stock", "candidate", "parent", "cross_quant_reference"]},
               "from": {"type": "string", "minLength": 1},
               "pack": {"type": "string", "minLength": 1},
@@ -441,8 +441,8 @@
           "additionalProperties": {
             "type": "object", "additionalProperties": false, "required": ["quantity", "kind", "polarity"],
             "properties": {
-              "quantity": {"type": "string"},
-              "kind": {"type": "string"},
+              "quantity": {"type": "string", "minLength": 1},
+              "kind": {"type": "string", "minLength": 1},
               "status": {"type": "string"},
               "polarity": {"enum": ["lower_is_better", "higher_is_better", "none"]},
               "definition": {
@@ -498,6 +498,10 @@
         "allowed_effects": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "budget": {
           "type": "object",
+          "properties": {
+            "max_turns": {"type": "integer", "minimum": 1},
+            "wall_clock_s": {"type": "number", "minimum": 1}
+          },
           "additionalProperties": {"type": ["integer", "number", "string"]}
         },
         "operational_notes": {"type": "array", "items": {"type": "string"}, "minItems": 1},

@@ -1033,18 +1033,52 @@ def main():
         for o in obligations
         if (o.get('deliverable') or {}).get('kind') == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild'
     }
+    ev_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'evidence'}
+    avail_obligations = {
+        'source_change': sorted(src_ids),
+        'build': sorted(bld_ids),
+        'evidence': sorted(ev_ids),
+    }
+    delivery_mode = 'source_only' if source_only else 'built'
     for o in obligations:
         dk = (o.get('deliverable') or {}).get('kind')
         if dk not in ('build', 'evidence'):
             continue
         anc = reachable_obs(o['id'])
         if dk == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild' and src_ids and not (anc & src_ids):
-            bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'build obligation must depend on source_change {sorted(src_ids)}')
+            bad(
+                'DEPENDENCY',
+                f'/obligations/{o["id"]}/depends_on',
+                f'build obligation must depend on source_change {sorted(src_ids)}',
+                delivery_mode=delivery_mode,
+                missing_ancestor_class='source_change',
+                obligation_id=o['id'],
+                available_obligations=avail_obligations,
+                existing_build_ids=sorted(bld_ids),
+            )
         if dk == 'evidence' and o['id'] not in bad_part_of:
             if bld_ids and not (anc & bld_ids):
-                bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on build {sorted(bld_ids)}')
+                bad(
+                    'DEPENDENCY',
+                    f'/obligations/{o["id"]}/depends_on',
+                    f'evidence obligation must depend on build {sorted(bld_ids)}',
+                    delivery_mode=delivery_mode,
+                    missing_ancestor_class='build',
+                    obligation_id=o['id'],
+                    available_obligations=avail_obligations,
+                    existing_build_ids=sorted(bld_ids),
+                )
             elif not bld_ids and source_only and src_ids and not (anc & src_ids):
-                bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode')
+                bad(
+                    'DEPENDENCY',
+                    f'/obligations/{o["id"]}/depends_on',
+                    f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode',
+                    delivery_mode=delivery_mode,
+                    missing_ancestor_class='source_change',
+                    obligation_id=o['id'],
+                    available_obligations=avail_obligations,
+                    existing_build_ids=sorted(bld_ids),
+                )
 
     # --- KIND ---
     aimed_ids = list(terms['requirements']) if terms.get('requirements') else ([terms['aims_at']] if terms.get('aims_at') else [])

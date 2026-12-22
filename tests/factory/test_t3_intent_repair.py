@@ -152,13 +152,20 @@ def test_root_level_stays_rejected_with_schema_derived_placement_guidance(tmp_pa
     assert "scope.parts[]" in r2_guidance
     assert "relied_on" in r2_guidance
 
-    # Round 2 succeeds with unrelated obligations unchanged.
+    # Round 2 succeeds with unrelated obligations unchanged (matches normalized fixture and round 1).
     base_dec = _load_bluezone_decision(status["request_id"])
+    _, expected_dec, _, err = intent_compiler.parse_decision_reply(
+        req.dump_yaml(base_dec), inventory_matches_pinned=True
+    )
+    assert err is None and expected_dec is not None
     r2_dec = yaml.safe_load((run_dir / "decision.yaml").read_text(encoding="utf-8"))
     assert "stays" not in r2_dec
-    assert r2_dec["obligations"] == base_dec["obligations"]
-    doc = yaml.safe_load((run_dir / "contract.yaml").read_text(encoding="utf-8"))
-    assert ai_planner.admit_contract(doc, expected_contract_digest=status["contract_sha256"])["admitted"] is True
+    assert r2_dec["obligations"] == expected_dec["obligations"]
+    assert r2_dec["obligations"] == r1_dec["obligations"]
+    raw = (run_dir / "contract.yaml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    adm = ai_planner.admit_contract(doc, raw_contract_yaml=raw, expected_contract_digest=status["contract_sha256"])
+    assert adm["admitted"] is True, adm
 
 
 @pytest.mark.parametrize("session_capable", [False, True], ids=["full-retry", "delta-retry"])

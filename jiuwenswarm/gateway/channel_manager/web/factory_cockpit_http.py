@@ -56,7 +56,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
 
 PREFIX = '/api/factory/cockpit'
 FRESH_BLUEZONE_ROUTE = PREFIX + '/continuous-runs/fresh-bluezone'
-ATTACHMENTS_MAX_BYTES = attachments.TOTAL_LIMIT * 6 + 1024 * 1024
+ATTACHMENTS_MAX_BYTES = 4 * ((attachments.TOTAL_LIMIT + 2) // 3) + 1024 * 1024
 
 
 def _check_fresh_operator(request: Request):
@@ -78,9 +78,24 @@ def _check_fresh_operator(request: Request):
 
 
 async def _read_optional_json(request: Request, *, max_bytes: int = MAX_BODY) -> dict[str, Any]:
-    raw = await request.body()
-    if len(raw) > max_bytes:
-        raise HTTPException(413, 'Request body is too large')
+    raw_cl = request.headers.get('content-length')
+    if raw_cl is not None:
+        try:
+            declared = int(raw_cl.strip())
+        except ValueError:
+            raise HTTPException(400, 'Invalid Content-Length header') from None
+        if declared < 0:
+            raise HTTPException(400, 'Invalid Content-Length header')
+        if declared > max_bytes:
+            raise HTTPException(413, 'Request body is too large')
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(chunks) + len(chunk) > max_bytes:
+            raise HTTPException(413, 'Request body is too large')
+        chunks.extend(chunk)
+    raw = bytes(chunks)
     if not raw.strip():
         return {}
     try:
@@ -849,6 +864,9 @@ def attach_cockpit_routes(
     @app.post(PREFIX + '/attachments')
     async def cockpit_attachments_upload(request: Request):
         check_origin(request)
+        ctype = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+        if ctype.startswith('multipart/'):
+            raise HTTPException(415, 'Multipart uploads are not supported; send bounded JSON payload')
         payload = await _read_optional_json(request, max_bytes=ATTACHMENTS_MAX_BYTES)
         return await call(resolved_service.upload_attachments, payload)
 

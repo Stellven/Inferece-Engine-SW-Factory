@@ -369,3 +369,143 @@ def test_hyphenated_finding_tags_match_and_survive_error_compaction():
     assert "[TASK-INPUT-SCHEMA]" in compacted
     assert "stays" in compacted
     assert len(compacted) <= 900
+
+
+# ---------------------------------------------------------------------------
+# Wave 3.5 (T8) negative controls: M2 (malformed decision repair) & H2 (pinned route)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "bad_round1",
+    [
+        "schema: intent.decision/1\nobjective:\n  kind: improve\n  in_target_terms:\n    aims_at: [bad]\nobligations: oops\n",
+        "schema: intent.decision/1\narms: 123\nobligations:\n  - id: O1\n    from: oops\n    deliverable:\n      verifies: 123\n",
+        "schema: intent.decision/1\nscope: []\nnot_observed: 99\nobligations: 42\n",
+        "schema: intent.decision/1\nobligations: [unclosed\n",
+    ],
+    ids=["obligations-str", "arms-int-bad-ob", "scope-list-obs-int", "syntax-error"],
+)
+@pytest.mark.parametrize("session_capable", [False, True], ids=["full-retry", "delta-retry"])
+def test_m2_malformed_decision_does_not_crash_repair_loop(
+    tmp_path: Path, bad_round1: str, session_capable: bool,
+):
+    run_dir = tmp_path / "m2-repair"
+
+    def build_reply(round_no: int) -> str:
+        if round_no == 1:
+            return bad_round1
+        meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+        return req.dump_yaml(_load_bluezone_decision(meta["request_id"]))
+
+    invoke, prompts = _make_invoke(build_reply, session_capable=session_capable)
+    status = asyncio.run(
+        intent_compiler.compile_intent(
+            _bluezone_input(),
+            run_dir,
+            target="bluezone-sm89",
+            ontology_dir=ONTO_ROOT,
+            delivery_mode="source_only",
+            delivery_count=1,
+            invoke=invoke,
+            rounds=2,
+        )
+    )
+    assert status["state"] == "succeeded", status
+    assert status["round"] == 2
+    assert len(prompts) == 2
+
+
+def test_m2_retry_inventory_handles_malformed_subtrees_directly():
+    inventory = intent_compiler._build_retry_preservation_inventory(
+        decision_doc={
+            "objective": {"kind": "improve", "in_target_terms": {"aims_at": ["not-str"], "requirements": "bad"}},
+            "obligations": "oops",
+            "arms": 123,
+            "scope": [],
+            "not_observed": 99,
+        },
+        ground_doc={"target": {"requirements": [{"id": "c-ttft", "kind": "bound"}]}},
+        checks_doc={"kinds": {"improve": {"owes": "bad"}}},
+        findings=[{"tag": "DECISION-SHAPE", "path": "/", "message": "malformed"}],
+    )
+    assert "c-ttft" in inventory
+    assert "DECISION-SHAPE" in inventory
+
+    inventory_bad_ob = intent_compiler._build_retry_preservation_inventory(
+        decision_doc={
+            "objective": {"kind": "improve", "in_target_terms": {"aims_at": "c-ttft"}},
+            "obligations": [{"id": "O1", "from": "oops", "deliverable": {"verifies": 123}}],
+            "arms": {"list": "bad"},
+            "scope": {"parts": "bad"},
+            "not_observed": [{"requirement": 123}],
+        },
+        ground_doc={"target": {"requirements": [{"id": "c-ttft", "kind": "bound"}]}},
+        checks_doc={"kinds": {"improve": {"owes": [{"item": "AIM"}]}}},
+        findings=[],
+    )
+    assert "O1" in inventory_bad_ob
+
+
+def test_h2_intent_compiler_fails_closed_on_pinned_provider_and_agy_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    for key in (
+        "FACTORY_PINNED_PROVIDER",
+        "FACTORY_AGENT_OPENAI_BASE_URL",
+        "FACTORY_PLANNER_MODEL",
+        "FACTORY_INTENT_MODEL",
+        "FACTORY_AGENT_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1. Explicit FACTORY_PINNED_PROVIDER=agy without endpoint must fail closed (never Codex).
+    monkeypatch.setenv("FACTORY_PINNED_PROVIDER", "agy")
+    with pytest.raises(ValueError, match="pinned|agy|FACTORY_AGENT_OPENAI_BASE_URL"):
+        intent_compiler.default_model_invoke()
+
+    # 2. Explicit agy/ model prefix without endpoint must fail closed (never Codex).
+    monkeypatch.delenv("FACTORY_PINNED_PROVIDER", raising=False)
+    monkeypatch.setenv("FACTORY_PLANNER_MODEL", "agy/gemini-4")
+    with pytest.raises(ValueError, match="agy|FACTORY_AGENT_OPENAI_BASE_URL"):
+        intent_compiler.default_model_invoke()
+
+    # 3. Contradictory FACTORY_PINNED_PROVIDER=codex + FACTORY_PLANNER_MODEL=agy/gemini-4 fails closed.
+    monkeypatch.setenv("FACTORY_PINNED_PROVIDER", "codex")
+    monkeypatch.setenv("FACTORY_AGENT_OPENAI_BASE_URL", "http://127.0.0.1:19207/v1")
+    with pytest.raises(ValueError, match="conflict|contradict|agy|codex"):
+        intent_compiler.default_model_invoke()
+
+    # 4. Explicit FACTORY_INTENT_MODEL=agy/gemini-4 must not silently delegate to different FACTORY_PLANNER_MODEL.
+    monkeypatch.delenv("FACTORY_PINNED_PROVIDER", raising=False)
+    monkeypatch.setenv("FACTORY_INTENT_MODEL", "agy/gemini-4")
+    monkeypatch.setenv("FACTORY_PLANNER_MODEL", "gpt-5")
+    with pytest.raises(ValueError, match="FACTORY_INTENT_MODEL|FACTORY_PLANNER_MODEL|agy"):
+        intent_compiler.default_model_invoke()
+
+    # 5. compile_intent(invoke=None) with FACTORY_PINNED_PROVIDER=agy fails cleanly and never calls codex_invoke.
+    monkeypatch.delenv("FACTORY_INTENT_MODEL", raising=False)
+    monkeypatch.delenv("FACTORY_PLANNER_MODEL", raising=False)
+    monkeypatch.delenv("FACTORY_AGENT_OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("FACTORY_PINNED_PROVIDER", "agy")
+    codex_called = False
+
+    async def _forbidden_codex(*_a, **_kw):
+        nonlocal codex_called
+        codex_called = True
+        raise AssertionError("codex_invoke must not be called when FACTORY_PINNED_PROVIDER=agy")
+
+    monkeypatch.setattr(ai_planner, "codex_invoke", _forbidden_codex)
+    status = asyncio.run(
+        intent_compiler.compile_intent(
+            _bluezone_input(),
+            tmp_path / "h2-pinned",
+            target="bluezone-sm89",
+            ontology_dir=ONTO_ROOT,
+            delivery_mode="source_only",
+            delivery_count=1,
+            invoke=None,
+            rounds=1,
+        )
+    )
+    assert status["state"] == "failed", status
+    assert codex_called is False

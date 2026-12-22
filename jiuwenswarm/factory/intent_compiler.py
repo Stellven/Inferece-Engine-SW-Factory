@@ -1388,7 +1388,7 @@ def _safe_load_decision_doc(previous_yaml: str | None, decision_doc: dict[str, A
         return None
     try:
         loaded = _load_decision_yaml(_quote_yaml11_arms(_reply_body(previous_yaml)))
-    except (yaml.YAMLError, ValueError):
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError, IndexError):
         return None
     return loaded if isinstance(loaded, dict) else None
 
@@ -1405,19 +1405,26 @@ def _build_retry_preservation_inventory(
     """Build a compact, deterministic inventory of required items, target requirements, existing bindings, and findings."""
     sections: list[str] = []
     obj = decision_doc.get('objective') if isinstance(decision_doc, dict) and isinstance(decision_doc.get('objective'), dict) else {}
-    kind = str(obj.get('kind') or '').strip()
+    raw_kind = obj.get('kind')
+    kind = str(raw_kind).strip() if isinstance(raw_kind, str) else ''
     terms = obj.get('in_target_terms') if isinstance(obj.get('in_target_terms'), dict) else {}
     optional = bool(terms.get('optional'))
     delivery_mode = _effective_delivery_mode(decision_doc, ground_doc, errors_text)
-    obs = [o for o in (decision_doc.get('obligations') or []) if isinstance(o, dict)] if isinstance(decision_doc, dict) else []
+    raw_obs = decision_doc.get('obligations') if isinstance(decision_doc, dict) else None
+    obs = [o for o in raw_obs if isinstance(o, dict)] if isinstance(raw_obs, list) else []
 
-    if kind and isinstance(checks_doc, dict) and isinstance((checks_doc.get('kinds') or {}).get(kind), dict):
-        owes = checks_doc['kinds'][kind].get('owes') or []
-        aimed_ids = (
-            list(terms['requirements'])
-            if isinstance(terms.get('requirements'), list) and terms.get('requirements')
-            else ([str(terms['aims_at'])] if terms.get('aims_at') else [])
-        )
+    raw_kinds = checks_doc.get('kinds') if isinstance(checks_doc, dict) else None
+    raw_kind_cfg = raw_kinds.get(kind) if kind and isinstance(raw_kinds, dict) else None
+    if isinstance(raw_kind_cfg, dict):
+        raw_owes = raw_kind_cfg.get('owes')
+        owes = raw_owes if isinstance(raw_owes, list) else []
+        raw_reqs_terms = terms.get('requirements')
+        if isinstance(raw_reqs_terms, list) and raw_reqs_terms:
+            aimed_ids = [r.strip() for r in raw_reqs_terms if isinstance(r, str) and r.strip()]
+        elif isinstance(terms.get('aims_at'), str) and terms['aims_at'].strip():
+            aimed_ids = [terms['aims_at'].strip()]
+        else:
+            aimed_ids = []
         by_item: dict[str, list[dict[str, Any]]] = {}
         for o in obs:
             src = o.get('from') if isinstance(o.get('from'), dict) else {}
@@ -1470,23 +1477,35 @@ def _build_retry_preservation_inventory(
             ref_fn = None
         cov_by_req: dict[str, list[str]] = {rid: [] for rid in reqs_by_id}
         for o in obs:
-            oid = str(o.get('id') or '').strip()
+            oid = str(o.get('id') or '').strip() if isinstance(o.get('id'), str) else ''
             if not oid:
                 continue
-            if ref_fn is not None:
-                matched = ref_fn(o, reqs_by_id)
-            else:
-                src = o.get('from') if isinstance(o.get('from'), dict) else {}
-                deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+            raw_verifies = deliv.get('verifies')
+            verifies = [v for v in raw_verifies if isinstance(v, str)] if isinstance(raw_verifies, list) else []
+            matched: set[str] | None = None
+            if ref_fn is not None and (o.get('from') is None or isinstance(o.get('from'), dict)) and (
+                o.get('deliverable') is None or isinstance(o.get('deliverable'), dict)
+            ) and (raw_verifies is None or isinstance(raw_verifies, list)):
+                try:
+                    raw_matched = ref_fn(o, reqs_by_id)
+                    if isinstance(raw_matched, (set, list, tuple)):
+                        matched = {rid for rid in raw_matched if isinstance(rid, str) and rid in reqs_by_id}
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    matched = None
+            if matched is None:
+                req_val = src.get('requirement')
                 matched = {
-                    rid for rid in [src.get('requirement'), *(deliv.get('verifies') or [])]
+                    rid for rid in [req_val, *verifies]
                     if isinstance(rid, str) and rid in reqs_by_id
                 }
             for rid in matched:
                 cov_by_req[rid].append(oid)
+        raw_not_obs = decision_doc.get('not_observed') if isinstance(decision_doc, dict) else None
         not_obs = {
-            str(x['requirement'])
-            for x in (decision_doc.get('not_observed') or [] if isinstance(decision_doc, dict) else [])
+            x['requirement']
+            for x in (raw_not_obs if isinstance(raw_not_obs, list) else [])
             if isinstance(x, dict) and isinstance(x.get('requirement'), str)
         }
         flagged_uncovered = {
@@ -1996,6 +2015,119 @@ def _format_previous_yaml(prev_yaml: str, errors_text: str, limit: int = MAX_FEE
     return _clip_lines_head_tail(text, limit)
 
 
+def _strip_doc_excerpts_from_ground_yaml(ground_yaml_text: str) -> str:
+    """Keep grounded document logical metadata while stripping raw inline text/previews from persisted prompts."""
+    if not ground_yaml_text or not ground_yaml_text.strip():
+        return ground_yaml_text
+    try:
+        data = yaml.safe_load(ground_yaml_text)
+    except (yaml.YAMLError, ValueError):
+        return ground_yaml_text
+    if not isinstance(data, dict):
+        return ground_yaml_text
+    user_res = data.get('user_resources')
+    docs = user_res.get('documents') if isinstance(user_res, dict) else None
+    if not isinstance(docs, list):
+        return ground_yaml_text
+    changed = False
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        removed = False
+        for key in ('text', 'preview'):
+            if key in doc:
+                doc.pop(key, None)
+                removed = True
+        if removed:
+            doc.setdefault('excerpt_omitted', 'use read_doc tool to inspect document text')
+            changed = True
+    if not changed:
+        return ground_yaml_text
+    return yaml.safe_dump(data, sort_keys=False, default_flow_style=None, width=100000, allow_unicode=True)
+
+
+_STRUCTURAL_COMMA_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]*: ')
+
+
+def _strip_flow_comma_spaces(text: str) -> str:
+    """Drop space after commas strictly at YAML flow structural boundaries (never inside prose)."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ',' and i + 1 < n and text[i + 1] == ' ':
+            j = i + 1
+            while j < n and text[j] == ' ':
+                j += 1
+            prev_ch = text[i - 1] if i > 0 else ''
+            next_ch = text[j] if j < n else ''
+            if (
+                prev_ch in '}]"\''
+                and (next_ch in '{["\'' or next_ch.isalnum() or next_ch in '_-')
+            ) or next_ch in '{["\'' or _STRUCTURAL_COMMA_KEY_RE.match(text[j:j + 80]):
+                out.append(',')
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _compact_yaml_lossless(yaml_text: str) -> str:
+    """Losslessly compact YAML text into flow style without dropping any key or value."""
+    if not yaml_text or not yaml_text.strip():
+        return yaml_text
+    try:
+        docs = [d for d in yaml.safe_load_all(yaml_text) if d is not None]
+        if not docs:
+            return yaml_text
+        compacted_docs = [
+            _strip_flow_comma_spaces(
+                yaml.safe_dump(d, sort_keys=False, default_flow_style=True, width=100000, allow_unicode=True).strip()
+            )
+            for d in docs
+        ]
+        result = '\n---\n'.join(compacted_docs)
+        if [d for d in yaml.safe_load_all(result) if d is not None] == docs:
+            return result
+    except (yaml.YAMLError, ValueError):
+        return yaml_text
+    return yaml_text
+
+
 def build_prompt(
     ground_yaml_text: str,
     inspected_types_yaml: str,
@@ -2015,9 +2147,10 @@ def build_prompt(
     if include_static_refs:
         if compact_static_refs:
             refs = intent_prompt.load_reference_bundle(onto, chunked_docs=chunked_docs)
+            compact_checks = _compact_yaml_lossless(refs['checks'].strip())
             parts.extend([
                 refs['skill'].strip(),
-                f'{intent_prompt._HEADER_CHECKS}\n```yaml\n{refs["checks"].strip()}\n```',
+                f'{intent_prompt._HEADER_CHECKS}\n```yaml\n{compact_checks}\n```',
                 f'{intent_prompt._HEADER_DECISION_SCHEMA}\n```json\n{refs["decision_schema"].strip()}\n```',
             ])
         else:
@@ -2039,6 +2172,10 @@ def build_prompt(
         if isinstance(loaded_ground, dict):
             eff_ground_doc = loaded_ground
     ground_projected = intent_prompt.project_ground_headless(ground_yaml_text, inspected_types_yaml)
+    types_projected = inspected_types_yaml.strip()
+    if compact_static_refs:
+        ground_projected = _compact_yaml_lossless(ground_projected)
+        types_projected = _compact_yaml_lossless(types_projected)
     parts.append('## Grounding Packet (ground.yaml)\n```yaml\n' + ground_projected.strip() + '\n```')
     constraints_block = (
         render_ground_constraints(eff_ground_doc, checks_doc, compact=compact_static_refs)
@@ -2048,7 +2185,7 @@ def build_prompt(
         parts.append(constraints_block)
     parts.append(
         '## Verbatim Candidate Node Type Definitions (`intent_compile.py type`)\n```yaml\n'
-        + inspected_types_yaml.strip() + '\n```'
+        + types_projected + '\n```'
     )
     if chunked_docs:
         base = ontology_root(onto)
@@ -2805,10 +2942,40 @@ def materialize_preset(
 
 def default_model_invoke():
     """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
-    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``ai_planner.codex_invoke``."""
+    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning).
+
+    Fail closed instead of falling back to Codex or mismatched Planner settings whenever
+    ``FACTORY_PINNED_PROVIDER``, ``FACTORY_INTENT_MODEL``, or an explicit ``agy/`` model route is set.
+    """
+    pinned = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
+    planner_model = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
+    intent_model = (os.environ.get('FACTORY_INTENT_MODEL') or '').strip()
+    agent_model = (os.environ.get('FACTORY_AGENT_MODEL') or '').strip()
+    has_agy_model = any(
+        val.lower().startswith('agy/') for val in (planner_model, intent_model, agent_model)
+    )
+    if pinned and pinned != 'agy' and has_agy_model:
+        raise ValueError(
+            f'Conflicting pinned route: FACTORY_PINNED_PROVIDER={pinned!r} contradicts an explicit agy/ model pin.'
+        )
+    if intent_model and planner_model and intent_model != planner_model:
+        raise ValueError(
+            f'Conflicting model config: FACTORY_INTENT_MODEL={intent_model!r} does not match '
+            f'FACTORY_PLANNER_MODEL={planner_model!r}; refusing silent delegation to Planner config.'
+        )
+    if pinned == 'agy' and planner_model and '/' in planner_model and not planner_model.lower().startswith('agy/'):
+        raise ValueError(
+            f'Conflicting pinned route: FACTORY_PINNED_PROVIDER=agy contradicts FACTORY_PLANNER_MODEL={planner_model!r}.'
+        )
+    must_fail_closed = bool(pinned or has_agy_model or intent_model)
     try:
         return ai_planner.default_model_invoke()
-    except ValueError:
+    except ValueError as exc:
+        if must_fail_closed:
+            label = f'FACTORY_PINNED_PROVIDER={pinned!r}' if pinned else 'explicit agy/ or FACTORY_INTENT_MODEL route'
+            raise ValueError(
+                f'Refusing fallback to Codex for {label}: {exc}'
+            ) from exc
         return ai_planner.codex_invoke
 
 
@@ -4591,17 +4758,8 @@ async def compile_intent(
             record['resource_notes'] = notes
             _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True), evicted_tool_summaries)
         chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
-        if chunked_docs and rounds > 0:
-            pre_reads = await _run_in_thread(
-                _hydrate_small_chunked_docs, run.directory, onto, scrub=run.scrub, cancel_event=cancel_event,
-            )
-            for call, output in pre_reads:
-                record['tool_calls'].append(call)
-                run.emit('intent.doc_read', task_id=request_id, round=0, call=call)
-                if call.get('ok'):
-                    note_body = output.strip() or str(call.get('output_preview') or '')
-                    _append_tool_context(tool_context, f"## Pre-read Tier-1 document — {call['args_summary']}\n{note_body}", evicted_tool_summaries)
-            run.save_record(record)
+        # H8: Do not auto-inject raw document excerpts into persisted prompts before explicit read_doc tool calls.
+        prompt_ground_text = _strip_doc_excerpts_from_ground_yaml(ground_text)
         raw_menu = ground_doc.get('node_types_menu')
         menu = {
             entry['id'] for entry in (raw_menu if isinstance(raw_menu, list) else [])
@@ -4615,7 +4773,16 @@ async def compile_intent(
             loaded_checks = yaml.safe_load(checks_path.read_text(encoding='utf-8'))
             if isinstance(loaded_checks, dict):
                 checks_doc = loaded_checks
-            invoke = invoke or default_model_invoke()
+            if invoke is None:
+                try:
+                    invoke = default_model_invoke()
+                except ValueError as exc:
+                    telemetry = tracker.summary()
+                    err = run.scrub(str(exc))
+                    record['outcome'] = 'failed'
+                    record['telemetry'] = telemetry
+                    run.save_record(record)
+                    return run.fail(err, phase='routing', task_id=request_id, outcome='failed', telemetry=telemetry)
         session_capable = rounds > 0 and intent_prompt.invoke_supports_session(invoke)
         # Distinct per-compile session ID so sequential or concurrent runs on identically named dirs never collide.
         session_id = f'ic-{uuid.uuid4().hex}'
@@ -4657,7 +4824,7 @@ async def compile_intent(
                             )
                         else:
                             prompt = build_prompt(
-                                ground_text,
+                                prompt_ground_text,
                                 inspected_yaml,
                                 onto=onto,
                                 feedback=feedback,

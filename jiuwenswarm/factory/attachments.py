@@ -112,12 +112,14 @@ def parse_uploads(
     groups: tuple[str, ...] | None = None,
     reject_reserved_ids: frozenset[str] = frozenset(),
     forbid_host_paths_in_note: bool = False,
+    max_count: int | None = None,
 ) -> list[Upload]:
     if not isinstance(payload, dict):
         raise AttachmentError('Expected JSON object')
     uploads: list[Upload] = []
     ids: set[str] = set()
     total = 0
+    total_count = 0
     selected = groups if groups is not None else tuple(UPLOAD_TYPES.keys())
     for group in selected:
         kind, extensions = UPLOAD_TYPES[group]
@@ -126,6 +128,9 @@ def parse_uploads(
             items = []
         if not isinstance(items, list):
             raise AttachmentError(f'Expected a list of {group}')
+        total_count += len(items)
+        if max_count is not None and total_count > max_count:
+            raise AttachmentError(f'Too many attachments (maximum {max_count})')
         names: set[str] = set()
         for item in items:
             name = item.get('filename') if isinstance(item, dict) else None
@@ -172,6 +177,14 @@ def parse_uploads(
                 raise AttachmentError('Expected string file content')
             if len(content) > (4 * ((FILE_LIMIT + 2) // 3) if encoded else FILE_LIMIT):
                 raise AttachmentError('File exceeds 10 MiB')
+            remaining = TOTAL_LIMIT - total
+            if encoded:
+                pad = 2 if content.endswith('==') else (1 if content.endswith('=') else 0)
+                est_bytes = max(0, (len(content) // 4) * 3 - pad)
+                if est_bytes > remaining:
+                    raise AttachmentError('Upload exceeds file or total size limit')
+            elif len(content) > remaining:
+                raise AttachmentError('Upload exceeds file or total size limit')
             try:
                 data = base64.b64decode(content, validate=True) if encoded else content.encode('utf-8')
             except ValueError:
@@ -244,18 +257,36 @@ def _verify_file_bytes(
     expected_sha256: str,
     expected_size: int,
     label: str,
+    require_private_inode: bool = False,
 ) -> bytes:
-    if is_link(raw_path):
+    if is_link(expected_parent) or is_link(raw_path):
         raise AttachmentError(f'{label} must not be a symlink or junction')
-    if not raw_path.exists():
-        raise AttachmentError(f'{label} is missing')
     resolved_parent = expected_parent.resolve()
     resolved = raw_path.resolve()
     if resolved.parent != resolved_parent or not resolved.is_relative_to(resolved_parent):
         raise AttachmentError(f'{label} escapes expected directory')
-    if not resolved.is_file():
-        raise AttachmentError(f'{label} is not a regular file')
-    data = resolved.read_bytes()
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(raw_path, flags)
+    except FileNotFoundError:
+        raise AttachmentError(f'{label} is missing') from None
+    except OSError as exc:
+        raise AttachmentError(f'{label} could not be opened safely ({type(exc).__name__})') from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AttachmentError(f'{label} is not a regular file')
+        reparse = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if reparse and (getattr(st, 'st_file_attributes', 0) & reparse):
+            raise AttachmentError(f'{label} must not be a symlink or junction')
+        if require_private_inode and st.st_nlink != 1:
+            raise AttachmentError(f'{label} must have a private inode (hard links prohibited)')
+        if st.st_size != expected_size:
+            raise AttachmentError(f'{label} failed digest or size integrity verification')
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            data = f.read(expected_size + 1)
+    finally:
+        os.close(fd)
     actual_sha = hashlib.sha256(data).hexdigest()
     if len(data) != expected_size or actual_sha != expected_sha256:
         raise AttachmentError(f'{label} failed digest or size integrity verification')
@@ -269,15 +300,47 @@ def _set_readonly(path: Path) -> None:
         os.chmod(path, stat.S_IREAD)
 
 
-def _write_immutable_file(dest: Path, parent: Path, data: bytes, expected_sha256: str, label: str) -> None:
-    if is_link(dest):
+def _write_immutable_file(
+    dest: Path,
+    parent: Path,
+    data: bytes,
+    expected_sha256: str,
+    label: str,
+    *,
+    require_private_inode: bool = False,
+) -> None:
+    if is_link(parent) or is_link(dest):
         raise AttachmentError(f'{label} must not be a symlink or junction')
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
     try:
-        with dest.open('xb') as f:
-            f.write(data)
-        _set_readonly(dest)
+        fd = os.open(dest, flags, 0o444)
     except FileExistsError:
-        _verify_file_bytes(dest, parent, expected_sha256=expected_sha256, expected_size=len(data), label=label)
+        _verify_file_bytes(
+            dest,
+            parent,
+            expected_sha256=expected_sha256,
+            expected_size=len(data),
+            label=label,
+            require_private_inode=require_private_inode,
+        )
+        return
+    try:
+        with os.fdopen(fd, 'wb', closefd=False) as f:
+            f.write(data)
+            f.flush()
+        if hasattr(os, 'fchmod'):
+            os.fchmod(fd, 0o444)
+    except Exception:
+        os.close(fd)
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+        if not hasattr(os, 'fchmod'):
+            _set_readonly(dest)
 
 
 def _blob_dir(wave_root: Path) -> tuple[Path, Path]:
@@ -294,11 +357,10 @@ def stage_campaign_attachments(wave_root: Path, payload: dict[str, Any]) -> list
         groups=('docs',),
         reject_reserved_ids=RESERVED_CAMPAIGN_DOC_IDS,
         forbid_host_paths_in_note=True,
+        max_count=MAX_MANIFEST_ENTRIES,
     )
     if not uploads:
         raise AttachmentError('Provide at least one document in docs')
-    if len(uploads) > MAX_MANIFEST_ENTRIES:
-        raise AttachmentError(f'Too many attachments (maximum {MAX_MANIFEST_ENTRIES})')
 
     _, bdir = _blob_dir(Path(wave_root))
     descriptors: list[dict[str, Any]] = []
@@ -308,19 +370,20 @@ def stage_campaign_attachments(wave_root: Path, payload: dict[str, Any]) -> list
         sha = hashlib.sha256(canon).hexdigest()
         size_bytes = len(canon)
         blob_path = bdir / f'{sha}.{fmt}'
-        _write_immutable_file(blob_path, bdir, canon, sha, f'Staged blob {sha[:12]}.{fmt}')
+        _write_immutable_file(
+            blob_path, bdir, canon, sha, f'Staged blob {sha[:12]}.{fmt}', require_private_inode=True,
+        )
         entry: dict[str, Any] = {
             'id': upload.spec['id'],
             'role': upload.spec['role'],
             'format': fmt,
             'sha256': sha,
             'size_bytes': size_bytes,
-            'filename': upload.filename,
         }
         if 'note' in upload.spec:
             entry['note'] = upload.spec['note']
         descriptors.append(entry)
-    return descriptors
+    return validate_manifest(descriptors)
 
 
 def validate_manifest(raw_attachments: Any) -> list[dict[str, Any]]:
@@ -427,22 +490,17 @@ def materialize_campaign_attachments(
             expected_sha256=sha,
             expected_size=size_bytes,
             label=f'Staged attachment blob for {did}',
+            require_private_inode=True,
         )
         dest_path = dest_dir / f'{did}.{fmt}'
-        if dest_path.exists() or is_link(dest_path):
-            _verify_file_bytes(
-                dest_path,
-                dest_dir,
-                expected_sha256=sha,
-                expected_size=size_bytes,
-                label=f'Campaign attachment {did}',
-            )
-            continue
-        try:
-            os.link(blob_path, dest_path)
-            _set_readonly(dest_path)
-        except OSError:
-            _write_immutable_file(dest_path, dest_dir, blob_bytes, sha, f'Campaign attachment {did}')
+        _write_immutable_file(
+            dest_path,
+            dest_dir,
+            blob_bytes,
+            sha,
+            f'Campaign attachment {did}',
+            require_private_inode=True,
+        )
     return clean
 
 
@@ -466,6 +524,7 @@ def resolve_campaign_attachment_files(
             expected_sha256=sha,
             expected_size=size_bytes,
             label=f'Campaign attachment {did}',
+            require_private_inode=True,
         )
         resolved_rows.append({
             'entry': entry,

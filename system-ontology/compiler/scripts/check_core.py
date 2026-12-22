@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -48,10 +49,88 @@ from grounding_checks import (  # noqa: E402
     obligation_compares_baseline,
     obligation_referenced_reqs,
     parent_winner_error,
+    quote_anchored_in_text,
     rev_matches,
     stock_evidence_description,
 )
-from repo_policy import is_scp_repository, is_valid_repository, strip_git_suffix  # noqa: E402
+from repo_policy import RES_ID_RE, is_scp_repository, is_valid_repository, strip_git_suffix  # noqa: E402
+
+_SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _is_link(path):
+    is_junc = getattr(os.path, 'isjunction', None)
+    return path.is_symlink() or bool(is_junc and is_junc(path))
+
+
+def _file_doc_sha256(path, doc_format):
+    raw = path.read_bytes()
+    if doc_format != 'pdf':
+        raw = raw.replace(b'\r\n', b'\n')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _load_cited_doc(work_dir, doc_id):
+    """Load strictly ONE grounded document by ``doc_id`` with symlink/traversal and doc_id guards.
+
+    Never globs or searches across other extracted documents.
+    Returns ``(doc_dict_or_none, error_path_suffix, error_message)``.
+    """
+    if not isinstance(doc_id, str) or not RES_ID_RE.match(doc_id):
+        return None, '/from/doc/doc_id', f'invalid document id {doc_id!r}'
+    work_resolved = work_dir.resolve()
+    raw_extracted = work_dir / 'extracted_docs'
+    raw_chunk = raw_extracted / f'{doc_id}.chunks.json'
+    if _is_link(raw_extracted):
+        return None, '/from/doc/doc_id', f'extracted_docs directory must not be a symlink or junction'
+    if raw_chunk.exists() or _is_link(raw_chunk):
+        if _is_link(raw_chunk):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" must not be a symlink or junction'
+        extracted_resolved = raw_extracted.resolve()
+        chunk_resolved = raw_chunk.resolve()
+        if chunk_resolved.parent != extracted_resolved or not chunk_resolved.is_relative_to(work_resolved):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" escapes work directory'
+        try:
+            payload = json.loads(chunk_resolved.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" is unreadable ({type(exc).__name__})'
+        if not isinstance(payload, dict):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" must be a JSON object'
+        if payload.get('doc_id') != doc_id:
+            return None, '/from/doc/doc_id', f'chunk payload doc_id mismatch (expected "{doc_id}", got {payload.get("doc_id")!r})'
+        src_sha = payload.get('source_sha256')
+        if not isinstance(src_sha, str) or not _SHA256_HEX_RE.match(src_sha):
+            return None, '/from/doc/sha256', f'chunk payload for "{doc_id}" missing valid 64-hex source_sha256'
+        chunks = payload.get('chunks')
+        if not isinstance(chunks, list) or not chunks:
+            return None, '/from/doc/chunk_id', f'chunk payload for "{doc_id}" has no chunks'
+        return {'tier': 'chunked', 'doc_id': doc_id, 'source_sha256': src_sha, 'chunks': chunks}, None, None
+
+    raw_ground = work_dir / 'ground.yaml'
+    if raw_ground.exists() or _is_link(raw_ground):
+        if _is_link(raw_ground):
+            return None, '/from/doc/doc_id', 'ground.yaml must not be a symlink or junction'
+        ground_resolved = raw_ground.resolve()
+        if ground_resolved.parent != work_resolved:
+            return None, '/from/doc/doc_id', 'ground.yaml escapes work directory'
+        try:
+            packet = yaml.load(ground_resolved.read_text(encoding='utf-8'), Loader=_YAML_LOADER) or {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return None, '/from/doc/doc_id', f'ground.yaml is unreadable ({type(exc).__name__})'
+        if isinstance(packet, dict):
+            for doc in ((packet.get('user_resources') or {}).get('documents') or []):
+                if isinstance(doc, dict) and doc.get('id') == doc_id and isinstance(doc.get('text'), str):
+                    src_sha = doc.get('sha256')
+                    if not isinstance(src_sha, str) or not _SHA256_HEX_RE.match(src_sha):
+                        return None, '/from/doc/sha256', f'inline document "{doc_id}" missing valid 64-hex sha256 in ground.yaml'
+                    return {
+                        'tier': 'inline',
+                        'doc_id': doc_id,
+                        'source_sha256': src_sha,
+                        'chunks': [{'chunk_id': 'C1', 'locator': 'full text', 'text': doc['text']}],
+                    }, None, None
+
+    return None, '/from/doc/doc_id', f'grounded document "{doc_id}" unavailable for citation verification'
 
 PART_ID_BOUNDARY_FMT = r'(?<![A-Za-z0-9_-]){}(?![A-Za-z0-9_-])'
 _URL_OR_SCP_TOKEN_RE = re.compile(
@@ -343,6 +422,7 @@ def main():
     ap.add_argument('--ontology', required=True)
     ap.add_argument('--out-check', default=None)
     ap.add_argument('--json-out', default=None)
+    ap.add_argument('--work-dir', default=None)
     ap.add_argument('--review', default=None)
     ap.add_argument('--quiet', action='store_true')
     args = ap.parse_args()
@@ -350,6 +430,8 @@ def main():
     onto = pathlib.Path(args.ontology).resolve()
     contract_path = pathlib.Path(args.contract).resolve()
     req_file = pathlib.Path(args.request).resolve()
+    work_dir_explicit = args.work_dir is not None
+    work_dir = pathlib.Path(args.work_dir).resolve() if args.work_dir else req_file.parent.resolve()
     out_check = (
         pathlib.Path(args.out_check).resolve()
         if args.out_check
@@ -595,6 +677,32 @@ def main():
     exp_ws_res = req.get('workspace_resources') or None
     if c.get('workspace_resources') != exp_ws_res:
         bad('SOURCE', '/workspace_resources', 'workspace_resources does not match request.json')
+    req_docs_by_id = {}
+    for d_idx, doc_entry in enumerate(((exp_ws_res or {}).get('documents') or []) if isinstance(exp_ws_res, dict) else []):
+        did = doc_entry.get('id')
+        if did in req_docs_by_id:
+            bad('SOURCE', f'/workspace_resources/documents/{d_idx}/id', f'duplicate document id {did!r}')
+        else:
+            req_docs_by_id[did] = doc_entry
+    c_docs_by_id = {
+        doc_entry.get('id'): doc_entry
+        for doc_entry in (((c.get('workspace_resources') or {}).get('documents') or []) if isinstance(c.get('workspace_resources'), dict) else [])
+        if isinstance(doc_entry, dict) and doc_entry.get('id') not in (None, '')
+    }
+    cited_doc_cache = {}
+    meta_bindings = None
+    meta_file_err = None
+    meta_file = work_dir / 'meta.json'
+    if meta_file.exists() or _is_link(meta_file):
+        if _is_link(meta_file) or meta_file.resolve().parent != work_dir:
+            meta_file_err = 'meta.json must not be a symlink, junction, or outside work directory'
+        else:
+            try:
+                loaded_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+                if isinstance(loaded_meta, dict) and isinstance(loaded_meta.get('resource_bindings'), dict):
+                    meta_bindings = loaded_meta['resource_bindings']
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                meta_file_err = 'meta.json is unreadable'
     req_cd = exp_ws_res.get('code_dir') if isinstance(exp_ws_res, dict) else None
     exp_lw = (
         {
@@ -929,6 +1037,58 @@ def main():
                     for ctx_id, ctx in REQS.items():
                         if ctx.get('quantity') == 'context_length' and blocking_under(f'contract.requirements.{ctx_id}') and f'U-{ctx_id}' not in held(v):
                             bad('BINDING', p + '/verdict/withheld', f'aim on {rid} must also be withheld on U-{ctx_id}')
+        if f['origin'] == 'document':
+            dc = f['doc']
+            did, sha, cid, q = dc['doc_id'], dc['sha256'], dc['chunk_id'], dc['quote']
+            if did not in req_docs_by_id or did not in c_docs_by_id:
+                bad('SOURCE', p + '/from/doc/doc_id', f'unknown cited document "{did}"')
+            elif sha != req_docs_by_id[did]['sha256'] or sha != c_docs_by_id[did]['sha256']:
+                bad('SOURCE', p + '/from/doc/sha256', f'cited sha256 mismatch for "{did}" (expected {req_docs_by_id[did]["sha256"]})')
+            else:
+                if did not in cited_doc_cache:
+                    cited_doc_cache[did] = _load_cited_doc(work_dir, did)
+                doc_obj, err_suffix, err_msg = cited_doc_cache[did]
+                if doc_obj is None:
+                    bad('SOURCE', p + err_suffix, err_msg)
+                else:
+                    if meta_file_err:
+                        bad('SOURCE', p + '/from/doc/sha256', meta_file_err)
+                    elif meta_bindings is not None and did in meta_bindings:
+                        bound_raw = meta_bindings.get(did)
+                        bound_path = pathlib.Path(bound_raw) if isinstance(bound_raw, str) and bound_raw else None
+                        if bound_path is not None and (bound_path.exists() or _is_link(bound_path)):
+                            if _is_link(bound_path) or not bound_path.is_file():
+                                bad('SOURCE', p + '/from/doc/sha256', f'bound source file for "{did}" must not be a symlink or junction')
+                            else:
+                                try:
+                                    got_bound_sha = _file_doc_sha256(bound_path, req_docs_by_id[did].get('format'))
+                                except OSError:
+                                    got_bound_sha = None
+                                if got_bound_sha != req_docs_by_id[did]['sha256']:
+                                    bad('SOURCE', p + '/from/doc/sha256', f'bound source file digest mismatch for "{did}"')
+                        elif work_dir_explicit:
+                            bad('SOURCE', p + '/from/doc/sha256', f'bound source file unavailable for digest verification of "{did}"')
+                    if doc_obj['source_sha256'] != req_docs_by_id[did]['sha256']:
+                        bad('SOURCE', p + '/from/doc/sha256', f'grounded payload source_sha256 mismatch for "{did}"')
+                    else:
+                        by_chunk = {
+                            ch['chunk_id']: ch
+                            for ch in doc_obj['chunks']
+                            if isinstance(ch, dict) and isinstance(ch.get('chunk_id'), str)
+                        }
+                        if cid not in by_chunk:
+                            bad('SOURCE', p + '/from/doc/chunk_id', f'unknown chunk "{cid}" in "{did}" (valid: {", ".join(sorted(by_chunk))})')
+                        else:
+                            if 'locator' in dc and dc['locator'] != by_chunk[cid].get('locator'):
+                                bad('SOURCE', p + '/from/doc/locator', f'locator mismatch for {did} {cid} (expected {by_chunk[cid].get("locator")!r})')
+                            if not quote_anchored_in_text(q, by_chunk[cid].get('text', '')):
+                                # Hint strictly within OTHER chunks of the SAME document; never scan other docs.
+                                same_doc_hits = [
+                                    k for k, ch in by_chunk.items()
+                                    if k != cid and quote_anchored_in_text(q, ch.get('text', ''))
+                                ]
+                                hint = f' (found in {did} {", ".join(same_doc_hits)} instead)' if same_doc_hits else ''
+                                bad('SOURCE', p + '/from/doc/quote', f'quote not found in {did} {cid}{hint}')
         if 'quote' in f:
             if not squash(f['quote']):
                 bad('SOURCE', p + '/from/quote', 'quote must not be empty')
@@ -1268,7 +1428,8 @@ def main():
     # --- FORBIDDEN ---
     verbatim = re.compile(
         r'/objective/request|/execution_constraints/operational_notes/\d+'
-        r'|/obligations/\d+/from/quote|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
+        r'|/obligations/\d+/from/quote|/obligations/\d+/from/doc/quote'
+        r'|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
     )
     host_path = host_path_pattern(checks['forbidden_in_a_contract'])
     canon_repo = _canonical_repo_token(c['subject']['engine']['repository'])

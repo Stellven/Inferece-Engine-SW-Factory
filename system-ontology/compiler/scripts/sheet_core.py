@@ -241,6 +241,11 @@ def render_sheet(contract_path, out_path=None):
             b_tag = f' [deliverable={d["kind"]}' + (f', named={d["named"]}' if 'named' in d else '') + (', proposal' if d.get('proposal') else '') + ']'
         put(f'{o["id"]} ({o["form"]}{b_tag}): {o["statement"]}', 2)
         put(f'-> {status_tag(o)}', 5)
+        src_from = o.get('from') or {}
+        if src_from.get('origin') == 'document' and isinstance(src_from.get('doc'), dict):
+            dc = src_from['doc']
+            loc_s = f' ({dc["locator"]})' if dc.get('locator') else ''
+            put(f'Source: doc={dc["doc_id"]} chunk={dc["chunk_id"]} sha256={dc["sha256"][:12]}{loc_s}', 5)
         if 'levels' in o:
             lv = o['levels']
             if 'can_reach' in lv:

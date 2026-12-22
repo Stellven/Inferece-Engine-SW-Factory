@@ -416,7 +416,7 @@ def _chunk_document(text, page_spans, end):
 
 
 def _inline_entry(logical, text, page_spans):
-    entry = {k: logical[k] for k in ('id', 'role', 'char_count', 'page_count') if k in logical}
+    entry = {k: logical[k] for k in ('id', 'role', 'sha256', 'char_count', 'page_count') if k in logical}
     entry.update(
         tier='inline', truncated=False, needs_digest=False,
         sections=[_locator([u]) for u in _page_or_heading_units(text, page_spans, len(text))], text=text,
@@ -431,6 +431,7 @@ def _chunk_payload(logical, text, page_spans):
     payload = {
         'doc_id': logical['id'],
         'role': logical['role'],
+        **({'source_sha256': logical['sha256']} if 'sha256' in logical else {}),
         'digest_template': DIGEST_TEMPLATE_BY_ROLE[logical['role']],
         'char_count': total,
     }

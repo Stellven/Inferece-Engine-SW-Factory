@@ -77,8 +77,12 @@ Active Ground Constraints, and verbatim node-type definitions, then author ONE v
 `intent.decision/1` YAML document (`decision.yaml`).
 Follow every rule strictly:
 - Copy `change.form_added`, `change.takes`, `change.gives`, `change.owns_state`, `stays.forms`,
-  `stays.choices`, and every `because_quote` / `from.quote` VERBATIM from the provided type
+  `stays.choices`, and every `because_quote` / `from.quote` / `from.doc.quote` VERBATIM from the provided type
   definitions or cited source text (never empty or paraphrased).
+- For obligations grounded in an attached document (`workspace_resources.documents`), use
+  `from: {origin: document, doc: {doc_id, chunk_id, quote}}` (`quote` 8-300 chars copied verbatim from that chunk;
+  omit `sha256` because the assembler pins it from `request.json` and rejects mismatches; never use `from.quote`
+  for attached documents). `OPT-ON`, `ACTS`, and `stays.because_quote` remain strictly `request.description` quotes.
 - Quote standalone YAML scalar values `"off"` and `"on"` and string values containing colons,
   key-value phrases, or special characters; NEVER put unescaped double quotes inside an
   already-quoted sentence. Prefer pure block-style YAML with 2-space indentation.
@@ -1001,7 +1005,7 @@ def build_system_prompt(onto: Path | str | None = None, *, use_cache: bool = Tru
 _TAG_REPAIR_HINTS: dict[str, str] = {
     'USED': 'Remove unused `relied_on` entries from `scope.parts` (or reference them verbatim by hyphenated `node_type` in `obligations`, `arms.recorded_settings`, or `objective.in_target_terms.changes`), and drop unused arms/needs/undecided items.',
     'FORBIDDEN': 'Repair hint for [FORBIDDEN] — remove engine repository names, source filenames/extensions, URLs, host paths, and CLI `--flag` tokens from every authored field, including `statement`, `verdict.rule`, `observed.definition`, `arms.settings`, `scope.parts.why`, and `open.needs.says`; use capability terms such as "the pinned inference engine" or "the target model" (CLI switches belong only in `objective.features[].opt_in`/`opt_out`/`flag`).',
-    'SOURCE': 'Copy verbatim strings from `ground.yaml` and the provided node-type definitions; make every `because_quote` / `from.quote` an exact non-empty substring of its cited source.',
+    'SOURCE': 'Copy verbatim strings from `ground.yaml` and the provided node-type definitions; make every `because_quote` / `from.quote` an exact non-empty substring of its cited source. For attached documents, use `from: {origin: document, doc: {doc_id, chunk_id, quote}}` (8-300 chars anchored verbatim in that exact single chunk; omit `sha256` or match `request.json`).',
     'COVER': 'Ensure every target requirement is both covered by an obligation or explicitly listed in `not_observed` with a reason.',
     'DIRECTION': 'Match `bound.relation` to the requirement `_polarity` (`lower_is_better` vs `higher_is_better`); use `holds` only for `behavior` requirements, never numeric quantities.',
     'BINDING': 'Follow Active Ground Constraints for `output_level` and target-requirement verdicts: withhold only items marked undecided in `ground.yaml`, and emit decisive `verdict.rule` where policy is already set.',

@@ -863,15 +863,10 @@ def cmd_check_digest(args):
     import jsonschema
     import yaml
     import ground_core as ground
+    from grounding_checks import norm_quote_text, quote_anchored_in_text
 
     work = pathlib.Path(args.work_dir).resolve()
     validator = jsonschema.Draft202012Validator(json.loads((REFS_DIR / 'resource-digest.schema.json').read_text(encoding='utf-8')))
-
-    def norm(s):
-        return re.sub(r'\s+', ' ', str(s)).strip()
-
-    def dewrap(s):
-        return re.sub(r'([A-Za-z])-\s*([A-Za-z])', r'\1\2', s)
 
     docs, verified, digest_hashes, uncovered_ids = {}, {}, {}, {}
     schema_errors = unanchored = uncovered = 0
@@ -894,11 +889,11 @@ def cmd_check_digest(args):
 
         doc_id = digest['doc_id']
         digest_hashes.setdefault(doc_id, set()).add(hashlib.sha256(raw).hexdigest())
-        chunk_text = {c['chunk_id']: norm(c['text']) for c in docs[doc_id]['chunks']}
-        chunk_dewrapped = {cid: dewrap(text) for cid, text in chunk_text.items()}
+        chunk_raw = {c['chunk_id']: c['text'] for c in docs[doc_id]['chunks']}
+        chunk_text = {cid: norm_quote_text(txt) for cid, txt in chunk_raw.items()}
 
         def anchored(quote, cid):
-            return len(quote) >= 8 and (quote in chunk_text.get(cid, '') or dewrap(quote) in chunk_dewrapped.get(cid, ''))
+            return cid in chunk_raw and quote_anchored_in_text(quote, chunk_raw[cid])
 
         consistency = []
         expected_template = docs[doc_id].get('digest_template')
@@ -915,7 +910,7 @@ def cmd_check_digest(args):
             print(f'[DIGEST-SCHEMA] {name} {msg}')
         schema_errors += len(consistency)
         for i, item in enumerate(digest['items']):
-            quote, cid = norm(item['verbatim_quote']), item['chunk_id']
+            quote, cid = norm_quote_text(item['verbatim_quote']), item['chunk_id']
             if anchored(quote, cid):
                 verified[(doc_id, cid)] = verified.get((doc_id, cid), 0) + 1
                 continue
@@ -1034,6 +1029,7 @@ def cmd_verify(args):
                 '--ontology', str(onto),
                 '--out-check', str(chk_p),
                 '--json-out', str(json_p),
+                '--work-dir', str(work),
             ],
             capture_output=True, text=True, encoding='utf-8', errors='replace', env=env, timeout=90,
         )

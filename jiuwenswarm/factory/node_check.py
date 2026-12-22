@@ -4039,6 +4039,7 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
         if 'base_commit' in takes and request.get('head'):
             inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:

@@ -829,7 +829,11 @@ def try_direct_combine_cdr(
             raw_kp = host.artifact_bytes(task_id, 'gui:kernel-profile.json')
             parsed_kp = json.loads(raw_kp)
             if isinstance(parsed_kp, dict):
-                kernel_profile = profile_measurements.load_profile(parsed_kp)
+                # Validate schema now, but pass the raw envelope dict to
+                # cdr_pipeline -> variant_matrix.plan_dimensional_wave, which
+                # calls profile_measurements.load_profile(kernel_profile) itself.
+                profile_measurements.load_profile(parsed_kp)
+                kernel_profile = parsed_kp
         except (NotFound, ValueError, TypeError, KeyError, OSError):
             kernel_profile = None
 

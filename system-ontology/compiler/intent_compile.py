@@ -475,7 +475,8 @@ def _build_grounding_payload(args, raw, target_id, target_obj, pack_ctx, so_pack
         if fv:
             parent_in[pk] = str(fv).strip()
     if (pr_raw := args.parent_report_ref if args.parent_report_ref is not None else d.get('parent_report_ref')) is not None:
-        parent_in['report_ref'] = _parse_cli_json_or_str(pr_raw, cli_json=args.parent_report_ref is not None)
+        if (parsed_pr := _parse_cli_json_or_str(pr_raw, cli_json=args.parent_report_ref is not None)) is not None:
+            parent_in['report_ref'] = parsed_pr
     stock_rev = str(rprov.get('stock_revision') or d.get('stock_revision') or subj_e.get('stock_revision') or anch_e.get('stock_revision') or '').strip()
     prov = {k: v for k, v in (('stock_revision', stock_rev), ('parent', parent_in),
                               ('derived_from', rprov.get('derived_from') if 'derived_from' in rprov else d.get('derived_from'))) if v}
@@ -551,6 +552,8 @@ def cmd_ground(args):
             if not task_json.is_file():
                 raise ground.PreflightError(f'missing task.json inside --task-dir: {tdir.name}')
             raw = json.loads(task_json.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                raise ground.PreflightError(f'task.json inside --task-dir must be a JSON object: {tdir.name}')
             base_dir = tdir
             if raw.get('schema') == 'intent.task-input/1' or (raw.get('format') != 'factory.task-input/1' and 'description' not in raw):
                 ground.validate_task_input(raw)
@@ -563,6 +566,8 @@ def cmd_ground(args):
             if not raw_path.is_file():
                 raise ground.PreflightError(f'--input file not found: {args.input}')
             raw = json.loads(raw_path.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                raise ground.PreflightError(f'--input JSON must be an object: {args.input}')
             base_dir = raw_path.parent
             if raw.get('schema') == 'intent.task-input/1':
                 ground.validate_task_input(raw)
@@ -571,6 +576,8 @@ def cmd_ground(args):
                 fallback_slug = re.sub(r'[^a-z0-9-]+', '-', raw_path.stem.lower()).strip('-') or 'request'
                 inferred_id = args.id or (None if raw.get('requirements_id') else fallback_slug)
         else:
+            if not isinstance(args.text, str) or not args.text.strip():
+                raise ground.PreflightError('--text must be non-empty')
             raw = args.text
 
         ground.check_request_prose(raw)
@@ -621,6 +628,24 @@ def cmd_ground(args):
             if grounding_payload.get('delivery'): norm['delivery'] = dict(grounding_payload['delivery'])
             if grounding_payload.get('execution_constraints'):
                 norm.setdefault('constraints', {}).update(grounding_payload['execution_constraints'])
+        req_text_json = json.dumps(norm, indent=2, ensure_ascii=False) + '\n'
+        import tempfile
+        req_tmp = None
+        try:
+            with tempfile.NamedTemporaryFile('w', suffix='.json', encoding='utf-8', newline='\n', delete=False) as tf:
+                tf.write(req_text_json)
+                req_tmp = pathlib.Path(tf.name)
+            pkt, text = ground.build_packet(
+                onto, target_id, req_tmp, ws=ws, user_resources=usr_res,
+                provided_needs=provided_needs, extra_warnings=preflight_warnings,
+                doc_texts={d: x['text'] for d, x in doc_extracts.items()},
+            )
+        finally:
+            if req_tmp is not None:
+                req_tmp.unlink(missing_ok=True)
+        if grounding_payload:
+            pkt['grounding'] = grounding_payload
+            text = ground.dump_yaml(pkt)
     except (ground.PreflightError, json.JSONDecodeError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 1
@@ -628,7 +653,7 @@ def cmd_ground(args):
     req_id = re.sub(r'[^a-z0-9-]+', '-', str(req_id).lower()).strip('-') or 'request'
     work.mkdir(parents=True, exist_ok=True)
     req_out = work / 'request.json'
-    _write_atomic(req_out, json.dumps(norm, indent=2, ensure_ascii=False) + '\n')
+    _write_atomic(req_out, req_text_json)
     meta_out, meta_obj = work / 'meta.json', {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
     if res_bindings: meta_obj['resource_bindings'] = res_bindings
     if grounding_payload:
@@ -639,11 +664,6 @@ def cmd_ground(args):
     _write_atomic(meta_out, json.dumps(meta_obj, indent=2, ensure_ascii=False) + '\n')
     chunk_files = ground.write_doc_chunks(work, {d: x['chunks'] for d, x in doc_extracts.items() if x['chunks']})
     ground_out = work / 'ground.yaml'
-    pkt, text = ground.build_packet(onto, target_id, req_out, ws=ws, user_resources=usr_res,
-                                    provided_needs=provided_needs, extra_warnings=preflight_warnings, doc_texts={d: x['text'] for d, x in doc_extracts.items()})
-    if grounding_payload:
-        pkt['grounding'] = grounding_payload
-        text = ground.dump_yaml(pkt)
     _write_atomic(ground_out, text)
     print(f'wrote {req_out}')
     print(f'wrote {ground_out} ({len(text.splitlines())} lines) | request_id={req_id}')
@@ -737,6 +757,8 @@ def _record_read(chunk_file, doc_id, chunk_ids):
             except OSError:
                 pass
             time.sleep(0.01)
+    if fd is None:
+        raise RuntimeError(f'Timed out acquiring read lock for "{doc_id}"')
     try:
         chunks_sha = _chunks_sha256(chunk_file)
         seen = _read_chunk_ids(chunk_file, chunks_sha) | set(chunk_ids)
@@ -744,9 +766,14 @@ def _record_read(chunk_file, doc_id, chunk_ids):
             'doc_id': doc_id, 'chunks_sha256': chunks_sha, 'read_chunks': sorted(seen, key=lambda c: (len(c), c)),
         })
     finally:
-        if fd is not None:
+        try:
             os.close(fd)
+        except OSError:
+            pass
+        try:
             os.unlink(lock)
+        except FileNotFoundError:
+            pass
 
 
 def _ingestion_guard(work, strict_docs, allow_undigested):
@@ -759,12 +786,14 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
     blocked = False
     for chunk_file in chunk_files:
         doc_id = chunk_file.name.removesuffix('.chunks.json')
-        chunks_sha = _chunks_sha256(chunk_file)
         try:
+            chunks_sha = _chunks_sha256(chunk_file)
             chunks = json.loads(chunk_file.read_text(encoding='utf-8'))['chunks']
             hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
             chunk_ids = {c['chunk_id'] for c in chunks}
-        except (ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError):
+            chunks_sha = ''
+            hard_signal_ids = []
             chunk_ids = set()
         receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
         if not _valid_receipt(receipt, doc_id):
@@ -918,14 +947,41 @@ def cmd_check_digest(args):
             covered = [c['chunk_id'] for c in doc['chunks'] if verified.get((doc_id, c['chunk_id']))]
             if doc['tier'] != 'chunked' or not covered:
                 continue
-            _write_state(chunk_file, 'receipt', {
+            chunks_sha = _chunks_sha256(chunk_file)
+            prev = _fresh_state(chunk_file, 'receipt', chunks_sha)
+            if not _valid_receipt(prev, doc_id):
+                prev = {}
+            prev_covered = list(prev.get('covered_chunks') or [])
+            prev_counts = prev.get('chunk_counts')
+            if isinstance(prev_counts, dict) and all(isinstance(k, str) and type(v) is int and v >= 0 for k, v in prev_counts.items()):
+                merged_counts = dict(prev_counts)
+                for cid in covered:
+                    merged_counts[cid] = verified[(doc_id, cid)]
+                verified_total = sum(merged_counts.values())
+            else:
+                new_chunks = [cid for cid in covered if cid not in prev_covered]
+                verified_total = int(prev.get('verified_items') or 0) + sum(verified[(doc_id, cid)] for cid in new_chunks)
+                merged_counts = None
+            covered_set = set(prev_covered) | set(covered)
+            merged_covered = [c['chunk_id'] for c in doc['chunks'] if c['chunk_id'] in covered_set]
+            merged_hashes = sorted(set(prev.get('digest_sha256s') or []) | digest_hashes[doc_id])
+            merged_uncovered = [
+                c['chunk_id'] for c in doc['chunks']
+                if c['hard_signal_count'] >= 2 and c['chunk_id'] not in covered_set
+            ]
+            receipt_obj = {
                 'doc_id': doc_id,
-                'chunks_sha256': _chunks_sha256(chunk_file),
-                'verified_items': sum(verified[(doc_id, cid)] for cid in covered),
-                'covered_chunks': covered,
-                'uncovered_hard_signal_chunks': uncovered_ids.get(doc_id, []),
-                'digest_sha256s': sorted(digest_hashes[doc_id]),
-            })
+                'chunks_sha256': chunks_sha,
+                'verified_items': verified_total,
+                'covered_chunks': merged_covered,
+                'uncovered_hard_signal_chunks': merged_uncovered,
+                'digest_sha256s': merged_hashes,
+            }
+            if merged_counts is not None:
+                receipt_obj['chunk_counts'] = merged_counts
+            elif not prev:
+                receipt_obj['chunk_counts'] = {cid: verified[(doc_id, cid)] for cid in covered}
+            _write_state(chunk_file, 'receipt', receipt_obj)
             print(f'wrote extracted_docs/{doc_id}.receipt.json')
     print('DIGEST FAILED' if failed else 'DIGEST OK')
     return 1 if failed else 0
@@ -936,6 +992,12 @@ def cmd_verify(args):
     import sheet_core as sheet
 
     work = pathlib.Path(args.work_dir).resolve()
+    con_p = work / 'contract.yaml'
+    chk_p = work / 'check.txt'
+    json_p = work / 'check.json'
+    sht_p = work / 'sheet.txt'
+    for stale in (con_p, chk_p, json_p, sht_p):
+        stale.unlink(missing_ok=True)
     if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs):
         return 1
     meta_p = work / 'meta.json'
@@ -945,9 +1007,6 @@ def cmd_verify(args):
 
     req_p = work / 'request.json'
     dec_p = work / 'decision.yaml'
-    con_p = work / 'contract.yaml'
-    chk_p = work / 'check.txt'
-    sht_p = work / 'sheet.txt'
 
     for label, p in (('request.json', req_p), ('decision.yaml', dec_p)):
         if not p.exists():
@@ -957,28 +1016,39 @@ def cmd_verify(args):
     # 1. Deterministic assembly
     ok, res = asm.assemble_contract(onto, target_id, req_p, dec_p, con_p)
     if not ok:
+        for stale in (con_p, json_p, sht_p):
+            stale.unlink(missing_ok=True)
         for line in res:
             print(line, file=sys.stderr)
         return 1
     print(res)
 
     # 2. Run the independent checker in a fresh process.
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
-    proc = subprocess.run(
-        [
-            sys.executable, '-B', str(SCRIPTS_DIR / 'check_core.py'),
-            '--request', str(req_p),
-            '--contract', str(con_p),
-            '--ontology', str(onto),
-            '--out-check', str(chk_p),
-        ],
-        capture_output=True, text=True, encoding='utf-8', env=env,
-    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable, '-B', str(SCRIPTS_DIR / 'check_core.py'),
+                '--request', str(req_p),
+                '--contract', str(con_p),
+                '--ontology', str(onto),
+                '--out-check', str(chk_p),
+                '--json-out', str(json_p),
+            ],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', env=env, timeout=90,
+        )
+    except subprocess.TimeoutExpired:
+        for stale in (con_p, json_p, sht_p):
+            stale.unlink(missing_ok=True)
+        print('[ERROR] check_core.py timed out after 90s', file=sys.stderr)
+        return 1
     if proc.stdout:
         print(proc.stdout.rstrip())
     if proc.stderr:
         print(proc.stderr.rstrip(), file=sys.stderr)
     if proc.returncode != 0:
+        for stale in (con_p, sht_p):
+            stale.unlink(missing_ok=True)
         print(f'VERIFY FAILED (exit {proc.returncode}). Fix {dec_p} and re-run `verify`.')
         return proc.returncode
 

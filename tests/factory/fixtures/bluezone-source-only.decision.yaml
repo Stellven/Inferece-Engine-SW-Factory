@@ -37,7 +37,7 @@ obligations:
     statement: Declare the changed engine parts and their guards.
     from: {origin: kind, item: DECLARE}
     deliverable: {kind: description}
-    depends_on: [O1, N-desc]
+    depends_on: [O1]
     judged_by: inspection
     verdict:
       rule: Identify the changed node types and the configurations that activate their changed behavior.

@@ -814,7 +814,19 @@ def accepted_entries(host, task_id, node, output):
         parts, verdict, _ = _decision_state(host, task_id, node)
         if output not in verdict['candidates']:
             raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {output}')
-        receipt, = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
+        unverified = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
+        if len(unverified) == 1:
+            receipt = unverified[0]
+        else:
+            # cdr_patch_input=true omits the redundant verifier-free copy and keeps only
+            # native verifier measurements pinned to the same candidate_digest.
+            verified = [c for c in verdict['measurements'] if c['output'] == output]
+            if not verified:
+                raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted measurement for {output}')
+            receipt = next(
+                (c for c in verified if c['entry'].get('verifier') == 'factory.source_workbench.verify_change'),
+                verified[0],
+            )
         covering = {cc: p['obs_id'] for cc, p in parts.items() if output in p['candidates']}
         return [dict(receipt, node_verdict=verdict['obs_id'], cc_signoffs=covering,
                      candidate_digest=verdict['candidates'][output])]

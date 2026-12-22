@@ -73,6 +73,34 @@ def test_diff_subject_error_clarifies_refs_vs_checkout():
         node_check._subject(None, 't1', 'diff', {'checkout': '/tmp/repo', 'refs': {'evidence_ids': ['e1']}})
 
 
+def test_accepted_entries_handles_cdr_verified_only_measurements(monkeypatch):
+    node = {'node_id': 'integrate_runtime', 'state': 'done', 'check': {'ccs': []}}
+    verdict = {
+        'obs_id': 'obs-node',
+        'candidates': {'change': 'dig-1'},
+        'measurements': [
+            {'output': 'change', 'checkout': '/tmp/wt', 'head': 'a' * 40, 'diff_sha256': 'b' * 64,
+             'entry': {'verifier': 'backend.build_cuda_decode_optimizer.verify'}},
+            {'output': 'change', 'checkout': '/tmp/wt', 'head': 'a' * 40, 'diff_sha256': 'b' * 64,
+             'entry': {'verifier': 'factory.source_workbench.verify_change'},
+             'verifier': {'passed': True, 'source_receipt': {'base_commit': 'a' * 40, 'head_tree': 'c' * 40, 'diff_sha256': 'b' * 64}}},
+        ],
+    }
+    parts = {'factory.source_workbench': {'obs_id': 'obs-sw', 'candidates': {'change': 'dig-1'}}}
+
+    class _Host:
+        def get_task(self, tid):
+            return {'task_id': tid}
+
+    monkeypatch.setattr(node_check, 'pending', lambda host, task, n: [])
+    monkeypatch.setattr(node_check, '_decision_state', lambda host, tid, n: (parts, verdict, None))
+    rows = node_check.accepted_entries(_Host(), 't1', node, 'change')
+    assert len(rows) == 1
+    assert rows[0]['entry']['verifier'] == 'factory.source_workbench.verify_change'
+    assert rows[0]['node_verdict'] == 'obs-node'
+    assert rows[0]['candidate_digest'] == 'dig-1'
+
+
 @pytest.mark.parametrize('result', ['pass', 'fail', 'changed'])
 def test_host_runs_bound_tool_once_and_checks_reserved_diff(monkeypatch, result):
     out = dict(name='change', kind='diff')

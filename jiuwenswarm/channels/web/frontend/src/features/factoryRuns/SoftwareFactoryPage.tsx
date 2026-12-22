@@ -2136,11 +2136,24 @@ function SchedulerStage({
                         wave_task_id?: string | null;
                         latest_attempt_status?: ReadbackSummary | null;
                         latest_rejected?: ReadbackSummary | null;
+                        latest_rejected_after_selected?: boolean;
                         rejected_reports?: ReadbackSummary[];
+                        quarantined_reports?: ReadbackSummary[];
                         unmatched_reports?: ReadbackSummary[];
                       };
                       const rows = Array.isArray(labReport.rows) ? labReport.rows : [];
                       const rejected = labReport.latest_rejected;
+                      const latestAttempt = labReport.latest_attempt_status;
+                      const rejectedAfterSelected = typeof labReport.latest_rejected_after_selected === 'boolean'
+                        ? labReport.latest_rejected_after_selected
+                        : Boolean(labReport.valid && latestAttempt && latestAttempt.differs_from_selected && !latestAttempt.valid);
+                      const shownRejection = rejectedAfterSelected && latestAttempt ? latestAttempt : rejected;
+                      const rejectionLabel = !labReport.valid
+                        ? 'report rejected'
+                        : rejectedAfterSelected
+                          ? 'later report rejected'
+                          : 'earlier report rejected';
+                      const rejectionBadgeClass = !labReport.valid || rejectedAfterSelected ? 'is-bad' : 'is-warn';
                       const unmatched = Array.isArray(labReport.unmatched_reports) ? labReport.unmatched_reports : [];
                       const formatSignedPct = (pct?: number | null) => {
                         if (typeof pct !== 'number' || !Number.isFinite(pct)) return '—';
@@ -2170,18 +2183,18 @@ function SchedulerStage({
                               {labReport.wave_task_id ? `Wave task: ${labReport.wave_task_id}` : ''}
                             </small>
                           )}
-                          {rejected && (
+                          {shownRejection && (
                             <div
                               role="alert"
                               data-testid="sf-final-lab-rejected"
                               style={{ marginTop: 6, fontSize: 12 }}
                             >
-                              <span className="planner-badge is-bad">
-                                {labReport.valid ? 'later report rejected' : 'report rejected'}
+                              <span className={`planner-badge ${rejectionBadgeClass}`}>
+                                {rejectionLabel}
                               </span>{' '}
-                              <code>{rejected.request_id ?? rejected.evidence_id}</code>
-                              {rejected.problems && rejected.problems.length > 0 && (
-                                <span>: {rejected.problems.join('; ')}</span>
+                              <code>{shownRejection.request_id ?? shownRejection.evidence_id}</code>
+                              {shownRejection.problems && shownRejection.problems.length > 0 && (
+                                <span>: {shownRejection.problems.join('; ')}</span>
                               )}
                             </div>
                           )}

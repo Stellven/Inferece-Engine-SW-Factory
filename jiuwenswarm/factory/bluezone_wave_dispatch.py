@@ -59,6 +59,15 @@ def scheduler_task_links(handoff, wave_tid):
     def _clean(value):
         return value.strip() if isinstance(value, str) and value.strip() else None
 
+    def _safe_basename(value):
+        text = _clean(value)
+        if not text or '/' in text or '\\' in text or text in {'.', '..'}:
+            return None
+        return text
+
+    wave_id = _safe_basename(handoff.get('campaign_id'))
+    wave_contract_sha = _clean(handoff.get('wave_contract_sha256'))
+
     links = []
     seen = set()
     for batch in handoff.get('pipeline') or ():
@@ -67,6 +76,8 @@ def scheduler_task_links(handoff, wave_tid):
         sched_tid = _clean(batch.get('task_id'))
         if not sched_tid:
             continue
+        sched_contract = _clean(batch.get('scheduler_contract_sha256')) or _clean(batch.get('contract_sha256'))
+        batch_wave_contract = _clean(batch.get('wave_contract_sha256')) or wave_contract_sha
         entry = dict(
             wave_task_id=wave_tid,
             scheduler_task_id=sched_tid,
@@ -75,15 +86,21 @@ def scheduler_task_links(handoff, wave_tid):
             attempt_id=attempt_id,
             plan_id=_clean(batch.get('plan_id')),
             intent_id=_clean(batch.get('intent_id')),
-            contract_sha256=_clean(batch.get('contract_sha256')),
+            contract_sha256=sched_contract,
+            scheduler_contract_sha256=sched_contract,
         )
-        key = (entry['wave_task_id'], entry['scheduler_task_id'], entry['scheduler_run_id'], entry['batch_id'], entry['attempt_id'])
+        if wave_id:
+            entry['wave_id'] = wave_id
+        if batch_wave_contract:
+            entry['wave_contract_sha256'] = batch_wave_contract
+        key = (entry['wave_task_id'], entry['scheduler_task_id'], entry['scheduler_run_id'], entry['batch_id'], entry['attempt_id'], entry['scheduler_contract_sha256'])
         if key not in seen:
             seen.add(key)
             links.append(entry)
     direct_sched_tid = _clean(handoff.get('scheduler_task_id'))
     if direct_sched_tid and all(item['scheduler_task_id'] != direct_sched_tid for item in links):
-        links.append(dict(
+        direct_sched_contract = _clean(handoff.get('scheduler_contract_sha256'))
+        entry = dict(
             wave_task_id=wave_tid,
             scheduler_task_id=direct_sched_tid,
             scheduler_run_id=_clean(handoff.get('scheduler_run_id')),
@@ -91,8 +108,14 @@ def scheduler_task_links(handoff, wave_tid):
             attempt_id=attempt_id,
             plan_id=None,
             intent_id=None,
-            contract_sha256=None,
-        ))
+            contract_sha256=direct_sched_contract,
+            scheduler_contract_sha256=direct_sched_contract,
+        )
+        if wave_id:
+            entry['wave_id'] = wave_id
+        if wave_contract_sha:
+            entry['wave_contract_sha256'] = wave_contract_sha
+        links.append(entry)
     return links
 
 
@@ -637,16 +660,30 @@ class _WaveRunner:
                 or artifact['sha256'] != attached['sha256']
                 or any(report[key] != value for key, value in _fields(package, board).items())):
             raise ValueError('Lab Manager report differs from native Bluezone results')
-        links = scheduler_task_links(handoff, self.wave_task_id)
+        wave_contract_sha = package['contract']['sha256']
+        links = [
+            dict(item, wave_id=self.directory.name, wave_contract_sha256=wave_contract_sha)
+            for item in scheduler_task_links(handoff, self.wave_task_id)
+        ]
         receipt = dict(job_id=job.job_id, task_id=self.wave_task_id, wave_task_id=self.wave_task_id,
-                       package_id=self.package_id, request_id=rid,
+                       wave_id=self.directory.name, package_id=self.package_id, request_id=rid,
                        evidence_id=observed['evidence_id'], manager_report_sha256=observed['report_sha256'],
-                       report_sha256=attached['sha256'], outcome=report['outcome'])
+                       report_sha256=attached['sha256'], outcome=report['outcome'],
+                       wave_contract_sha256=wave_contract_sha)
         if handoff.get('attempt_id'):
             receipt['attempt_id'] = handoff['attempt_id']
         if links:
-            receipt['scheduler_task_ids'] = list(dict.fromkeys(item['scheduler_task_id'] for item in links))
+            sched_ids = list(dict.fromkeys(item['scheduler_task_id'] for item in links))
+            receipt['scheduler_task_ids'] = sched_ids
             receipt['scheduler_task_links'] = links
+            if len(sched_ids) == 1:
+                sched_contracts = {
+                    item['scheduler_contract_sha256']
+                    for item in links
+                    if item.get('scheduler_contract_sha256')
+                }
+                if len(sched_contracts) == 1:
+                    receipt['scheduler_contract_sha256'] = next(iter(sched_contracts))
         return handoff, board, receipt
 
     def _register_notification(self, rid):

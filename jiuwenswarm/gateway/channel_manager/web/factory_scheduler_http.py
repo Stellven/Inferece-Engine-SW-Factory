@@ -10,6 +10,7 @@ background ``Controller.run`` execution, and operator controls.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from fastapi.responses import Response
 
 from jiuwenswarm.factory import (
     ai_planner,
+    lab_mailbox,
     node_contract,
     release as release_mod,
     run_pause,
@@ -37,6 +39,7 @@ from jiuwenswarm.factory import (
 )
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.factory.store import Store
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
 
 DEV_PROXY_PORT = '5175'  # the local web port: the dev proxy forwards from it to a loopback backend
@@ -108,7 +111,40 @@ def _read_json(path: Path) -> Any:
 
 
 _PHASE_RE = re.compile(r'(?:^|[^a-z0-9])(cold|warm)(?=$|[^a-z0-9])', re.IGNORECASE)
+_SAFE_WAVE_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 _SUPPORTED_STATISTICS = frozenset({'median', 'mean', 'min', 'max', 'single', 'ratio'})
+
+
+def _safe_wave_id(value: Any) -> str | None:
+    text = _clean_str(value)
+    if text is None or text in {'.', '..'} or not _SAFE_WAVE_ID_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _request_base(raw: str) -> str:
+    if not raw:
+        return ''
+    stripped = _PHASE_RE.sub('', raw)
+    stripped = re.sub(r'^[^a-z0-9]+|[^a-z0-9]+$', '', stripped, flags=re.IGNORECASE)
+    return stripped or raw
+
+
+def _canonical_test_key(test_id: str, arm: str, request: str) -> str:
+    req = _request_base(request)
+    if test_id and arm and req and test_id.lower() == f'{arm.lower()}-{req.lower()}':
+        return f'arm-request:{req}'
+    return test_id
+
+
+def _configured_wave_lab_roots() -> tuple[Path, ...]:
+    raw = os.environ.get('FACTORY_WAVE_LAB_ROOTS', '')
+    roots: list[Path] = []
+    for entry in raw.split(os.pathsep):
+        text = entry.strip()
+        if text:
+            roots.append(Path(text).expanduser().resolve())
+    return tuple(dict.fromkeys(roots))
 
 
 def _clean_str(value: Any) -> str | None:
@@ -213,6 +249,18 @@ def _load_contract_metadata(
     return ref_arm, metric_specs
 
 
+def _task_constraints(store: Any, tid: str) -> dict[str, Any]:
+    task_row = store._db.execute('SELECT constraints FROM tasks WHERE task_id=?', (tid,)).fetchone()
+    if task_row and task_row[0]:
+        try:
+            constraints = json.loads(task_row[0])
+            if isinstance(constraints, dict):
+                return constraints
+        except ValueError:
+            pass
+    return {}
+
+
 def _resolve_wave_links(
     store: Any,
     tid: str,
@@ -221,7 +269,7 @@ def _resolve_wave_links(
     links: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
 
-    def _add_entry(raw: Any, source: str) -> None:
+    def _add_entry(raw: Any, source: str, defaults: dict[str, Any] | None = None) -> None:
         if not isinstance(raw, dict):
             return
         entry_sched = _clean_str(raw.get('scheduler_task_id'))
@@ -230,20 +278,57 @@ def _resolve_wave_links(
         wave_tid = _clean_str(raw.get('wave_task_id')) or _clean_str(raw.get('bluezone_wave_task'))
         if not wave_tid or wave_tid == tid:
             return
+        same_wave_defaults = defaults if (defaults and defaults.get('wave_task_id') == wave_tid) else {}
+        raw_has_wave_id = 'wave_id' in raw and raw.get('wave_id') is not None
+        if raw_has_wave_id:
+            wave_id = _safe_wave_id(raw.get('wave_id'))
+            wave_id_invalid = wave_id is None
+        else:
+            wave_id = same_wave_defaults.get('wave_id')
+            wave_id_invalid = bool(same_wave_defaults.get('wave_id_invalid'))
+        sched_contract = (
+            _clean_str(raw.get('scheduler_contract_sha256'))
+            or _clean_str(raw.get('contract_sha256'))
+            or same_wave_defaults.get('scheduler_contract_sha256')
+        )
+        wave_contract = _clean_str(raw.get('wave_contract_sha256')) or same_wave_defaults.get('wave_contract_sha256')
         rec = {
             'wave_task_id': wave_tid,
             'scheduler_task_id': tid,
-            'scheduler_run_id': _clean_str(raw.get('scheduler_run_id')) or _clean_str(raw.get('run_id')),
-            'batch_id': _clean_str(raw.get('batch_id')),
-            'attempt_id': _clean_str(raw.get('attempt_id')),
-            'plan_id': _clean_str(raw.get('plan_id')),
-            'intent_id': _clean_str(raw.get('intent_id')),
-            'contract_sha256': _clean_str(raw.get('contract_sha256')),
-            'package_id': _clean_str(raw.get('package_id')),
-            'request_id': _clean_str(raw.get('request_id')),
+            'scheduler_run_id': _clean_str(raw.get('scheduler_run_id')) or _clean_str(raw.get('run_id')) or same_wave_defaults.get('scheduler_run_id'),
+            'batch_id': _clean_str(raw.get('batch_id')) or same_wave_defaults.get('batch_id'),
+            'attempt_id': _clean_str(raw.get('attempt_id')) or same_wave_defaults.get('attempt_id'),
+            'plan_id': _clean_str(raw.get('plan_id')) or same_wave_defaults.get('plan_id'),
+            'intent_id': _clean_str(raw.get('intent_id')) or same_wave_defaults.get('intent_id'),
+            'contract_sha256': sched_contract,
+            'scheduler_contract_sha256': sched_contract,
+            'wave_contract_sha256': wave_contract,
+            'wave_id': wave_id,
+            'wave_id_invalid': wave_id_invalid,
+            'evidence_id': _clean_str(raw.get('evidence_id')) or same_wave_defaults.get('evidence_id'),
+            'manager_report_sha256': _clean_str(raw.get('manager_report_sha256')) or same_wave_defaults.get('manager_report_sha256'),
+            'report_sha256': _clean_str(raw.get('report_sha256')) or same_wave_defaults.get('report_sha256'),
+            'release_digest': _clean_str(raw.get('release_digest')) or same_wave_defaults.get('release_digest'),
+            'package_id': _clean_str(raw.get('package_id')) or same_wave_defaults.get('package_id'),
+            'request_id': _clean_str(raw.get('request_id')) or same_wave_defaults.get('request_id'),
             'source': source,
         }
-        key = (rec['wave_task_id'], rec['scheduler_task_id'], rec['attempt_id'], rec['batch_id'], rec['package_id'], rec['request_id'])
+        key = (
+            rec['wave_task_id'],
+            rec['scheduler_task_id'],
+            rec['attempt_id'],
+            rec['batch_id'],
+            rec['package_id'],
+            rec['request_id'],
+            rec['evidence_id'],
+            rec['wave_id'],
+            rec['wave_id_invalid'],
+            rec['wave_contract_sha256'],
+            rec['scheduler_contract_sha256'],
+            rec['manager_report_sha256'],
+            rec['report_sha256'],
+            rec['release_digest'],
+        )
         if key not in seen:
             seen.add(key)
             links.append(rec)
@@ -260,12 +345,32 @@ def _resolve_wave_links(
             clean_ids.discard(None)
             if clean_ids and tid not in clean_ids:
                 return
+        single_wave = _clean_str(container.get('wave_task_id')) or _clean_str(container.get('bluezone_wave_task'))
+        outer_has_wave_id = 'wave_id' in container and container.get('wave_id') is not None
+        outer_wave_id = _safe_wave_id(container.get('wave_id')) if outer_has_wave_id else None
+        outer_defaults = {
+            'wave_task_id': single_wave,
+            'scheduler_run_id': _clean_str(container.get('scheduler_run_id')) or _clean_str(container.get('run_id')),
+            'batch_id': _clean_str(container.get('batch_id')),
+            'attempt_id': _clean_str(container.get('attempt_id')),
+            'plan_id': _clean_str(container.get('plan_id')),
+            'intent_id': _clean_str(container.get('intent_id')),
+            'scheduler_contract_sha256': _clean_str(container.get('scheduler_contract_sha256')),
+            'wave_contract_sha256': _clean_str(container.get('wave_contract_sha256')),
+            'wave_id': outer_wave_id,
+            'wave_id_invalid': outer_has_wave_id and outer_wave_id is None,
+            'evidence_id': _clean_str(container.get('evidence_id')),
+            'manager_report_sha256': _clean_str(container.get('manager_report_sha256')),
+            'report_sha256': _clean_str(container.get('report_sha256')),
+            'release_digest': _clean_str(container.get('release_digest')),
+            'package_id': _clean_str(container.get('package_id')),
+            'request_id': _clean_str(container.get('request_id')),
+        }
         for field in ('wave_task_links', 'bluezone_wave_links', 'scheduler_task_links'):
             entries = container.get(field)
             if isinstance(entries, list):
                 for entry in entries:
-                    _add_entry(entry, source)
-        single_wave = _clean_str(container.get('wave_task_id')) or _clean_str(container.get('bluezone_wave_task'))
+                    _add_entry(entry, source, defaults=outer_defaults)
         if single_wave:
             has_sched_scope = (
                 check_task_id
@@ -273,19 +378,14 @@ def _resolve_wave_links(
                 or (isinstance(declared_ids, list) and tid in {_clean_str(item) for item in declared_ids})
             )
             if has_sched_scope:
-                _add_entry({**container, 'wave_task_id': single_wave}, source)
+                _add_entry({**container, 'wave_task_id': single_wave}, source, defaults=outer_defaults)
 
     if isinstance(meta, dict):
         _ingest_container(meta, 'meta', check_task_id=True)
 
-    task_row = store._db.execute('SELECT constraints FROM tasks WHERE task_id=?', (tid,)).fetchone()
-    if task_row and task_row[0]:
-        try:
-            constraints = json.loads(task_row[0])
-            if isinstance(constraints, dict):
-                _ingest_container(constraints, 'task_constraints', check_task_id=True)
-        except ValueError:
-            pass
+    constraints = _task_constraints(store, tid)
+    if constraints:
+        _ingest_container(constraints, 'task_constraints', check_task_id=True)
 
     link_obs = store._db.execute(
         "SELECT obs_id, \"values\" FROM observations WHERE task_id=? AND kind IN ('lab_dispatch', 'bluezone_wave_link', 'wave_link', 'lab_request') ORDER BY created DESC, rowid DESC",
@@ -304,8 +404,323 @@ def _resolve_wave_links(
     return linked_ids, links
 
 
+def _wave_lab_candidates(wave_id: str | None, wave_lab_roots: tuple[Path, ...]) -> list[Path]:
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for root in wave_lab_roots:
+        try:
+            root_resolved = Path(root).expanduser().resolve(strict=True)
+        except OSError:
+            continue
+        if not root_resolved.is_dir():
+            continue
+        probes: list[Path] = []
+        if wave_id is not None:
+            probes.append(root_resolved / wave_id / 'wave-lab')
+            if root_resolved.name == wave_id:
+                probes.append(root_resolved / 'wave-lab')
+            if root_resolved.name == 'wave-lab' and root_resolved.parent.name == wave_id:
+                probes.append(root_resolved)
+        elif root_resolved.name == 'wave-lab':
+            probes.append(root_resolved)
+        for cand in probes:
+            try:
+                if cand.is_symlink():
+                    continue
+                resolved = cand.resolve(strict=True)
+                if resolved != cand or not resolved.is_relative_to(root_resolved) or not resolved.is_dir():
+                    continue
+                db_path = resolved / 'factory.sqlite'
+                if db_path.is_symlink() or not db_path.is_file() or db_path.resolve(strict=True) != db_path:
+                    continue
+            except OSError:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(resolved)
+    return candidates
+
+
+def _verify_cross_store_observation(
+    wave_store: Store,
+    wave_tid: str,
+    obs_id: str,
+    lval: dict[str, Any],
+    source_artifacts: Any,
+    link: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(source_artifacts, list) or not all(isinstance(a, str) for a in source_artifacts):
+        return ['cross-store source_artifacts must be a list of strings']
+    pinned_mgr_sha = _clean_str(link.get('manager_report_sha256'))
+    pinned_report_sha = _clean_str(link.get('report_sha256'))
+    if not pinned_mgr_sha and not pinned_report_sha:
+        return ['cross-store dispatch receipt lacks pinned report digests']
+
+    envelope: dict[str, Any] | None = None
+    req_id = _clean_str(link.get('request_id')) or _clean_str(lval.get('request_id'))
+    if pinned_mgr_sha:
+        if not req_id:
+            errors.append('cross-store request_id missing for manager_report_sha256 check')
+        else:
+            env_aid = f'{req_id}:report.json'
+            if env_aid not in source_artifacts:
+                errors.append(f'cross-store observation missing envelope artifact {env_aid}')
+            else:
+                try:
+                    env_bytes = wave_store.artifact_bytes(wave_tid, env_aid)
+                    parsed = json.loads(env_bytes.decode('utf-8'))
+                    if not isinstance(parsed, dict):
+                        raise ValueError('envelope must be a JSON object')
+                    envelope = parsed
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f'cross-store envelope read failed: {exc}')
+                if envelope is not None:
+                    body = envelope.get('body')
+                    if (
+                        envelope.get('request_id') != req_id
+                        or envelope.get('type') != 'report'
+                        or envelope.get('sender') != 'lab'
+                        or not isinstance(body, dict)
+                    ):
+                        errors.append('cross-store envelope header invalid')
+                    else:
+                        actual_mgr_sha = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
+                        if actual_mgr_sha != pinned_mgr_sha:
+                            errors.append(f'cross-store manager_report_sha256 mismatch: actual={actual_mgr_sha}, expected={pinned_mgr_sha}')
+                        if lval.get('request_id') != req_id or lval.get('package_id') != body.get('package_id'):
+                            errors.append('cross-store observation identity differs from report envelope')
+                        if lval.get('valid') is True:
+                            for field in ('outcome', 'results', 'checks', 'not_run'):
+                                if lval.get(field) != body.get(field):
+                                    errors.append(f'cross-store observation {field} differs from report envelope')
+
+    if pinned_report_sha:
+        raw_files = lval.get('files') if isinstance(lval.get('files'), list) else []
+        file_entry = next(
+            (item for item in raw_files if isinstance(item, dict) and item.get('name') == 'lab-report.json'),
+            None,
+        )
+        if file_entry is None:
+            errors.append('cross-store observation missing lab-report.json attachment entry')
+        else:
+            file_aid = _clean_str(file_entry.get('artifact_id'))
+            if not file_aid or file_aid not in source_artifacts:
+                errors.append('cross-store lab-report.json artifact_id not in source_artifacts')
+            else:
+                try:
+                    stored = wave_store.read_artifact(wave_tid, file_aid)
+                    if stored.get('sha256') != pinned_report_sha or file_entry.get('sha256') != pinned_report_sha:
+                        errors.append(f'cross-store report_sha256 mismatch: actual={stored.get("sha256")}, expected={pinned_report_sha}')
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f'cross-store lab-report.json verification failed: {exc}')
+        if envelope is not None:
+            env_files = envelope.get('files') if isinstance(envelope.get('files'), list) else []
+            env_match = next(
+                (item for item in env_files if isinstance(item, dict) and item.get('name') == 'lab-report.json'),
+                None,
+            )
+            if env_match is None or env_match.get('sha256') != pinned_report_sha:
+                errors.append('cross-store envelope files entry differs from report_sha256')
+    return errors
+
+
+def _fetch_cross_store_lab_rows(
+    task_links: list[dict[str, Any]],
+    wave_lab_roots: tuple[Path, ...],
+) -> tuple[list[tuple[str, str, str, Any, str]], list[dict[str, Any]], list[dict[str, Any]]]:
+    fetched: list[tuple[str, str, str, Any, str]] = []
+    quarantined: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    if not wave_lab_roots:
+        return fetched, quarantined, failures
+
+    seen_refs: set[tuple[str, str, str | None, str | None, str | None]] = set()
+    for link in task_links:
+        evidence_id = _clean_str(link.get('evidence_id'))
+        if not evidence_id:
+            continue
+        wave_tid = link['wave_task_id']
+        if link.get('wave_id_invalid'):
+            failures.append({
+                'evidence_id': evidence_id,
+                'task_id': wave_tid,
+                'created': None,
+                'valid': False,
+                'verdict': 'invalid',
+                'outcome': None,
+                'request_id': _clean_str(link.get('request_id')),
+                'package_id': _clean_str(link.get('package_id')),
+                'release_digest': _clean_str(link.get('release_digest')),
+                'attempt_id': _clean_str(link.get('attempt_id')),
+                'problems': ['invalid wave_id in dispatch receipt'],
+                'mismatch_reasons': ['invalid wave_id in dispatch receipt'],
+                'source_store': 'wave-lab',
+            })
+            continue
+        ref_key = (
+            wave_tid,
+            evidence_id,
+            link.get('wave_id'),
+            link.get('manager_report_sha256'),
+            link.get('report_sha256'),
+        )
+        if ref_key in seen_refs:
+            continue
+        seen_refs.add(ref_key)
+        if not link.get('manager_report_sha256') and not link.get('report_sha256'):
+            failures.append({
+                'evidence_id': evidence_id,
+                'task_id': wave_tid,
+                'created': None,
+                'valid': False,
+                'verdict': 'invalid',
+                'outcome': None,
+                'request_id': _clean_str(link.get('request_id')),
+                'package_id': _clean_str(link.get('package_id')),
+                'release_digest': _clean_str(link.get('release_digest')),
+                'attempt_id': _clean_str(link.get('attempt_id')),
+                'problems': ['cross-store dispatch receipt lacks pinned report digests'],
+                'mismatch_reasons': ['cross-store dispatch receipt lacks pinned report digests'],
+                'source_store': 'wave-lab',
+            })
+            continue
+
+        candidates = _wave_lab_candidates(link.get('wave_id'), wave_lab_roots)
+        found_row = False
+        for cand in candidates:
+            try:
+                wave_store = Store.open_readonly(cand)
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                row = wave_store._db.execute(
+                    'SELECT task_id, obs_id, "values", source_artifacts, created FROM observations '
+                    'WHERE task_id=? AND obs_id=? AND kind=?',
+                    (wave_tid, evidence_id, 'lab_report'),
+                ).fetchone()
+                if row is None:
+                    continue
+                found_row = True
+                obs_task_id, obs_id, raw_val, raw_artifacts, created = row
+                try:
+                    lval = json.loads(raw_val)
+                    if not isinstance(lval, dict):
+                        raise ValueError('lab_report values must be a JSON object')
+                    source_artifacts = json.loads(raw_artifacts)
+                except (TypeError, ValueError) as exc:
+                    q = {
+                        'evidence_id': obs_id,
+                        'task_id': obs_task_id,
+                        'created': _json_safe(created),
+                        'valid': False,
+                        'verdict': 'invalid',
+                        'outcome': None,
+                        'request_id': _clean_str(link.get('request_id')),
+                        'package_id': _clean_str(link.get('package_id')),
+                        'release_digest': _clean_str(link.get('release_digest')),
+                        'attempt_id': _clean_str(link.get('attempt_id')),
+                        'problems': [f'Malformed lab_report JSON: {exc}'],
+                        'mismatch_reasons': ['malformed lab_report JSON; scope could not be verified'],
+                        'quarantined': True,
+                        'source_store': 'wave-lab',
+                    }
+                    quarantined.append(q)
+                    break
+                verify_errors = _verify_cross_store_observation(
+                    wave_store, obs_task_id, obs_id, lval, source_artifacts, link,
+                )
+                if verify_errors:
+                    failures.append(_report_summary(
+                        obs_task_id,
+                        obs_id,
+                        created,
+                        lval,
+                        extra={'mismatch_reasons': verify_errors, 'source_store': 'wave-lab'},
+                    ))
+                    break
+                fetched.append((obs_task_id, obs_id, raw_val, created, 'wave-lab'))
+                break
+            finally:
+                wave_store.close()
+        if not found_row and not candidates:
+            failures.append({
+                'evidence_id': evidence_id,
+                'task_id': wave_tid,
+                'created': None,
+                'valid': False,
+                'verdict': 'none',
+                'outcome': None,
+                'request_id': _clean_str(link.get('request_id')),
+                'package_id': _clean_str(link.get('package_id')),
+                'release_digest': _clean_str(link.get('release_digest')),
+                'attempt_id': _clean_str(link.get('attempt_id')),
+                'problems': ['linked wave-lab store not found under configured roots'],
+                'mismatch_reasons': ['linked wave-lab store not found under configured roots'],
+                'source_store': 'wave-lab',
+            })
+    return fetched, quarantined, failures
+
+
+def _link_mismatch_reasons(
+    obs_task_id: str,
+    obs_id: str,
+    tid: str,
+    link: dict[str, Any],
+    lval: dict[str, Any],
+    *,
+    expected_contract_sha: str | None,
+    report_attempt: str | None,
+    report_pkg: str | None,
+    report_req: str | None,
+    report_wave_sha: str | None,
+    report_sched_sha: str | None,
+) -> list[str]:
+    reasons: list[str] = []
+    if link.get('attempt_id') and report_attempt != link['attempt_id']:
+        reasons.append(f"linked wave attempt_id mismatch: report={report_attempt}, expected={link['attempt_id']}")
+    if link.get('package_id') and report_pkg != link['package_id']:
+        reasons.append(f"linked wave package_id mismatch: report={report_pkg}, expected={link['package_id']}")
+    if link.get('request_id') and report_req != link['request_id']:
+        reasons.append(f"linked wave request_id mismatch: report={report_req}, expected={link['request_id']}")
+    if link.get('evidence_id') and obs_id != link['evidence_id']:
+        reasons.append(f"linked wave evidence_id mismatch: report={obs_id}, expected={link['evidence_id']}")
+    if link.get('wave_contract_sha256') and report_wave_sha != link['wave_contract_sha256']:
+        reasons.append(f"wave_contract_sha256 mismatch: report={report_wave_sha}, expected={link['wave_contract_sha256']}")
+    link_sched_sha = _clean_str(link.get('scheduler_contract_sha256')) or _clean_str(link.get('contract_sha256'))
+    if expected_contract_sha is not None:
+        if link_sched_sha is None:
+            reasons.append(f'scheduler_contract_sha256 missing on link; expected={expected_contract_sha}')
+        elif link_sched_sha != expected_contract_sha:
+            reasons.append(f'scheduler_contract_sha256 mismatch: link={link_sched_sha}, expected={expected_contract_sha}')
+    if report_sched_sha is not None:
+        if expected_contract_sha is not None and report_sched_sha != expected_contract_sha:
+            reasons.append(f'scheduler_contract_sha256 mismatch: report={report_sched_sha}, expected={expected_contract_sha}')
+        if link_sched_sha is not None and report_sched_sha != link_sched_sha:
+            reasons.append(f'scheduler_contract_sha256 mismatch: report={report_sched_sha}, link={link_sched_sha}')
+    declared_links = lval.get('scheduler_task_links')
+    if isinstance(declared_links, list) and declared_links:
+        matching_declared = [
+            item for item in declared_links
+            if isinstance(item, dict)
+            and _clean_str(item.get('scheduler_task_id')) == tid
+            and _clean_str(item.get('wave_task_id')) == obs_task_id
+        ]
+        if not matching_declared:
+            reasons.append(f'scheduler_task_links does not bind ({obs_task_id}, {tid})')
+        elif expected_contract_sha is not None:
+            declared_shas = [
+                _clean_str(item.get('scheduler_contract_sha256')) or _clean_str(item.get('contract_sha256'))
+                for item in matching_declared
+            ]
+            if not any(sha == expected_contract_sha for sha in declared_shas):
+                reasons.append(f'report scheduler_task_links contract_sha256 mismatch; expected={expected_contract_sha}')
+    return reasons
+
+
 def _check_report_binding(
     obs_task_id: str,
+    obs_id: str,
     tid: str,
     links: list[dict[str, Any]],
     lval: dict[str, Any],
@@ -338,37 +753,64 @@ def _check_report_binding(
             reasons.append(f'scheduler_task_links does not bind ({obs_task_id}, {tid})')
 
     matching_links = [item for item in links if item['wave_task_id'] == obs_task_id]
+    report_release = _clean_str(lval.get('release_digest'))
+    report_contract_sha = _clean_str(lval.get('contract_sha256'))
+    report_wave_sha_explicit = _clean_str(lval.get('wave_contract_sha256'))
+    report_sched_sha = _clean_str(lval.get('scheduler_contract_sha256'))
+    report_attempt = _clean_str(lval.get('attempt_id'))
+    report_pkg = _clean_str(lval.get('package_id'))
+    report_req = _clean_str(lval.get('request_id'))
+
     if obs_task_id != tid:
         if not matching_links:
             reasons.append(f'unlinked foreign task_id={obs_task_id}')
         declared_wave = _clean_str(lval.get('wave_task_id'))
         if declared_wave is not None and declared_wave != obs_task_id:
             reasons.append(f'wave_task_id mismatch: report={declared_wave}, expected={obs_task_id}')
+        if report_wave_sha_explicit and report_contract_sha and report_wave_sha_explicit != report_contract_sha:
+            reasons.append(f'wave_contract_sha256 conflicts with contract_sha256: {report_wave_sha_explicit} != {report_contract_sha}')
+        report_wave_sha = report_wave_sha_explicit or report_contract_sha
+        if expected_release is not None:
+            link_has_release = any(item.get('release_digest') == expected_release for item in matching_links)
+            if report_release != expected_release and not (report_release is None and link_has_release):
+                reasons.append(f'release_digest mismatch: report={report_release}, expected={expected_release}')
+        if matching_links:
+            per_link_errors = [
+                _link_mismatch_reasons(
+                    obs_task_id,
+                    obs_id,
+                    tid,
+                    item,
+                    lval,
+                    expected_contract_sha=expected_contract_sha,
+                    report_attempt=report_attempt,
+                    report_pkg=report_pkg,
+                    report_req=report_req,
+                    report_wave_sha=report_wave_sha,
+                    report_sched_sha=report_sched_sha,
+                )
+                for item in matching_links
+            ]
+            if all(per_link_errors):
+                # Prefer the closest link's error list so diagnostics stay specific.
+                reasons.extend(min(per_link_errors, key=len))
+    else:
+        if expected_release is not None and report_release != expected_release:
+            reasons.append(f'release_digest mismatch: report={report_release}, expected={expected_release}')
+        if expected_contract_sha is not None:
+            if report_contract_sha is None:
+                reasons.append(f'contract_sha256 missing; expected={expected_contract_sha}')
+            elif report_contract_sha != expected_contract_sha:
+                reasons.append(f'contract_sha256 mismatch: report={report_contract_sha}, expected={expected_contract_sha}')
 
-    report_release = _clean_str(lval.get('release_digest'))
-    if expected_release is not None and report_release != expected_release:
-        reasons.append(f'release_digest mismatch: report={report_release}, expected={expected_release}')
-
-    report_contract_sha = _clean_str(lval.get('contract_sha256'))
-    if expected_contract_sha is not None and report_contract_sha is not None and report_contract_sha != expected_contract_sha:
-        reasons.append(f'contract_sha256 mismatch: report={report_contract_sha}, expected={expected_contract_sha}')
-
-    report_attempt = _clean_str(lval.get('attempt_id'))
     if expected_attempt is not None and report_attempt != expected_attempt:
         reasons.append(f'attempt_id mismatch: report={report_attempt}, expected={expected_attempt}')
-    elif obs_task_id != tid and matching_links:
-        link_attempts = {item['attempt_id'] for item in matching_links if item.get('attempt_id')}
-        if link_attempts and report_attempt not in link_attempts:
-            reasons.append(f'linked wave attempt_id mismatch: report={report_attempt}, expected={sorted(link_attempts)}')
-
-    report_pkg = _clean_str(lval.get('package_id'))
     if expected_package is not None and report_pkg != expected_package:
         reasons.append(f'package_id mismatch: report={report_pkg}, expected={expected_package}')
-    report_req = _clean_str(lval.get('request_id'))
     if expected_request is not None and report_req != expected_request:
         reasons.append(f'request_id mismatch: report={report_req}, expected={expected_request}')
 
-    return not reasons, reasons
+    return not reasons, list(dict.fromkeys(reasons))
 
 
 def _report_summary(obs_task_id: str, obs_id: str, created: Any, lval: dict[str, Any], *, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -439,56 +881,80 @@ def _evaluate_result_row(ritem: dict[str, Any], index: int) -> dict[str, Any]:
     status = 'missing'
     effective_stat = declared_stat or ('median' if samples_list else 'single')
     statistic_source = 'declared' if declared_stat else ('default_median' if samples_list else 'reported')
+    derived_value: float | None = None
+    statistic_mismatch = False
+
+    def _compute_sample_stat(stat: str) -> tuple[float | None, str | None]:
+        if stat == 'median':
+            return float(statistics.median(valid_samples)), None
+        if stat == 'mean':
+            return float(statistics.fmean(valid_samples)), None
+        if stat == 'min':
+            return float(min(valid_samples)), None
+        if stat == 'max':
+            return float(max(valid_samples)), None
+        if stat in ('single', 'ratio'):
+            if len(valid_samples) == 1:
+                return valid_samples[0], None
+            return None, f'{stat} statistic requires exactly 1 sample'
+        return None, f'unsupported statistic {stat!r}'
 
     if invalid_reasons:
         status = 'invalid'
         value_source = 'invalid'
         value = None
     elif has_explicit_value and explicit_value is not None:
-        status = 'valid'
-        value_source = 'reported'
-        value = explicit_value
         if declared_stat and declared_stat not in _SUPPORTED_STATISTICS:
             status = 'invalid'
             value_source = 'invalid'
             value = None
             invalid_reasons.append(f'unsupported statistic {declared_stat!r}')
+        else:
+            status = 'valid'
+            value_source = 'reported'
+            value = explicit_value
+            if samples_list is not None and valid_samples:
+                check_stat = declared_stat or 'median'
+                if check_stat == 'ratio' and len(valid_samples) != 1:
+                    derived_value = None
+                else:
+                    computed, stat_err = _compute_sample_stat(check_stat)
+                    if stat_err is not None:
+                        status = 'invalid'
+                        value_source = 'invalid'
+                        value = None
+                        invalid_reasons.append(stat_err)
+                    elif computed is not None:
+                        derived_value = computed
+                        if not math.isclose(explicit_value, computed, rel_tol=1e-6, abs_tol=1e-9):
+                            status = 'invalid'
+                            value_source = 'invalid'
+                            value = None
+                            statistic_mismatch = True
+                            invalid_reasons.append(
+                                f'reported value {explicit_value} disagrees with derived {check_stat} {computed}'
+                            )
     elif samples_list is not None and valid_samples:
         stat = declared_stat or 'median'
         effective_stat = stat
         statistic_source = 'declared' if declared_stat else 'default_median'
-        if stat == 'median':
-            value = float(statistics.median(valid_samples))
-            status = 'valid'
-            value_source = 'derived'
-        elif stat == 'mean':
-            value = float(statistics.fmean(valid_samples))
-            status = 'valid'
-            value_source = 'derived'
-        elif stat == 'min':
-            value = float(min(valid_samples))
-            status = 'valid'
-            value_source = 'derived'
-        elif stat == 'max':
-            value = float(max(valid_samples))
-            status = 'valid'
-            value_source = 'derived'
-        elif stat in ('single', 'ratio'):
-            if len(valid_samples) == 1:
-                value = valid_samples[0]
-                status = 'valid'
-                value_source = 'derived'
-            else:
-                status = 'invalid'
-                value_source = 'invalid'
-                invalid_reasons.append(f'{stat} statistic requires exactly 1 sample')
-        else:
+        computed, stat_err = _compute_sample_stat(stat)
+        if stat_err is not None:
             status = 'invalid'
             value_source = 'invalid'
-            invalid_reasons.append(f'unsupported statistic {stat!r}')
+            invalid_reasons.append(stat_err)
+        else:
+            derived_value = computed
+            value = computed
+            status = 'valid'
+            value_source = 'derived'
 
+    canonical_test = _canonical_test_key(test_id, arm, request)
+    req_base = _request_base(request)
+    phase = _condition_phase(request, test_id) or ''
     return {
         'key': [test_id, arm, request or condition, metric, unit, effective_stat],
+        'condition_key': [canonical_test, req_base, phase],
         'test_id': test_id,
         'arm': arm,
         'request': request,
@@ -499,6 +965,8 @@ def _evaluate_result_row(ritem: dict[str, Any], index: int) -> dict[str, Any]:
         'statistic_source': statistic_source,
         'value': value,
         'reported_value': _json_safe(ritem.get('value')) if has_explicit_value else None,
+        'derived_value': derived_value,
+        'statistic_mismatch': statistic_mismatch,
         'value_source': value_source,
         'status': status,
         'invalid_reasons': invalid_reasons,
@@ -509,13 +977,20 @@ def _evaluate_result_row(ritem: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
 
+def _baseline_condition_key(row: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    req_base = _request_base(row['request'])
+    phase = _condition_phase(row['request'], row['test_id']) or ''
+    test_key = _canonical_test_key(row['test_id'], row['arm'], row['request'])
+    if not test_key and not req_base and not phase:
+        return None
+    return (test_key, req_base, phase, row['metric'])
+
+
 def _baseline_match_key(row: dict[str, Any]) -> tuple[str, ...] | None:
-    phase = _condition_phase(row['request'], row['test_id'])
-    if row['request'] or phase:
-        return ('req', row['request'], phase or '', row['metric'], row['unit'], row['statistic'])
-    if row['test_id']:
-        return ('test', row['test_id'], row['metric'], row['unit'], row['statistic'])
-    return None
+    ckey = _baseline_condition_key(row)
+    if ckey is None:
+        return None
+    return (*ckey, row['unit'], row['statistic'])
 
 
 def _attach_comparisons(
@@ -525,12 +1000,16 @@ def _attach_comparisons(
 ) -> None:
     baseline_name = ref_arm.get('arm')
     base_by_key: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    base_by_cond: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     if baseline_name:
         for row in rows:
             if row['arm'] == baseline_name and row['status'] == 'valid' and row['value'] is not None:
                 mkey = _baseline_match_key(row)
+                ckey = _baseline_condition_key(row)
                 if mkey is not None:
                     base_by_key.setdefault(mkey, []).append(row)
+                if ckey is not None:
+                    base_by_cond.setdefault(ckey, []).append(row)
 
     for row in rows:
         spec = metric_specs.get(row['metric']) or {}
@@ -543,6 +1022,7 @@ def _attach_comparisons(
         row['delta'] = None
         row['change_pct'] = None
         row['speedup_x'] = None
+        row['comparison_issue'] = None
 
         if is_ref:
             row['verdict'] = 'reference' if row['status'] == 'valid' else row['status']
@@ -556,6 +1036,18 @@ def _attach_comparisons(
         matches = base_by_key.get(mkey, []) if mkey is not None else []
         if len(matches) != 1:
             row['verdict'] = 'undetermined'
+            if len(matches) > 1:
+                row['comparison_issue'] = 'ambiguous baseline match'
+            else:
+                ckey = _baseline_condition_key(row)
+                cond_matches = base_by_cond.get(ckey, []) if ckey is not None else []
+                if cond_matches:
+                    base_units = sorted({b['unit'] or 'none' for b in cond_matches})
+                    base_stats = sorted({b['statistic'] or 'none' for b in cond_matches})
+                    if row['unit'] not in {b['unit'] for b in cond_matches}:
+                        row['comparison_issue'] = f"incompatible unit: {row['unit'] or 'none'} vs {', '.join(base_units)}"
+                    elif row['statistic'] not in {b['statistic'] for b in cond_matches}:
+                        row['comparison_issue'] = f"incompatible statistic: {row['statistic'] or 'none'} vs {', '.join(base_stats)}"
             continue
         base_val = matches[0]['value']
         val = row['value']
@@ -582,45 +1074,91 @@ def _build_lab_readback(
     tid: str,
     meta: dict[str, Any],
     release_view: dict[str, Any] | None,
+    *,
+    wave_lab_roots: tuple[Path, ...] = (),
+    release_error: str | None = None,
 ) -> dict[str, Any] | None:
     linked_wave_ids, task_links = _resolve_wave_links(store, tid, meta)
-    query_tids = [tid, *linked_wave_ids]
-    placeholders = ','.join('?' for _ in query_tids)
-    lab_rows = store._db.execute(
-        f'SELECT task_id, obs_id, "values", created FROM observations '
-        f'WHERE task_id IN ({placeholders}) AND kind=? ORDER BY created DESC, rowid DESC',
-        (*query_tids, 'lab_report'),
-    ).fetchall()
-    if not lab_rows:
-        return None
-
+    constraints = _task_constraints(store, tid)
     expected_release = _clean_str((release_view or {}).get('release_digest'))
     expected_contract_sha = (
         _clean_str(((release_view or {}).get('contract') or {}).get('sha256'))
         or _clean_str(meta.get('contract_sha256'))
+        or _clean_str(constraints.get('contract_sha256'))
     )
+    if release_error is None and release_view is not None and expected_contract_sha is None:
+        release_error = 'release missing contract sha256'
     expected_attempt = _clean_str(meta.get('attempt_id'))
     expected_package = _clean_str(meta.get('package_id'))
     expected_request = _clean_str(meta.get('request_id'))
 
-    applicable_valid: list[tuple[str, str, Any, dict[str, Any]]] = []
-    applicable_rejected: list[tuple[str, str, Any, dict[str, Any]]] = []
-    applicable_order: list[tuple[str, str, Any, dict[str, Any]]] = []
-    unmatched_reports: list[dict[str, Any]] = []
+    query_tids = [tid, *linked_wave_ids]
+    placeholders = ','.join('?' for _ in query_tids)
+    local_rows = store._db.execute(
+        f'SELECT task_id, obs_id, "values", created FROM observations '
+        f'WHERE task_id IN ({placeholders}) AND kind=? ORDER BY created DESC, rowid DESC',
+        (*query_tids, 'lab_report'),
+    ).fetchall()
+    combined_rows: list[tuple[str, str, str, Any, str]] = [
+        (obs_task_id, obs_id, raw_val, created, 'scheduler')
+        for obs_task_id, obs_id, raw_val, created in local_rows
+    ]
+    cross_rows, cross_quarantined, cross_failures = _fetch_cross_store_lab_rows(task_links, wave_lab_roots)
+    seen_obs = {(t, o) for t, o, _, _, _ in combined_rows}
+    for row in cross_rows:
+        if (row[0], row[1]) not in seen_obs:
+            combined_rows.append(row)
+            seen_obs.add((row[0], row[1]))
+    if not combined_rows and not cross_quarantined and not cross_failures:
+        return None
+    combined_rows.sort(key=lambda r: (float(r[3]) if isinstance(r[3], (int, float)) else 0.0), reverse=True)
 
-    for obs_task_id, obs_id, raw_val, created in lab_rows:
+    applicable_valid: list[tuple[str, str, Any, dict[str, Any], str]] = []
+    applicable_rejected: list[tuple[str, str, Any, dict[str, Any], str]] = []
+    applicable_order: list[tuple[str, str, Any, dict[str, Any], str]] = []
+    unmatched_reports: list[dict[str, Any]] = list(cross_failures)
+    quarantined_reports: list[dict[str, Any]] = list(cross_quarantined)
+    unmatched_reports.extend(cross_quarantined)
+
+    for obs_task_id, obs_id, raw_val, created, source_store in combined_rows:
         try:
             lval = json.loads(raw_val)
             if not isinstance(lval, dict):
                 raise ValueError('lab_report values must be a JSON object')
         except (TypeError, ValueError) as exc:
-            bad = {'valid': False, 'verdict': 'invalid', 'problems': [f'Malformed lab_report JSON: {exc}']}
-            applicable_rejected.append((obs_task_id, obs_id, created, bad))
-            applicable_order.append((obs_task_id, obs_id, created, bad))
+            quarantined = {
+                'evidence_id': obs_id,
+                'task_id': obs_task_id,
+                'created': _json_safe(created),
+                'valid': False,
+                'verdict': 'invalid',
+                'outcome': None,
+                'request_id': None,
+                'package_id': None,
+                'release_digest': None,
+                'attempt_id': None,
+                'problems': [f'Malformed lab_report JSON: {exc}'],
+                'mismatch_reasons': ['malformed lab_report JSON; scope could not be verified'],
+                'quarantined': True,
+                'source_store': source_store,
+            }
+            quarantined_reports.append(quarantined)
+            unmatched_reports.append(quarantined)
+            continue
+
+        if release_error is not None:
+            unmatched_reports.append(_report_summary(
+                obs_task_id,
+                obs_id,
+                created,
+                lval,
+                extra={'mismatch_reasons': [f'unreadable release: {release_error}'], 'source_store': source_store},
+            ))
             continue
 
         matched, mismatch_reasons = _check_report_binding(
             obs_task_id,
+            obs_id,
             tid,
             task_links,
             lval,
@@ -631,18 +1169,24 @@ def _build_lab_readback(
             expected_request=expected_request,
         )
         if not matched:
-            unmatched_reports.append(_report_summary(obs_task_id, obs_id, created, lval, extra={'mismatch_reasons': mismatch_reasons}))
+            unmatched_reports.append(_report_summary(
+                obs_task_id,
+                obs_id,
+                created,
+                lval,
+                extra={'mismatch_reasons': mismatch_reasons, 'source_store': source_store},
+            ))
             continue
 
-        applicable_order.append((obs_task_id, obs_id, created, lval))
+        applicable_order.append((obs_task_id, obs_id, created, lval, source_store))
         if lval.get('valid') is True:
-            applicable_valid.append((obs_task_id, obs_id, created, lval))
+            applicable_valid.append((obs_task_id, obs_id, created, lval, source_store))
         else:
-            applicable_rejected.append((obs_task_id, obs_id, created, lval))
+            applicable_rejected.append((obs_task_id, obs_id, created, lval, source_store))
 
     selected = applicable_valid[0] if applicable_valid else (applicable_rejected[0] if applicable_rejected else None)
     latest_attempt = applicable_order[0] if applicable_order else None
-    rejected_summaries = [_report_summary(t, o, c, v) for t, o, c, v in applicable_rejected]
+    rejected_summaries = [_report_summary(t, o, c, v, extra={'source_store': s}) for t, o, c, v, s in applicable_rejected]
     latest_rejected = rejected_summaries[0] if rejected_summaries else None
     latest_attempt_status = (
         _report_summary(
@@ -650,12 +1194,20 @@ def _build_lab_readback(
             latest_attempt[1],
             latest_attempt[2],
             latest_attempt[3],
-            extra={'differs_from_selected': selected is None or latest_attempt[1] != selected[1] or latest_attempt[0] != selected[0]},
+            extra={
+                'source_store': latest_attempt[4],
+                'differs_from_selected': selected is None or latest_attempt[1] != selected[1] or latest_attempt[0] != selected[0],
+            },
         )
         if latest_attempt is not None
         else None
     )
-    binding = {
+    latest_rejected_after_selected = bool(
+        latest_attempt_status is not None
+        and latest_attempt_status.get('differs_from_selected')
+        and not latest_attempt_status.get('valid')
+    )
+    binding: dict[str, Any] = {
         'scheduler_task_id': tid,
         'expected_release_digest': expected_release,
         'expected_contract_sha256': expected_contract_sha,
@@ -664,6 +1216,8 @@ def _build_lab_readback(
         'expected_request_id': expected_request,
         'matched': selected is not None,
     }
+    if release_error is not None:
+        binding['release_error'] = release_error
 
     if selected is None:
         return {
@@ -671,6 +1225,7 @@ def _build_lab_readback(
             'readback_schema': 'factory.lab-readback/2',
             'evidence_id': None,
             'evidence_task_id': None,
+            'source_store': None,
             'created': None,
             'request_id': None,
             'package_id': None,
@@ -684,7 +1239,11 @@ def _build_lab_readback(
             'valid': False,
             'verdict': 'none',
             'outcome': None,
-            'summary': 'No lab report matched the current task, release, and attempt bindings.' if unmatched_reports else None,
+            'summary': (
+                f'Release could not be verified: {release_error}'
+                if release_error is not None
+                else ('No lab report matched the current task, release, and attempt bindings.' if unmatched_reports else None)
+            ),
             'lab': None,
             'release_digest': expected_release,
             'admission_id': None,
@@ -704,11 +1263,13 @@ def _build_lab_readback(
             'problems': [],
             'latest_attempt_status': latest_attempt_status,
             'latest_rejected': latest_rejected,
+            'latest_rejected_after_selected': latest_rejected_after_selected,
             'rejected_reports': rejected_summaries,
+            'quarantined_reports': quarantined_reports,
             'unmatched_reports': unmatched_reports,
         }
 
-    obs_task_id, obs_id, created, lval = selected
+    obs_task_id, obs_id, created, lval, source_store = selected
     raw_results = lval.get('results') if isinstance(lval.get('results'), list) else []
     raw_checks = lval.get('checks') if isinstance(lval.get('checks'), list) else []
     is_valid = lval.get('valid') is True
@@ -753,6 +1314,7 @@ def _build_lab_readback(
         'readback_schema': 'factory.lab-readback/2',
         'evidence_id': obs_id,
         'evidence_task_id': obs_task_id,
+        'source_store': source_store,
         'created': _json_safe(created),
         'request_id': _clean_str(lval.get('request_id')),
         'package_id': _clean_str(lval.get('package_id')),
@@ -786,7 +1348,9 @@ def _build_lab_readback(
         'problems': [str(p) for p in (lval.get('problems') or [])] if isinstance(lval.get('problems'), list) else [],
         'latest_attempt_status': latest_attempt_status,
         'latest_rejected': latest_rejected,
+        'latest_rejected_after_selected': latest_rejected_after_selected,
         'rejected_reports': rejected_summaries,
+        'quarantined_reports': quarantined_reports,
         'unmatched_reports': unmatched_reports,
     }
 
@@ -799,11 +1363,17 @@ class FactorySchedulerService:
         root: str | Path | None = None,
         *,
         planner_root: str | Path | None = None,
+        wave_lab_roots: tuple[str | Path, ...] | list[str | Path] | None = None,
         factory_service=None,
     ):
         self.root = Path(root).expanduser().resolve() if root else default_root()
         self.root.mkdir(parents=True, exist_ok=True)
         self.planner_root = Path(planner_root).expanduser().resolve() if planner_root else ai_planner.default_root()
+        self.wave_lab_roots: tuple[Path, ...] = (
+            tuple(dict.fromkeys(Path(p).expanduser().resolve() for p in wave_lab_roots))
+            if wave_lab_roots is not None
+            else _configured_wave_lab_roots()
+        )
         self.factory_service = None
         self.active_controllers: dict[str, asyncio.Task] = {}
         if factory_service is not None:
@@ -978,6 +1548,7 @@ class FactorySchedulerService:
         store = ctrl.store
         # 1. Sealed Release (`factory.release/1`)
         release_view: dict[str, Any] | None = None
+        release_error: str | None = None
         rel_row = store._db.execute(
             "SELECT artifact_id, sha256, media_type, created FROM artifacts "
             "WHERE task_id=? AND (artifact_id LIKE 'release:%' OR media_type='application/vnd.factory.release+json') "
@@ -988,60 +1559,70 @@ class FactorySchedulerService:
             try:
                 rel_bytes = store.artifact_bytes(tid, rel_row[0])
                 rel_doc = json.loads(rel_bytes.decode('utf-8'))
-                if isinstance(rel_doc, dict) and rel_doc.get('schema') == release_mod.SCHEMA:
-                    raw_id = str(rel_row[0])
-                    rel_digest = (
-                        raw_id.split(':', 1)[1]
-                        if raw_id.startswith('release:') and len(raw_id.split(':', 1)[1]) == 64
-                        else release_mod.digest_of(rel_doc)
-                    )
-                    src = rel_doc.get('source') or {}
-                    src_bundle = src.get('bundle') or {}
-                    eng = rel_doc.get('engine') or {}
-                    pack = rel_doc.get('pack')
-                    pack_ident = release_mod.pack_identity(pack) if isinstance(pack, dict) and pack.get('members') else None
-                    launch = rel_doc.get('launch') or {}
-                    release_view = {
-                        'schema': rel_doc.get('schema'),
-                        'artifact_id': raw_id,
-                        'release_digest': rel_digest,
-                        'created': rel_row[3],
-                        'source_bundle': {
-                            'name': src_bundle.get('name'),
-                            'sha256': src_bundle.get('sha256'),
-                            'bytes': src_bundle.get('size'),
-                            'base_commit': src.get('base_commit'),
-                            'head_tree': src.get('head_tree'),
-                            'patch_sha256': (src.get('patch') or {}).get('sha256'),
-                            'recipe': (src.get('recipe') or {}).get('name'),
-                            'target_platform': src.get('target_platform'),
-                            'repository': src.get('repository'),
-                        } if src else None,
-                        'image': {
-                            'manifest_digest': (eng.get('manifest') or {}).get('digest'),
-                            'config_digest': (eng.get('config') or {}).get('digest'),
-                            'index_digest': eng.get('index_digest'),
-                            'platform': eng.get('platform'),
-                            'profile': (eng.get('requires') or {}).get('profile'),
-                            'requires': eng.get('requires'),
-                            'executable_path': (eng.get('executable') or {}).get('path'),
-                            'executable_sha256': (eng.get('executable') or {}).get('sha256'),
-                            'entrypoint': eng.get('entrypoint'),
-                            'repository': eng.get('repository'),
-                        } if eng else None,
-                        'pack': pack_ident,
-                        'launch': {
-                            'digest': launch.get('digest'),
-                            'arms': launch.get('arms') or {},
-                        } if launch else None,
-                        'contract': rel_doc.get('contract'),
-                        'run_record_blob': rel_doc.get('run_record'),
-                    }
-            except Exception:  # noqa: BLE001
+                if not isinstance(rel_doc, dict) or rel_doc.get('schema') != release_mod.SCHEMA:
+                    raise ValueError('invalid release document schema')
+                raw_id = str(rel_row[0])
+                rel_digest = (
+                    raw_id.split(':', 1)[1]
+                    if raw_id.startswith('release:') and len(raw_id.split(':', 1)[1]) == 64
+                    else release_mod.digest_of(rel_doc)
+                )
+                src = rel_doc.get('source') or {}
+                src_bundle = src.get('bundle') or {}
+                eng = rel_doc.get('engine') or {}
+                pack = rel_doc.get('pack')
+                pack_ident = release_mod.pack_identity(pack) if isinstance(pack, dict) and pack.get('members') else None
+                launch = rel_doc.get('launch') or {}
+                release_view = {
+                    'schema': rel_doc.get('schema'),
+                    'artifact_id': raw_id,
+                    'release_digest': rel_digest,
+                    'created': rel_row[3],
+                    'source_bundle': {
+                        'name': src_bundle.get('name'),
+                        'sha256': src_bundle.get('sha256'),
+                        'bytes': src_bundle.get('size'),
+                        'base_commit': src.get('base_commit'),
+                        'head_tree': src.get('head_tree'),
+                        'patch_sha256': (src.get('patch') or {}).get('sha256'),
+                        'recipe': (src.get('recipe') or {}).get('name'),
+                        'target_platform': src.get('target_platform'),
+                        'repository': src.get('repository'),
+                    } if src else None,
+                    'image': {
+                        'manifest_digest': (eng.get('manifest') or {}).get('digest'),
+                        'config_digest': (eng.get('config') or {}).get('digest'),
+                        'index_digest': eng.get('index_digest'),
+                        'platform': eng.get('platform'),
+                        'profile': (eng.get('requires') or {}).get('profile'),
+                        'requires': eng.get('requires'),
+                        'executable_path': (eng.get('executable') or {}).get('path'),
+                        'executable_sha256': (eng.get('executable') or {}).get('sha256'),
+                        'entrypoint': eng.get('entrypoint'),
+                        'repository': eng.get('repository'),
+                    } if eng else None,
+                    'pack': pack_ident,
+                    'launch': {
+                        'digest': launch.get('digest'),
+                        'arms': launch.get('arms') or {},
+                    } if launch else None,
+                    'contract': rel_doc.get('contract'),
+                    'run_record_blob': rel_doc.get('run_record'),
+                }
+            except Exception as exc:  # noqa: BLE001
                 release_view = None
+                release_error = str(exc) or type(exc).__name__
 
         # 2. Lab Measurement (`factory.lab-report/1` with `factory.lab-readback/2` multidimensional rows)
-        lab_view = _build_lab_readback(store, folder, tid, meta, release_view)
+        lab_view = _build_lab_readback(
+            store,
+            folder,
+            tid,
+            meta,
+            release_view,
+            wave_lab_roots=self.wave_lab_roots,
+            release_error=release_error,
+        )
 
         # 3. Terminal Decision (`accepted` / `rejected` / `paused` / `partial` / `running` / `pending`)
         dec_rows = store._db.execute(

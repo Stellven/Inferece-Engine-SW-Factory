@@ -205,3 +205,43 @@ test('rowValue honors even median, declared mean, and rejects boolean or non-fin
   assert.equal(unitConflict.D.value, undefined);
   assert.equal(unitConflict.D.invalid, true);
 });
+
+test('H10: distinct same-phase tests stay separate, cross-arm unit/stat mismatches refuse comparison, and reported-vs-derived conflicts are flagged', () => {
+  const h10Report = report('lab-req-h10', 7, {
+    results: [
+      { test_id: 'ttft-cold', arm: 'A', request: 'p512', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 10 },
+      { test_id: 'burst-cold', arm: 'A', request: 'p512', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 100 },
+      { test_id: 'unit-pair', arm: 'A', request: 'p1024', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 1000 },
+      { test_id: 'unit-pair', arm: 'B', request: 'p1024', metric: 'client_ttft_ms', unit: 's', statistic: 'median', value: 1 },
+      { test_id: 'stat-pair', arm: 'A', request: 'p2048', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 10 },
+      { test_id: 'stat-pair', arm: 'B', request: 'p2048', metric: 'client_ttft_ms', unit: 'ms', statistic: 'mean', value: 5 },
+      { test_id: 'stat-conflict', arm: 'B', request: 'p4096', metric: 'client_ttft_ms', unit: 'ms', statistic: 'mean', samples: [1, 2, 9], value: 99 },
+    ],
+  });
+  assert.equal(rowValue({ statistic: 'mean', samples: [1, 2, 9], value: 99 }), undefined);
+  const [parsed] = labResults(contract, [h10Report], files).reports;
+  const lines = parsed.tables.find((t) => t.metric.id === 'client_ttft_ms').lines;
+  const cold512Lines = lines.filter((line) => line.request === 'p512' && line.condition === 'cold');
+  assert.equal(cold512Lines.length, 2);
+  assert.deepEqual(
+    cold512Lines.map((line) => [line.testId, line.cells.A.value]).sort(),
+    [['burst-cold', 100], ['ttft-cold', 10]],
+  );
+  const unitLine = lines.find((line) => line.testId === 'unit-pair');
+  assert.equal(unitLine.cells.B.change, undefined);
+  assert.equal(unitLine.cells.B.speedup, undefined);
+  assert.equal(unitLine.cells.B.verdict, 'undetermined');
+  assert.match(unitLine.cells.B.comparisonError ?? '', /unit/i);
+  const statLine = lines.find((line) => line.testId === 'stat-pair');
+  assert.equal(statLine.cells.B.change, undefined);
+  assert.equal(statLine.cells.B.speedup, undefined);
+  assert.equal(statLine.cells.B.verdict, 'undetermined');
+  assert.match(statLine.cells.B.comparisonError ?? '', /statistic/i);
+  const conflictLine = lines.find((line) => line.testId === 'stat-conflict');
+  assert.equal(conflictLine.cells.B.value, undefined);
+  assert.equal(conflictLine.cells.B.invalid, true);
+  assert.equal(conflictLine.cells.B.statisticMismatch, true);
+  assert.equal(conflictLine.cells.B.reportedValue, 99);
+  assert.equal(conflictLine.cells.B.derivedValue, 4);
+  assert.ok((conflictLine.cells.B.invalidReasons ?? []).some((r) => /disagrees/i.test(r)));
+});

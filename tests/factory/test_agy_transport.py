@@ -977,3 +977,152 @@ print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response':
         assert exc_info.value.http_status == 502
     finally:
         relay.stop()
+
+
+def test_agy_162_init_model_thinking_tokens_and_nested_tool_guards(tmp_path: Path):
+    mode_file = tmp_path / 'mode162.txt'
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+mode = Path({str(mode_file)!r}).read_text(encoding='ascii').strip()
+if mode == 'ok':
+    print(json.dumps({{
+        'event': 'init',
+        'conversation_id': 'c1',
+        'init': {{'cwd': '.', 'model': 'gemini-helium-low', 'permission_mode': 'default', 'tools': ['read_file']}},
+    }}))
+    print(json.dumps({{'event': 'step_update', 'step_update': {{'status': 'running'}}}}))
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{
+            'conversation_id': 'c1',
+            'duration_seconds': 1.2,
+            'num_turns': 1,
+            'response': '{{"ok": true}}',
+            'status': 'SUCCESS',
+            'usage': {{
+                'input_tokens': 12870,
+                'output_tokens': 30,
+                'cache_read_tokens': 0,
+                'thinking_tokens': 24,
+                'total_tokens': 12900,
+            }},
+        }},
+    }}))
+elif mode == 'bad_thinking':
+    print(json.dumps({{
+        'event': 'init',
+        'conversation_id': 'c2',
+        'init': {{'cwd': '.', 'model': 'gemini-helium-low', 'permission_mode': 'default', 'tools': []}},
+    }}))
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{
+            'conversation_id': 'c2',
+            'num_turns': 1,
+            'response': 'OK',
+            'status': 'SUCCESS',
+            'usage': {{'input_tokens': 10, 'output_tokens': 5, 'thinking_tokens': True, 'total_tokens': 15}},
+        }},
+    }}))
+elif mode == 'init_mismatch':
+    print(json.dumps({{
+        'event': 'init',
+        'conversation_id': 'c3',
+        'init': {{'cwd': '.', 'model': 'wrong-model', 'permission_mode': 'default', 'tools': []}},
+    }}))
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{'conversation_id': 'c3', 'num_turns': 1, 'response': 'OK', 'status': 'SUCCESS'}},
+    }}))
+elif mode == 'num_turns_2':
+    print(json.dumps({{
+        'event': 'init',
+        'conversation_id': 'c4',
+        'init': {{'cwd': '.', 'model': 'gemini-helium-low', 'permission_mode': 'default', 'tools': ['read_file']}},
+    }}))
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{'conversation_id': 'c4', 'num_turns': 2, 'response': 'OK', 'status': 'SUCCESS'}},
+    }}))
+elif mode == 'step_tool_call':
+    print(json.dumps({{
+        'event': 'init',
+        'conversation_id': 'c5',
+        'init': {{'cwd': '.', 'model': 'gemini-helium-low', 'permission_mode': 'default', 'tools': ['read_file']}},
+    }}))
+    print(json.dumps({{'event': 'step_update', 'step_update': {{'type': 'tool_call', 'name': 'read_file'}}}}))
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{'conversation_id': 'c5', 'num_turns': 1, 'response': 'OK', 'status': 'SUCCESS'}},
+    }}))
+elif mode == 'unreported':
+    print(json.dumps({{
+        'event': 'result',
+        'result': {{'conversation_id': 'c6', 'num_turns': 1, 'response': 'OK', 'status': 'SUCCESS'}},
+    }}))
+""",
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        svc = relay.make_service()
+        pool = ModelPoolService(
+            tmp_path / 'pool162',
+            codex_service=_CountingFakeCodex(),
+            gemini_service=_CountingFakeGemini(),
+            agy_service=svc,
+        )
+
+        # 1) agy 1.6.2 init.model captured as cli_reported even without result.model; thinking_tokens preserved.
+        mode_file.write_text('ok', encoding='ascii')
+        reply = asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+        assert reply['identity']['cli_reported_model'] == 'gemini-helium-low'
+        assert reply['identity']['cli_confirmed_model'] == 'gemini-helium-low'
+        assert reply['identity']['effective_source'] == 'cli_reported'
+        assert reply['identity']['effective'] == 'gemini-helium-low'
+        assert reply['usage_known'] is True
+        assert reply['usage']['thinking_tokens'] == 24
+        assert reply['usage']['cached_input_tokens'] == 0
+
+        # 2) Bool thinking_tokens rejected (omitted, never coerced to 0/1).
+        mode_file.write_text('bad_thinking', encoding='ascii')
+        r_bad = asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+        assert r_bad['usage_known'] is True
+        assert 'thinking_tokens' not in r_bad['usage']
+
+        # 3) Mismatched init.model fails closed in ModelPoolService.
+        mode_file.write_text('init_mismatch', encoding='ascii')
+        with pytest.raises(AgyTunnelError) as mm_err:
+            asyncio.run(pool.invoke_governed('hi', model='agy/gemini-helium-low'))
+        assert mm_err.value.code == AgyErrorCode.INVALID_OUTPUT.value
+        assert mm_err.value.diagnostic_class == 'model_identity_mismatch'
+
+        # 4) num_turns > 1 fails closed with TOOLS_UNAVAILABLE (502).
+        mode_file.write_text('num_turns_2', encoding='ascii')
+        with pytest.raises(AgyTunnelError) as nt_err:
+            asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+        assert nt_err.value.code == AgyErrorCode.TOOLS_UNAVAILABLE.value
+        assert nt_err.value.http_status == 502
+
+        # 5) Nested tool_call inside step_update fails closed with TOOLS_UNAVAILABLE (502).
+        mode_file.write_text('step_tool_call', encoding='ascii')
+        with pytest.raises(AgyTunnelError) as st_err:
+            asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+        assert st_err.value.code == AgyErrorCode.TOOLS_UNAVAILABLE.value
+        assert st_err.value.http_status == 502
+
+        # 6) Fallback stays cli_unreported when both result.model and init.model are absent.
+        mode_file.write_text('unreported', encoding='ascii')
+        r_un = asyncio.run(svc.invoke_governed('hi', model='gemini-helium-low'))
+        assert r_un['identity']['cli_reported_model'] is None
+        assert r_un['identity']['effective_source'] == 'cli_unreported'
+    finally:
+        relay.stop()

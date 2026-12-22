@@ -1139,10 +1139,26 @@ def measurement_info(document):
     }
 
 
+def _is_none_sentinel(raw: str) -> bool:
+    from . import intent_compiler
+
+    rel = Path('compiler') / 'scripts' / 'grounding_checks.py'
+    candidates = (
+        intent_compiler.ontology_root() / rel,
+        Path(__file__).resolve().parents[2] / 'system-ontology' / rel,
+        Path(__file__).resolve().parent / 'system_ontology' / rel,
+    )
+    path = next(
+        (cand.resolve() for cand in candidates if cand.is_file()),
+        (intent_compiler._bundled_ontology_root() / rel).resolve(),
+    )
+    return bool(intent_compiler._load_script(path).is_none_sentinel(raw))
+
+
 def _normalize_report_ref(raw) -> dict | None:
     if isinstance(raw, str) and raw.strip():
         txt = raw.strip()
-        if txt.lower().startswith('none'):
+        if _is_none_sentinel(txt):
             return None
         return {'ref': txt}
     if isinstance(raw, dict) and raw:
@@ -1173,6 +1189,8 @@ def _semantic_arm_role(arm: dict, idx: int, total: int) -> str:
         return 'reference'
     if aid in {'on', 'combined'}:
         return 'combined'
+    if aid == 'off':
+        return 'baseline'
     if idx == 0 and total > 1:
         return 'reference'
     return 'candidate'

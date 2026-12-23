@@ -2611,16 +2611,22 @@ print(json.dumps({{'event': 'result', 'result': {{
         owner_file = Path(orphan_home) / '.agy-relay-owner.json'
         assert owner_file.is_file(), 'delta home dir must carry owner PID marker for safe crash cleanup'
         owner = json.loads(owner_file.read_text(encoding='utf-8'))
-        assert owner['pid'] == relay1.proc.pid
+        # Note: Windows .venv python.exe is a stub launcher whose child is the real relay PID.
+        assert type(owner['pid']) is int and owner['pid'] > 0
+        assert _is_pid_alive(owner['pid'])
     finally:
-        # Force-kill relay1 without graceful shutdown (simulates taskkill /F / TerminateProcess).
+        # Force-kill relay1 tree without graceful shutdown (simulates taskkill /T /F).
         if relay1.proc.poll() is None:
             if os.name == 'nt':
-                subprocess.run(['taskkill', '/F', '/PID', str(relay1.proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(relay1.proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             else:
                 relay1.proc.kill()
             relay1.proc.wait(timeout=5)
+        dl_owner = time.monotonic() + 3.0
+        while time.monotonic() < dl_owner and _is_pid_alive(owner['pid']):
+            time.sleep(0.05)
 
+    assert not _is_pid_alive(owner['pid'])
     assert Path(orphan_home).is_dir(), 'expected orphan dir left behind after hard kill'
 
     # Sentinel dirs in a controlled temp root: live PID & markerless dirs MUST survive sweep.
@@ -2628,7 +2634,11 @@ print(json.dumps({{'event': 'result', 'result': {{
     spec = importlib.util.spec_from_file_location('agy_relay_sweep_test', RELAY_SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules['agy_relay_sweep_test'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop('agy_relay_sweep_test', None)
     dead_proc = subprocess.Popen([sys.executable, '-c', 'pass'])
     dead_proc.wait(timeout=5)
     sweep_root = tmp_path / 'sweep_root'

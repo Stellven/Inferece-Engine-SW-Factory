@@ -927,12 +927,21 @@ def try_direct_combine_cdr(
                 shutil.rmtree(result.worktree_dir, ignore_errors=True)
         return result.ok
 
+    raw_inc_stock = selection_options.get('include_stock_control')
+    if raw_inc_stock is None:
+        # Lab measures stock separately as role='baseline'; retain an in-matrix stock
+        # anchor only when a frozen matrix_prediction contract expects the native menu.
+        inc_stock = matrix_prediction is not None and wave_options.get('parent_winner') is None
+    else:
+        inc_stock = bool(raw_inc_stock)
+
     selected, report, heatmap = cdr_pipeline.run_cdr_selection(
         all_slots,
         wave_id=wave_id,
         target_profile=target,
         deliveries_budget=budget,
         **wave_options,
+        include_stock_control=inc_stock,
         base_commit=resolved_base,
         matrix_prediction=matrix_prediction,
         tactics_ledger=tactics_ledger,

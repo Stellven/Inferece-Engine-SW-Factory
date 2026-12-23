@@ -1403,6 +1403,7 @@ def test_h4_strict_identity_envelope_and_nullable_health_counters(tmp_path: Path
     from http.server import BaseHTTPRequestHandler
     tok_file = tmp_path / 'h4.token'
     tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+    os.chmod(tok_file, 0o600)
     state: dict[str, Any] = {'health': {}, 'invoke': {}}
 
     class _MockRelay(BaseHTTPRequestHandler):
@@ -1768,6 +1769,7 @@ def test_m5_bare_client_error_statuses_preserved(tmp_path: Path):
     from http.server import BaseHTTPRequestHandler
     tok_file = tmp_path / 'm5.token'
     tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+    os.chmod(tok_file, 0o600)
     cur = {'status': 413}
 
     class _BareStatusHandler(BaseHTTPRequestHandler):
@@ -1913,4 +1915,161 @@ raise SystemExit(1)
             subprocess.run(['taskkill', '/T', '/F', '/PID', str(launcher.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         if ssh_pid > 0 and _is_pid_alive(ssh_pid):
             subprocess.run(['taskkill', '/F', '/PID', str(ssh_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def test_p0_relay_rejects_combined_prompt_over_input_cap_before_spawning_agy(tmp_path: Path):
+    invoked_marker = tmp_path / 'agy_invoked.txt'
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raw = sys.stdin.read()
+Path({str(invoked_marker)!r}).write_text(str(len(raw)), encoding='ascii')
+evt = json.loads(raw.splitlines()[0])
+content = evt['message']['content']
+print(json.dumps({{
+    'event': 'result',
+    'result': {{
+        'status': 'SUCCESS',
+        'response': f'len={{len(content.encode(\"utf-8\"))}}',
+        'model': 'gemini-helium-low',
+    }},
+}}))
+""",
+        name='fake_agy_cap',
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        # 1) Combined [SYSTEM] + [USER] over 176_000 decoded UTF-8 bytes fails closed BEFORE spawn.
+        r_over = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={'model': 'gemini-helium-low', 'system': 'S' * 1000, 'prompt': 'P' * 175_000, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_over.status_code == 413, r_over.text
+        assert r_over.json()['error']['code'] == 'PAYLOAD_TOO_LARGE'
+        assert not invoked_marker.exists(), 'agy.exe must not be spawned for over-cap prompt'
+
+        # 2) Multibyte UTF-8 over 176_000 bytes (even though < 176_000 chars) fails closed BEFORE spawn.
+        r_utf8 = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': '中' * 60_000, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_utf8.status_code == 413, r_utf8.text
+        assert r_utf8.json()['error']['code'] == 'PAYLOAD_TOO_LARGE'
+        assert not invoked_marker.exists(), 'agy.exe must not be spawned for over-cap UTF-8 byte count'
+
+        # 3) JSON-escaped expansion stays allowed when decoded UTF-8 content <= 176_000 bytes.
+        escaped_prompt = 'a"\n' * 50_000  # 150_000 decoded B, ~250_000 raw NDJSON wire B
+        assert len(escaped_prompt.encode('utf-8')) == 150_000
+        r_esc = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': escaped_prompt, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_esc.status_code == 200, r_esc.text
+        assert r_esc.json()['text'] == 'len=150000'
+        assert invoked_marker.exists()
+
+        # 4) Exact boundary just under 176_000 decoded UTF-8 bytes succeeds without truncation.
+        r_ok = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': 'A' * 175_990, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()['text'] == 'len=175990'
+    finally:
+        relay.stop()
+
+    # 5) AGY_MAX_INPUT_BYTES env override is honored symmetrically before spawning agy.exe.
+    invoked_override = tmp_path / 'agy_override.txt'
+    fake2 = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+Path({str(invoked_override)!r}).write_text('ran', encoding='ascii')
+print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': 'ok', 'model': 'gemini-helium-low'}}}}))
+""",
+        name='fake_agy_cap_env',
+    )
+    relay2 = _start_relay(tmp_path, fake2, extra_env={'AGY_MAX_INPUT_BYTES': '4096'})
+    try:
+        r_env_over = httpx.post(
+            f'{relay2.base_url}/v1/invoke',
+            headers=relay2.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': 'B' * 4097, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_env_over.status_code == 413
+        assert r_env_over.json()['error']['code'] == 'PAYLOAD_TOO_LARGE'
+        assert not invoked_override.exists()
+
+        r_env_ok = httpx.post(
+            f'{relay2.base_url}/v1/invoke',
+            headers=relay2.headers(),
+            json={'model': 'gemini-helium-low', 'prompt': 'B' * 4096, 'timeout_s': 15.0},
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_env_ok.status_code == 200
+        assert invoked_override.exists()
+    finally:
+        relay2.stop()
+
+
+def test_p0_tunnel_normalizes_all_413_error_codes_to_payload_too_large(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler
+    tok_file = tmp_path / 'p0-413.token'
+    tok_file.write_text(secrets.token_hex(32), encoding='ascii')
+    os.chmod(tok_file, 0o600)
+    cur: dict[str, Any] = {'body': b''}
+
+    class _Status413Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            _ = self.rfile.read(length)
+            self.send_response(413)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(cur['body'])))
+            self.end_headers()
+            self.wfile.write(cur['body'])
+
+    srv, base_url, _ = _start_mock_http_server(_Status413Handler)
+    try:
+        transport = AgyTunnelTransport(AgyTunnelConfig(base_url=base_url, token_file=tok_file))
+        for raw_code in ('PAYLOAD_TOO_LARGE', 'INVALID_MESSAGES', 'REQUEST_TOO_LARGE'):
+            cur['body'] = json.dumps({'error': {'code': raw_code, 'message': raw_code}}).encode('utf-8')
+            with pytest.raises(AgyTunnelError) as exc_info:
+                asyncio.run(transport.invoke_text('hi', model='gemini-helium-low'))
+            assert exc_info.value.code == 'PAYLOAD_TOO_LARGE', raw_code
+            assert exc_info.value.http_status == 413
+    finally:
+        srv.shutdown()
+        srv.server_close()
 

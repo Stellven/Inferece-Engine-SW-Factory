@@ -273,12 +273,20 @@ def _is_agy_route(model_name: str | None, source: Mapping[str, str]) -> bool:
     return pinned == 'agy' or model.startswith('agy/')
 
 
+def _agy_delta_sessions_enabled(source: Mapping[str, str]) -> bool:
+    """Strictly opt-in flag (`1`/`true`/`yes`/`on`); unset/other values keep the 135 KB stateless cap."""
+    raw = source.get('FACTORY_AGY_DELTA_SESSIONS')
+    if raw is None:
+        return False
+    return raw.strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
 def resolve_max_request_bytes(
     model_name: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
 ) -> int | None:
-    """Resolve outbound serialized-message UTF-8 byte cap (`None` leaves non-agy routes unbounded)."""
+    """Resolve outbound serialized-message UTF-8 byte cap (`None` leaves non-agy or delta-session routes append-only)."""
     source = os.environ if env is None else env
     raw = source.get('FACTORY_AGENT_MAX_REQUEST_BYTES')
     if raw is not None and raw.strip():
@@ -289,7 +297,7 @@ def resolve_max_request_bytes(
         if value <= 0:
             raise ValueError(f'FACTORY_AGENT_MAX_REQUEST_BYTES must be positive, got {value}')
         return value
-    if _is_agy_route(model_name, source):
+    if _is_agy_route(model_name, source) and not _agy_delta_sessions_enabled(source):
         return DEFAULT_AGY_MAX_REQUEST_BYTES
     return None
 
@@ -1099,13 +1107,14 @@ def build_factory_deep_agent(
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
     rails: list[DeepAgentRail] = [compaction_rail, wrap_up_rail]
     budget_managed = getattr(model, '_max_request_bytes', None) is not None
-    if role in ('scheduler', 'actor') and not budget_managed:
+    agy_delta_active = _is_agy_route(model_name, os.environ) and _agy_delta_sessions_enabled(os.environ)
+    if role in ('scheduler', 'actor') and not budget_managed and not agy_delta_active:
         from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
         from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
 
         # Non-budget-managed fallback: keep strictly more results than a parallel batch
         # so ToolResultWindowProcessor never trims current-turn outputs before the model reads them.
-        # When `_RequestBudgetModel` owns the total byte budget, it is the sole context trimmer.
+        # Omit on budget-managed or agy delta-session routes so history stays append-only and intact.
         window = ToolResultWindowProcessorConfig(
             tool_names=['cc_call', 'cc_describe', 'cc_source_find', 'cc_source_recheck_ranges',
                         'cc_read_receipt', 'cc_list'],

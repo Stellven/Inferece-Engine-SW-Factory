@@ -347,6 +347,8 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
     monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', str(root))
     monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intents'))
     monkeypatch.setenv('FACTORY_PLANNER_ROOT', str(tmp_path / 'plans'))
+    # This replay owns a local mailbox, even on hosts configured for a remote Manager.
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
     monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
     monkeypatch.setenv('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '75')

@@ -1391,7 +1391,9 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
 
 @pytest.mark.parametrize("status,code,guidance", [
     (401, "desktop_factory_auth", r"HTTP 401.*COCKPIT_OPERATOR_TOKEN_FILE.*restart"),
-    (502, "desktop_factory_unreachable", r"HTTP 502.*Factory address and network.*run status"),
+    (502, "desktop_factory_unreachable", r"HTTP 502.*Factory address and network.*run history"),
+    (503, "desktop_factory_unreachable", r"HTTP 503.*Factory address and network.*run history"),
+    (504, "desktop_factory_unreachable", r"HTTP 504.*Factory address and network.*run history"),
 ])
 def test_issue_472_desktop_factory_errors(browser, cockpit_client, status, code, guidance):
     from playwright.sync_api import expect
@@ -1404,6 +1406,10 @@ def test_issue_472_desktop_factory_errors(browser, cockpit_client, status, code,
         path = urlsplit(request.url).path
         if path == RUNS and request.method == "POST":
             submissions.append(request.post_data_json)
+            # A gateway can also answer the browser directly without the desktop error code.
+            if status in (502, 503, 504):
+                route.fulfill(status=status, json={"detail": "private-upstream-diagnostic"})
+                return
         elif path not in ("/api/factory/cockpit/models", "/api/factory/cockpit/snapshot"):
             return backend.route(route)
         route.fulfill(status=status, json={"code": code, "detail": "private-upstream-diagnostic"})

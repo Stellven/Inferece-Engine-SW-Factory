@@ -352,7 +352,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
       );
     } catch (error) {
       setLaunchNotice(null);
-      setLaunchError(desktopFactoryMessage(error, 'Could not reach the Cockpit server. Verify the server is running and try again.'));
+      setLaunchError(desktopFactoryMessage(error, 'The Cockpit could not confirm your run. Check run history before resubmitting.'));
     } finally {
       setSubmitting(false);
     }

@@ -6,6 +6,8 @@ The desktop launcher serves the built Cockpit at `127.0.0.1:5175`. It opens a na
 
 Use the verified Factory address from the [installation guide](INSTALL_GUIDE.md#c-launch-a-wave-from-the-laptop).
 For a protected Factory, configure the operator token file before launch.
+Use an explicit `--studio-url` to select the Factory that may receive it.
+Addresses inherited from `config.json` or `COCKPIT_STUDIO_URL` receive no operator credential.
 
 ```powershell
 $env:COCKPIT_OPERATOR_TOKEN_FILE = "$HOME\.factory-cockpit\operator.token"

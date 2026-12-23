@@ -606,7 +606,7 @@ export function CdrWaveIntakeCard({
     } catch (error) {
       setSubmitState({
         tone: 'err',
-        message: desktopFactoryMessage(error, 'The Cockpit could not confirm your run. Refresh the run status before trying again.'),
+        message: desktopFactoryMessage(error, 'The Cockpit could not confirm your run. Check run history before resubmitting.'),
       });
     } finally {
       setSubmitting(false);

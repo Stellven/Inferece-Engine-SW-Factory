@@ -1043,6 +1043,9 @@ def test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints(tmp
     import threading
     from jiuwenswarm.factory.model_catalog import build_model_catalog
 
+    # Saving the fixture URL changes the process environment. Restore it on teardown.
+    monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', '')
+
     # 1) #453: real planner_handoff graph.json + task_input.yaml surfaced in snapshot.loops.factory
     store = tmp_path / 'campaign-1' / 'factory'
     handoff = store / 'planner_handoff' / 'gui-wave-crun-04db60dd2349-iter1-batch2-plan-20261216T102416Z-ea5af8'

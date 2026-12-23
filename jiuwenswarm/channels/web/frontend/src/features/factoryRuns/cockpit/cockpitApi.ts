@@ -1097,15 +1097,15 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
 // Only desktop proxy errors carry these codes. Never expose an upstream response as guidance.
 class DesktopFactoryError extends Error {}
 
-function checkDesktopFactoryError(status: number, code: unknown) {
+function checkDesktopFactoryError(status: number, code: unknown, isLaunch = false) {
   if (status === 401 && code === 'desktop_factory_auth') {
     throw new DesktopFactoryError(
-      'Factory authentication failed (HTTP 401). Check COCKPIT_OPERATOR_TOKEN_FILE and restart the desktop.',
+      'Factory authentication failed (HTTP 401). Check COCKPIT_OPERATOR_TOKEN_FILE and restart with the intended --studio-url.',
     );
   }
-  if (status === 502 && code === 'desktop_factory_unreachable') {
+  if ((isLaunch || code === 'desktop_factory_unreachable') && [502, 503, 504].includes(status)) {
     throw new DesktopFactoryError(
-      'Could not reach the Factory (HTTP 502). Check the Factory address and network, then check run status before resubmitting.',
+      `No confirmation from the Factory (HTTP ${status}). Check the Factory address and network. Check run history before resubmitting.`,
     );
   }
 }
@@ -1529,7 +1529,8 @@ export const cockpitApi = {
       return { ok: true, status: resp.status, campaign: body };
     }
     // The launcher maps known rejection codes to guidance without showing server diagnostics.
-    checkDesktopFactoryError(resp.status, body?.code);
+    // A gateway in front of the desktop may respond without the proxy's error code.
+    checkDesktopFactoryError(resp.status, body?.code, true);
     const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
     const message = typeof body.detail === 'object' ? body.detail?.message : undefined;
     return {

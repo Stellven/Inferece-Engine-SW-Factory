@@ -25,3 +25,27 @@ adding a same-origin header to the test clients, the 23 launch and replay
 checks passed again. A separate build with #527 `98ae23bc7` passed 42
 desktop and replay checks. These selections overlap. All model output and
 GPU measurements in the replays came from fixtures.
+
+## 2026-12-23 · Desktop regression checks for #557
+
+Tested the change on `37122b76a` and in a local preview with M2
+`c450c8601` on Linux aarch64 with Python 3.12, Node 22 and Chromium.
+The SHA-256 of `git diff --binary 37122b76a HEAD -- deploy jiuwenswarm tests`
+at this revision was `3d6daddebf0dfea6ee67af254e14252e9b17496d40507bc7caa766ecb2ffbd00`.
+
+- AC1. CPU-only initialization, preflight and command reprint passed for
+  HTTP on port 80 and HTTPS on port 443. The Factory origin check accepted
+  the headers sent over a local socket pair. Saved and environment URLs
+  received no operator token on GET or POST. Explicit launches passed with
+  both file and environment credentials.
+- AC2 and AC3. The [planned tests](plan.md) plus
+  `tests/factory/test_cockpit_tailnet_server.py` passed together with
+  `COCKPIT_TEST_BUILT_SPA=1 BLUEZONE_LIVE_E2E=0` (106 tests per run).
+  Both launchers hid gateway diagnostics, recommended checking run history
+  and sent one POST per click for HTTP 502, 503 and 504. The offline replay
+  used its own mailbox, independent of the remote Lab address test.
+- TypeScript and Vite passed on both revisions. The frontend scripts passed
+  23 tests on the branch and 27 in the M2 preview. The preview also passed
+  the 612 tests selected by the Factory CI job.
+- AC4 remains open. The checks used local fixtures and Chromium. Native
+  Windows, live TLS and GPU execution were outside this run.

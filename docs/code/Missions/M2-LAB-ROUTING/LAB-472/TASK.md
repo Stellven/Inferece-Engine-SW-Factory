@@ -14,6 +14,7 @@ print-time override is temporary. Existing installations keep their direct
 read-only mailbox command.
 
 The printed launch command selects only the named Factory. The browser
-uses its local session. Only the desktop proxy reads the operator credential.
-The desktop maps rejected authentication and connection failures to fixed
-HTTP 401 and 502 guidance. It never retries a launch automatically.
+uses its local session. The desktop proxy reads the operator credential only
+for a writable remote session with an explicit `--studio-url`. The desktop
+gives fixed guidance for HTTP 401, 502, 503 and 504 responses. It never
+retries a launch automatically.

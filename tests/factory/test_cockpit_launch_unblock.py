@@ -10,12 +10,15 @@ from pathlib import Path
 import shlex
 import socket
 from threading import Thread
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 import pytest
+from starlette.requests import Request
 
 from deploy.factory import cockpit_desktop, cockpit_tailnet_server, lab_agent_bootstrap
 from jiuwenswarm.factory import intent_compiler, model_catalog
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin
 
 
 def _write_fake_gguf(path: Path) -> None:
@@ -141,8 +144,16 @@ def test_thin_client_requires_one_explicit_factory(monkeypatch, extra):
     assert failure.value.code == 2
 
 
-@pytest.mark.parametrize('credential', ['file', 'env', 'wrong', 'missing', 'offline'])
-def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credential):
+@pytest.mark.parametrize('credential, studio_url', [
+    ('file', 'http://factory.example:80/team'),
+    ('file', 'https://factory.example:443/team'),
+    ('file', 'https://factory.example:08443/team'),
+    ('env', 'http://factory.example:19210/team'),
+    ('wrong', STUDIO),
+    ('missing', STUDIO),
+    ('offline', STUDIO),
+])
+def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credential, studio_url):
     # Use the real HTTP client and parser over a socket pair, without a listening port.
     seen = []
     threads = []
@@ -163,7 +174,7 @@ def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credenti
                 self.wfile.write(b'private upstream detail')
 
     def connect(conn):
-        assert (conn.host, conn.port) == ('factory.example', 19210)
+        assert (conn.host, conn.port) == ('factory.example', urlsplit(studio_url).port)
         if credential == 'offline':
             raise ConnectionRefusedError('private upstream detail')
         conn.sock, peer = socket.socketpair()
@@ -177,6 +188,8 @@ def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credenti
         threads[-1].start()
 
     monkeypatch.setattr(cockpit_tailnet_server.http.client.HTTPConnection, 'connect', connect)
+    monkeypatch.setattr(cockpit_tailnet_server.http.client.HTTPSConnection, 'connect', connect)
+    monkeypatch.delenv('FACTORY_TRUSTED_ORIGINS', raising=False)
     monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', 'http://old-lab.invalid')
     monkeypatch.setenv('FACTORY_LAB_TOKEN', 'private-lab-token')
     monkeypatch.setattr(cockpit_desktop, 'load_config', lambda: {'lab_url': 'http://saved-lab.invalid'})
@@ -190,7 +203,7 @@ def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credenti
         monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN_FILE', str(key))
     (tmp_path / 'index.html').write_text('<html></html>')
     command = lab_agent_bootstrap.connect_command({
-        'studio_url': 'http://factory.example:19210/team', 'connect_host': 'lab.example', 'port': 8790,
+        'studio_url': studio_url, 'connect_host': 'lab.example', 'port': 8790,
     })
     payload = {'prompt': 'Granite', 'deliveries_per_run': 4}
 
@@ -225,6 +238,109 @@ def test_printed_command_submits_to_factory_only(tmp_path, monkeypatch, credenti
         assert len(seen) == 1
         path, sent, headers = seen[0]
         assert (path, sent) == ('/team' + RUNS, payload)
-        assert headers['origin'] == 'http://factory.example:19210'
+        # Check the Host serialized by http.client, including scheme-default port elision.
+        wire = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        check_origin(Request({'type': 'http', 'headers': wire, 'client': ('desktop.test', 5175)}))
+        assert headers['origin'] == f"{urlsplit(studio_url).scheme}://{headers['Host']}"
         assert 'cookie' not in headers
         assert 'private-lab-token' not in str(headers) and 'browser-only' not in str(headers)
+
+
+@pytest.mark.parametrize('source', ['config', 'environment', 'explicit', 'thin'])
+@pytest.mark.parametrize('credential', ['file', 'env'])
+def test_only_explicit_studio_receives_operator_credential(tmp_path, monkeypatch, source, credential):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    monkeypatch.delenv('COCKPIT_STUDIO_URL', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    if credential == 'file':
+        key = tmp_path / 'operator'
+        key.write_text('fixture-only')
+        monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN_FILE', str(key))
+    else:
+        monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-only')
+    (tmp_path / 'index.html').write_text('<html></html>')
+    args = ['--dist', str(tmp_path), '--allow-writes']
+    if source == 'config':
+        config = tmp_path / '.factory-cockpit' / 'config.json'
+        config.parent.mkdir()
+        config.write_text(json.dumps({'studio_url': STUDIO}))
+    elif source == 'environment':
+        monkeypatch.setenv('COCKPIT_STUDIO_URL', STUDIO)
+    else:
+        monkeypatch.setenv('COCKPIT_STUDIO_URL', 'https://previous.example')
+        args.extend(['--studio-url', STUDIO])
+        if source == 'thin':
+            args.append('--thin-client')
+
+    seen = []
+
+    def upstream(conn, method, path, headers, body=None):
+        assert conn.host == 'factory.example'
+        seen.append((method, any(name.lower() == 'authorization' for name in headers)))
+        return 200, [], b'{}'
+
+    def exercise(app, parser):
+        origin = 'http://127.0.0.1:5175'
+        with closing(TestClient(app, base_url=origin, headers={'Origin': origin})) as client:
+            assert client.get('/', params={'launch_token': app.state.desktop_launch_token}).is_success
+            assert client.get(RUNS).is_success
+            assert client.post(RUNS, json={}).is_success
+        return 0
+
+    monkeypatch.setattr(cockpit_tailnet_server, '_proxy_request', upstream)
+    monkeypatch.setattr(cockpit_desktop, '_serve', exercise)
+    assert cockpit_desktop.main(args) == 0
+    trusted = source in ('explicit', 'thin')
+    assert seen == [('GET', trusted), ('POST', trusted)]
+
+
+@pytest.mark.parametrize('status', [502, 503, 504])
+@pytest.mark.parametrize('route', [RUNS, RUNS + '/fresh-bluezone'])
+def test_desktop_sanitizes_gateway_responses_without_retry(tmp_path, monkeypatch, status, route):
+    seen = []
+    threads = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def respond(self):
+            seen.append((self.command, self.path))
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            self.send_response_only(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('X-Diagnostic', 'private-upstream-diagnostic')
+            self.end_headers()
+            self.wfile.write(b'{"detail":"private-upstream-diagnostic"}')
+
+        do_GET = do_POST = respond
+
+    def connect(conn):
+        conn.sock, peer = socket.socketpair()
+
+        def serve():
+            with peer:
+                peer.settimeout(5)
+                Gateway(peer, ('127.0.0.1', 0), None)
+
+        threads.append(Thread(target=serve, daemon=True))
+        threads[-1].start()
+
+    monkeypatch.setattr(cockpit_tailnet_server.http.client.HTTPConnection, 'connect', connect)
+    (tmp_path / 'index.html').write_text('<html></html>')
+    app = cockpit_desktop.create_desktop_app(
+        dist_dir=tmp_path, studio_url='http://factory.example/team', allow_writes=True,
+    )
+    origin = 'http://127.0.0.1:5175'
+    with closing(TestClient(app, base_url=origin, headers={'Origin': origin})) as client:
+        assert client.get('/', params={'launch_token': app.state.desktop_launch_token}).is_success
+        responses = [client.get('/api/factory/cockpit/models'), client.post(route, json={'prompt': 'test'})]
+    for thread in threads:
+        thread.join(timeout=5)
+    assert seen == [('GET', '/team/api/factory/cockpit/models'), ('POST', '/team' + route)]
+    for response in responses:
+        assert response.status_code == status
+        assert 'private-upstream-diagnostic' not in response.text
+        assert 'x-diagnostic' not in response.headers
+        assert response.json()['code'] == 'desktop_factory_unreachable'
+        assert 'run history' in response.json()['detail'].lower()

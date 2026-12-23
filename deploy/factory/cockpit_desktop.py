@@ -67,7 +67,7 @@ def resolve_urls(
 
 def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = None,
                        studio_url: str | None = None, model_url: str | None = None,
-                       allow_writes: bool = False):
+                       allow_writes: bool = False, use_studio_credentials: bool = False):
     from starlette.datastructures import MutableHeaders
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import Request
@@ -86,6 +86,7 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
         use_lab_credentials=bool(lab_url), rsi_url='', read_only=not allow_writes,
         session_operator=allow_writes,
         remote_cockpit_proxy=bool(studio_url and not lab_url),
+        use_studio_credentials=use_studio_credentials,
     )
     launch_token = secrets.token_urlsafe(24) if lab_url or allow_writes else None
     app.state.desktop_launch_token = launch_token
@@ -190,7 +191,9 @@ def main(argv: list[str] | None = None) -> int:
             urls = resolve_urls(args, load_config())
         if urls['lab_url']:
             os.environ[_URL_ENV['lab_url']] = urls['lab_url']
-        app = create_desktop_app(dist_dir=args.dist, allow_writes=args.allow_writes, **urls)
+        # Only a Studio selected on this launch may receive the operator credential.
+        app = create_desktop_app(dist_dir=args.dist, allow_writes=args.allow_writes,
+                                 use_studio_credentials=args.studio_url is not None, **urls)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

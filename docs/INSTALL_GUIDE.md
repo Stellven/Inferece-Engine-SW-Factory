@@ -166,8 +166,10 @@ environment endpoints, including old Lab addresses. Choose the model and
 target in Cockpit, submit a wave and check the campaign history and Lab
 report. The laptop needs no GPU or local worker.
 
-- **HTTP 401** — Check the Factory operator credential and restart the desktop.
-- **HTTP 502** — Check the Factory URL, network and service. Check run
+- **HTTP 401** — Check the Factory operator credential and restart the desktop
+  with an explicit `--studio-url`. The desktop does not send the operator
+  credential to an address inherited from `config.json` or `COCKPIT_STUDIO_URL`.
+- **HTTP 502, 503 or 504** — Check the Factory URL, network and service. Check run
   history before submitting again in case only the reply was lost.
 
 For direct mailbox inspection, use `factory-cockpit --lab-url http://100.64.1.23:8790`

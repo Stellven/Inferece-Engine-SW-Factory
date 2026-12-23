@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conditionOf, formatChange, labResults, referenceArm, requestOf } from '../src/features/factoryRuns/labModel.ts';
+import { conditionOf, formatChange, formatSpeedup, labResults, referenceArm, requestOf, rowValue } from '../src/features/factoryRuns/labModel.ts';
 
 // Test fixture: a four-arm factory.contract/2 and a lab_report observation shaped like
 // lab_manager.report records it. Numbers are invented for the test; this is not a run.
@@ -149,4 +149,99 @@ test('cold and warm are read from request or test ids, otherwise the test id is 
   assert.equal(conditionOf({ test_id: 'warm_ttft' }), 'warm');
   assert.equal(conditionOf({ test_id: 'speed' }), 'speed');
   assert.equal(conditionOf({ test_id: 'coldstart' }), 'coldstart');
+});
+
+test('speedup uses declared direction honestly, including slower-than-baseline candidates', () => {
+  const [, latest] = labResults(contract, [report('lab-req-1', 1), report('lab-req-2', 2)], files).reports;
+  const cold512 = latest.tables.find((t) => t.metric.id === 'client_ttft_ms').lines[0].cells;
+  assert.equal(cold512.A.speedup, undefined);
+  assert.equal(cold512.B.speedup, 2);
+  assert.equal(cold512.C.speedup, 4);
+  assert.ok(Math.abs(cold512.D.speedup - 1000 / 1100) < 1e-9);
+  assert.equal(formatSpeedup(cold512.B.speedup), '2.00×');
+  assert.equal(formatSpeedup(cold512.D.speedup), '0.91×');
+
+  const higherReport = report('lab-req-h', 5, {
+    results: [
+      { test_id: 'tier1', arm: 'A', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', value: 100 },
+      { test_id: 'tier1', arm: 'B', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', value: 50 },
+      { test_id: 'tier1', arm: 'A', request: 'p512', metric: 'request_total_ms', unit: 'ms', value: 100 },
+      { test_id: 'tier1', arm: 'B', request: 'p512', metric: 'request_total_ms', unit: 'ms', value: 50 },
+    ],
+  });
+  const [parsed] = labResults(contract, [higherReport], files).reports;
+  const decode = parsed.tables.find((t) => t.metric.id === 'decode_tokens_per_second').lines[0].cells;
+  assert.equal(decode.B.speedup, 0.5);
+  assert.equal(decode.B.verdict, 'worse');
+  const undirected = parsed.tables.find((t) => t.metric.id === 'request_total_ms').lines[0].cells;
+  assert.equal(undirected.B.speedup, undefined);
+  assert.equal(undirected.B.verdict, 'undetermined');
+});
+
+test('rowValue honors even median, declared mean, and rejects boolean or non-finite samples', () => {
+  assert.equal(rowValue({ samples: [2, 10] }), 6);
+  assert.equal(rowValue({ samples: [1, 2, 9], statistic: 'mean' }), 4);
+  assert.equal(rowValue({ samples: [true, 3, 5] }), undefined);
+  assert.equal(rowValue({ samples: [Number.NaN, 3, 5] }), undefined);
+  assert.equal(rowValue({ samples: [Number.POSITIVE_INFINITY, 3, 5] }), undefined);
+  assert.equal(rowValue({ value: 5, samples: [true, 3, 5] }), undefined);
+
+  const badReport = report('lab-req-bad', 6, {
+    results: [
+      { test_id: 't1', arm: 'A', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', samples: [10, 10] },
+      { test_id: 't1', arm: 'B', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', samples: [true, 3, 5] },
+      { test_id: 't1', arm: 'C', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', samples: [Number.NaN, 3, 5] },
+      { test_id: 't2', arm: 'D', request: 'p512', metric: 'decode_tokens_per_second', unit: 'tokens/s', value: 10 },
+      { test_id: 't2', arm: 'D', request: 'p512', metric: 'decode_tokens_per_second', unit: 'ms', value: 10 },
+    ],
+  });
+  const [parsed] = labResults(contract, [badReport], files).reports;
+  const cells = parsed.tables.find((t) => t.metric.id === 'decode_tokens_per_second').lines[0].cells;
+  assert.equal(cells.B.value, undefined);
+  assert.equal(cells.B.invalid, true);
+  assert.equal(cells.C.value, undefined);
+  assert.equal(cells.C.invalid, true);
+  const unitConflict = parsed.tables.find((t) => t.metric.id === 'decode_tokens_per_second').lines.find((l) => l.condition === 't2').cells;
+  assert.equal(unitConflict.D.value, undefined);
+  assert.equal(unitConflict.D.invalid, true);
+});
+
+test('H10: distinct same-phase tests stay separate, cross-arm unit/stat mismatches refuse comparison, and reported-vs-derived conflicts are flagged', () => {
+  const h10Report = report('lab-req-h10', 7, {
+    results: [
+      { test_id: 'ttft-cold', arm: 'A', request: 'p512', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 10 },
+      { test_id: 'burst-cold', arm: 'A', request: 'p512', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 100 },
+      { test_id: 'unit-pair', arm: 'A', request: 'p1024', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 1000 },
+      { test_id: 'unit-pair', arm: 'B', request: 'p1024', metric: 'client_ttft_ms', unit: 's', statistic: 'median', value: 1 },
+      { test_id: 'stat-pair', arm: 'A', request: 'p2048', metric: 'client_ttft_ms', unit: 'ms', statistic: 'median', value: 10 },
+      { test_id: 'stat-pair', arm: 'B', request: 'p2048', metric: 'client_ttft_ms', unit: 'ms', statistic: 'mean', value: 5 },
+      { test_id: 'stat-conflict', arm: 'B', request: 'p4096', metric: 'client_ttft_ms', unit: 'ms', statistic: 'mean', samples: [1, 2, 9], value: 99 },
+    ],
+  });
+  assert.equal(rowValue({ statistic: 'mean', samples: [1, 2, 9], value: 99 }), undefined);
+  const [parsed] = labResults(contract, [h10Report], files).reports;
+  const lines = parsed.tables.find((t) => t.metric.id === 'client_ttft_ms').lines;
+  const cold512Lines = lines.filter((line) => line.request === 'p512' && line.condition === 'cold');
+  assert.equal(cold512Lines.length, 2);
+  assert.deepEqual(
+    cold512Lines.map((line) => [line.testId, line.cells.A.value]).sort(),
+    [['burst-cold', 100], ['ttft-cold', 10]],
+  );
+  const unitLine = lines.find((line) => line.testId === 'unit-pair');
+  assert.equal(unitLine.cells.B.change, undefined);
+  assert.equal(unitLine.cells.B.speedup, undefined);
+  assert.equal(unitLine.cells.B.verdict, 'undetermined');
+  assert.match(unitLine.cells.B.comparisonError ?? '', /unit/i);
+  const statLine = lines.find((line) => line.testId === 'stat-pair');
+  assert.equal(statLine.cells.B.change, undefined);
+  assert.equal(statLine.cells.B.speedup, undefined);
+  assert.equal(statLine.cells.B.verdict, 'undetermined');
+  assert.match(statLine.cells.B.comparisonError ?? '', /statistic/i);
+  const conflictLine = lines.find((line) => line.testId === 'stat-conflict');
+  assert.equal(conflictLine.cells.B.value, undefined);
+  assert.equal(conflictLine.cells.B.invalid, true);
+  assert.equal(conflictLine.cells.B.statisticMismatch, true);
+  assert.equal(conflictLine.cells.B.reportedValue, 99);
+  assert.equal(conflictLine.cells.B.derivedValue, 4);
+  assert.ok((conflictLine.cells.B.invalidReasons ?? []).some((r) => /disagrees/i.test(r)));
 });

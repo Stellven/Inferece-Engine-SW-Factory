@@ -190,11 +190,143 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+PINNABLE_PROVIDERS: frozenset[str] = frozenset({'agy', 'codex', 'gemini'})
+_KNOWN_AGY_MODELS: frozenset[str] = frozenset({
+    'gemini-helium-low', 'gemini-helium-medium', 'gemini-helium-high',
+    'gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high',
+    'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high',
+    'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high',
+})
+_AGY_SUFFIX_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z', re.ASCII)
+_ROUTING_ROLE_ENV: tuple[tuple[str, str], ...] = (
+    ('intent', 'FACTORY_INTENT_MODEL'),
+    ('planner', 'FACTORY_PLANNER_MODEL'),
+    ('scheduler', 'FACTORY_SCHEDULER_MODEL'),
+    ('actor', 'FACTORY_ACTOR_MODEL'),
+    ('reviewer', 'FACTORY_REVIEW_MODEL'),
+)
+_ALL_MODEL_ENV_KEYS: tuple[str, ...] = (
+    'FACTORY_AGENT_MODEL',
+    'FACTORY_ACTOR_MODEL',
+    'FACTORY_INTENT_MODEL',
+    'FACTORY_PLANNER_MODEL',
+    'FACTORY_SCHEDULER_MODEL',
+    'FACTORY_REVIEW_MODEL',
+)
+_ALL_URL_ENV_KEYS: tuple[str, ...] = (
+    'FACTORY_AGENT_OPENAI_BASE_URL',
+    'FACTORY_REVIEW_OPENAI_BASE_URL',
+    'FACTORY_INTENT_OPENAI_BASE_URL',
+    'FACTORY_PLANNER_OPENAI_BASE_URL',
+    'FACTORY_SCHEDULER_OPENAI_BASE_URL',
+    'FACTORY_ACTOR_OPENAI_BASE_URL',
+)
+_URL_ROLE_KEY_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_AGENT_API_KEY', 'FACTORY_AGENT_API_KEY_FILE'),
+    ('FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE'),
+    ('FACTORY_INTENT_OPENAI_BASE_URL', 'FACTORY_INTENT_API_KEY', 'FACTORY_INTENT_API_KEY_FILE'),
+    ('FACTORY_PLANNER_OPENAI_BASE_URL', 'FACTORY_PLANNER_API_KEY', 'FACTORY_PLANNER_API_KEY_FILE'),
+    ('FACTORY_SCHEDULER_OPENAI_BASE_URL', 'FACTORY_SCHEDULER_API_KEY', 'FACTORY_SCHEDULER_API_KEY_FILE'),
+    ('FACTORY_ACTOR_OPENAI_BASE_URL', 'FACTORY_ACTOR_API_KEY', 'FACTORY_ACTOR_API_KEY_FILE'),
+)
+
+
+def _endpoint_origin(url: str | None) -> str | None:
+    if not url:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url).strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    default_port = 443 if scheme == 'https' else 80
+    host_fmt = f'[{host}]' if ':' in host else host
+    return f'{scheme}://{host_fmt}:{parts.port}' if parts.port is not None and parts.port != default_port else f'{scheme}://{host_fmt}'
+
+
+def _bind_role_endpoints_atomically(
+    env: dict[str, str],
+    target_url: str,
+    *,
+    key_file: str | None = None,
+    api_key: str | None = None,
+    force_all_urls: bool = False,
+) -> None:
+    """Rewrite role endpoint URLs together with their credentials so unrelated secrets never cross origins."""
+    normalized_url = target_url.rstrip('/')
+    target_origin = _endpoint_origin(normalized_url)
+    if target_origin is None:
+        raise ValueError('Target model endpoint URL is invalid')
+    for url_key, key_env, key_file_env in _URL_ROLE_KEY_PAIRS:
+        should_write = (
+            force_all_urls
+            or url_key in ('FACTORY_AGENT_OPENAI_BASE_URL', 'FACTORY_REVIEW_OPENAI_BASE_URL')
+            or bool(env.get(url_key))
+        )
+        if not should_write:
+            continue
+        old_origin = _endpoint_origin(env.get(url_key))
+        origin_changed = old_origin != target_origin
+        env[url_key] = normalized_url
+        if origin_changed or key_file is not None or api_key is not None:
+            env.pop(key_env, None)
+            env.pop(key_file_env, None)
+            if key_file:
+                env[key_file_env] = key_file
+            elif api_key:
+                env[key_env] = api_key
+        if url_key == 'FACTORY_REVIEW_OPENAI_BASE_URL':
+            if env.get('FACTORY_REVIEW_API_KEY') or env.get('FACTORY_REVIEW_API_KEY_FILE'):
+                env['FACTORY_REVIEW_AUTH_ORIGIN'] = target_origin
+            else:
+                env.pop('FACTORY_REVIEW_AUTH_ORIGIN', None)
+
+
+@contextmanager
+def _scoped_env(updates: dict[str, str | None]):
+    previous = {key: os.environ.get(key) for key in updates}
+    try:
+        for key, value in updates.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, old_val in previous.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
+
+
+def _infer_routing_provider(model: str, *, pinned_provider: str | None = None) -> str | None:
+    """Map a configured model string to its owning provider, validating `agy/` suffixes."""
+    raw = (model or '').strip()
+    low = raw.lower()
+    if not low or low in {'pool/auto', 'auto'}:
+        return None
+    if low.startswith('agy/'):
+        suffix = raw.split('/', 1)[1]
+        if not suffix or not _AGY_SUFFIX_RE.fullmatch(suffix):
+            raise ValueError('Invalid agy model identifier')
+        return 'agy'
+    if pinned_provider == 'agy' and low in _KNOWN_AGY_MODELS:
+        return 'agy'
+    if low.startswith(('gemini-', 'gemini/', 'models/gemini', 'auto-gemini')):
+        return 'gemini'
+    if low in {'codex'} or low.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex/')):
+        return 'codex'
+    return 'external'
+
+
 def _is_pool_managed_model(model: str) -> bool:
     low = (model or '').strip().lower()
     if not low:
         return False
     return low in {'pool/auto', 'auto'} or low.startswith((
+        'agy/',
         'gemini-',
         'gemini/',
         'models/gemini',
@@ -208,90 +340,327 @@ def _is_pool_managed_model(model: str) -> bool:
     ))
 
 
-def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
-    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
-    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
-    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
-    if explicit_url:
-        return explicit_url.rstrip('/'), explicit_key_file
+def _sanitize_bridge_url(url: str | None) -> str | None:
+    """Return scheme://host[:port][path] with userinfo, query, and fragment stripped."""
+    if not url:
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url).strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    netloc = f'{host}:{parts.port}' if parts.port is not None else host
+    return f'{parts.scheme}://{netloc}{parts.path}'
 
-    default_url = 'http://127.0.0.1:18768/v1'
-    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+
+def _health_url_for_base(base_url: str) -> str | None:
+    from urllib.parse import urlsplit
+    parts = urlsplit(base_url.strip())
+    if parts.scheme not in {'http', 'https'} or not parts.hostname:
+        return None
+    host = f'[{parts.hostname}]' if ':' in parts.hostname else parts.hostname
+    netloc = f'{host}:{parts.port}' if parts.port is not None else host
+    path = parts.path.rstrip('/')
+    if path.endswith('/v1'):
+        path = path[:-3]
+    return f'{parts.scheme}://{netloc}{path}/healthz'
+
+
+def _probe_bridge_health(base_url: str, *, timeout_s: float = 0.6) -> dict | None:
+    health_url = _health_url_for_base(base_url)
+    if not health_url:
+        return None
     try:
-        with urllib.request.urlopen('http://127.0.0.1:18768/healthz', timeout=0.6) as resp:
+        with urllib.request.urlopen(health_url, timeout=timeout_s) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read().decode('utf-8'))
-                if isinstance(payload, dict) and 'gemini' in (payload.get('providers') or ()):
-                    token_path = str(default_token_file) if default_token_file.is_file() else None
-                    return default_url, token_path
+                if isinstance(payload, dict):
+                    return payload
     except Exception:
         return None
     return None
 
 
-def _apply_model_pool_bridge_route(env: dict[str, str]) -> None:
-    """When Cockpit Settings selects a Codex/Gemini pool model, ensure workers hit the pool bridge."""
+def _discover_model_pool_bridge_with_health(
+    env: dict[str, str],
+    *,
+    required_provider: str | None = None,
+) -> tuple[str, str | None, dict | None] | None:
+    """Locate a local Model Pool bridge advertising `required_provider` (or `gemini` when unpinned)."""
+    explicit_url = (env.get('FACTORY_MODEL_POOL_OPENAI_BASE_URL') or '').strip()
+    explicit_key_file = (env.get('FACTORY_MODEL_POOL_API_KEY_FILE') or '').strip() or None
+    if explicit_url:
+        normalized = explicit_url.rstrip('/')
+        if required_provider == 'agy':
+            payload = _probe_bridge_health(normalized)
+            if payload is None or required_provider not in (payload.get('providers') or ()):
+                return None
+            return normalized, explicit_key_file, payload
+        return normalized, explicit_key_file, None
+
+    default_url = 'http://127.0.0.1:18768/v1'
+    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+    payload = _probe_bridge_health(default_url)
+    if payload is None:
+        return None
+    providers = payload.get('providers') or ()
+    needed = required_provider or 'gemini'
+    if needed in providers:
+        token_path = str(default_token_file) if default_token_file.is_file() else None
+        return default_url, token_path, payload
+    return None
+
+
+def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] | None:
+    """Locate the local multi-provider Model Pool bridge URL + token file when running."""
+    found = _discover_model_pool_bridge_with_health(env)
+    if found is None:
+        return None
+    return found[0], found[1]
+
+
+def _apply_model_pool_bridge_route(
+    env: dict[str, str],
+    *,
+    required_provider: str | None = None,
+    force_all_urls: bool = False,
+) -> bool:
+    """Route pool-managed role endpoints to a verified pool bridge without silent substitution."""
     selected = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip()
-    if not _is_pool_managed_model(selected):
-        return
-    bridge = _discover_model_pool_bridge(env)
+    if not required_provider and not _is_pool_managed_model(selected):
+        return False
+    bridge = _discover_model_pool_bridge_with_health(env, required_provider=required_provider)
     if bridge is None:
-        return
-    bridge_url, token_file = bridge
-    for url_key in (
-        'FACTORY_AGENT_OPENAI_BASE_URL',
-        'FACTORY_REVIEW_OPENAI_BASE_URL',
-    ):
-        env[url_key] = bridge_url
-    for opt_url_key in (
-        'FACTORY_INTENT_OPENAI_BASE_URL',
-        'FACTORY_PLANNER_OPENAI_BASE_URL',
-        'FACTORY_SCHEDULER_OPENAI_BASE_URL',
-        'FACTORY_ACTOR_OPENAI_BASE_URL',
-    ):
-        if env.get(opt_url_key):
-            env[opt_url_key] = bridge_url
-    if token_file:
-        env['FACTORY_AGENT_API_KEY_FILE'] = token_file
-        env['FACTORY_REVIEW_API_KEY_FILE'] = token_file
-        env.pop('FACTORY_AGENT_API_KEY', None)
-        env.pop('FACTORY_REVIEW_API_KEY', None)
+        return False
+    bridge_url, token_file, _payload = bridge
+    _bind_role_endpoints_atomically(
+        env,
+        bridge_url,
+        key_file=token_file,
+        force_all_urls=force_all_urls,
+    )
+    return True
 
 
-def _pool_routing_model_overrides() -> dict[str, str]:
-    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+def _load_pool_routing_data() -> dict:
     try:
         from jiuwenswarm.server.runtime.model_pool import default_pool_root
         routing_path = default_pool_root() / 'routing.json'
         if not routing_path.is_file():
             return {}
         data = json.loads(routing_path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict):
-            return {}
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
-    default_model = str(data.get('default_model') or '').strip()
-    role_models = data.get('role_models') if isinstance(data.get('role_models'), dict) else {}
+
+
+def _pool_routing_model_overrides(data: dict | None = None) -> dict[str, str]:
+    """Read user-selected active model routing from Cockpit Settings (routing.json) when present."""
+    routing = _load_pool_routing_data() if data is None else data
+    if not isinstance(routing, dict):
+        return {}
+    default_model = str(routing.get('default_model') or '').strip()
+    role_models = routing.get('role_models') if isinstance(routing.get('role_models'), dict) else {}
     overrides: dict[str, str] = {}
     if default_model:
-        overrides['FACTORY_AGENT_MODEL'] = default_model
-        overrides['FACTORY_ACTOR_MODEL'] = default_model
-        overrides['FACTORY_INTENT_MODEL'] = default_model
-        overrides['FACTORY_PLANNER_MODEL'] = default_model
-        overrides['FACTORY_SCHEDULER_MODEL'] = default_model
-        overrides['FACTORY_REVIEW_MODEL'] = default_model
-    role_env_map = {
-        'intent': 'FACTORY_INTENT_MODEL',
-        'planner': 'FACTORY_PLANNER_MODEL',
-        'scheduler': 'FACTORY_SCHEDULER_MODEL',
-        'actor': 'FACTORY_ACTOR_MODEL',
-        'reviewer': 'FACTORY_REVIEW_MODEL',
-    }
-    for role_key, env_key in role_env_map.items():
+        for env_key in _ALL_MODEL_ENV_KEYS:
+            overrides[env_key] = default_model
+    for role_key, env_key in _ROUTING_ROLE_ENV:
         val = str(role_models.get(role_key) or '').strip()
         if val:
             overrides[env_key] = val
     return overrides
+
+
+def _resolve_pinned_provider(env: dict[str, str], spec, model_snapshot, routing_data: dict) -> str | None:
+    sources = (
+        ('env', env.get('FACTORY_PINNED_PROVIDER')),
+        ('spec', spec.get('pinned_provider') if isinstance(spec, dict) else None),
+        ('model_snapshot', model_snapshot.get('pinned_provider') if isinstance(model_snapshot, dict) else None),
+        ('routing.json', routing_data.get('pinned_provider') if isinstance(routing_data, dict) else None),
+    )
+    resolved: list[tuple[str, str]] = []
+    for label, raw in sources:
+        val = str(raw or '').strip().lower()
+        if not val:
+            continue
+        if val not in PINNABLE_PROVIDERS:
+            raise ValueError(f'Unsupported pinned provider from {label}')
+        resolved.append((label, val))
+    distinct = {val for _, val in resolved}
+    if len(distinct) > 1:
+        raise ValueError('Conflicting pinned_provider settings across campaign sources')
+    return next(iter(distinct), None)
+
+
+def _apply_campaign_model_routing(
+    env: dict[str, str],
+    *,
+    fresh=False,
+    release=False,
+    spec=None,
+    model_snapshot=None,
+    routing_data: dict | None = None,
+) -> dict:
+    """Resolve and freeze one credential-free routing record, mutating `env` in place."""
+    routing = _load_pool_routing_data() if routing_data is None else routing_data
+    pinned = _resolve_pinned_provider(env, spec, model_snapshot, routing)
+
+    applied_pool_routing = False
+    snapshot_default = None
+    snapshot_env: dict[str, str] = {}
+    if isinstance(model_snapshot, dict):
+        raw_default = str(model_snapshot.get('default_model') or '').strip()
+        snapshot_default = raw_default or None
+        if isinstance(model_snapshot.get('env'), dict):
+            snapshot_env = {
+                str(k): str(v).strip()
+                for k, v in model_snapshot['env'].items()
+                if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
+            }
+
+    if not (fresh or release):
+        if snapshot_env:
+            env.update(snapshot_env)
+            applied_pool_routing = True
+        else:
+            pool_overrides = _pool_routing_model_overrides(routing)
+            if pool_overrides:
+                env.update(pool_overrides)
+                applied_pool_routing = True
+    elif pinned is not None and snapshot_env:
+        env.update(snapshot_env)
+        applied_pool_routing = True
+
+    # Validate explicit `agy/` identifiers and detect implicit `agy` pinning before legacy defaults.
+    for key in _ALL_MODEL_ENV_KEYS:
+        val = env.get(key, '').strip()
+        if not val:
+            continue
+        inferred = _infer_routing_provider(val, pinned_provider=pinned)
+        if pinned is None and inferred == 'agy':
+            pinned = 'agy'
+    if snapshot_default:
+        inferred = _infer_routing_provider(snapshot_default, pinned_provider=pinned)
+        if pinned is None and inferred == 'agy':
+            pinned = 'agy'
+
+    bridge_applied = False
+    if pinned is not None:
+        env['FACTORY_PINNED_PROVIDER'] = pinned
+        env['FACTORY_BRIDGE_FAILOVER'] = '0'
+        if snapshot_default and _infer_routing_provider(snapshot_default, pinned_provider=pinned) != pinned:
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with saved snapshot default_model')
+        for key in _ALL_MODEL_ENV_KEYS:
+            val = env.get(key, '').strip()
+            if val and _infer_routing_provider(val, pinned_provider=pinned) != pinned:
+                raise ValueError(f'Pinned provider {pinned!r} conflicts with {key}')
+        cc_factory_override = env.get('FACTORY_CC_FACTORY_MODEL', '').strip()
+        if cc_factory_override and _infer_routing_provider(cc_factory_override, pinned_provider=pinned) != pinned:
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with FACTORY_CC_FACTORY_MODEL')
+        if env.get('FACTORY_REVIEW_CMD', '').strip():
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with inherited FACTORY_REVIEW_CMD')
+        default_model = (
+            snapshot_default
+            or env.get('FACTORY_AGENT_MODEL', '').strip()
+            or env.get('FACTORY_ACTOR_MODEL', '').strip()
+            or (
+                str(routing.get('default_model') or '').strip()
+                if isinstance(routing, dict) and str(routing.get('default_model') or '').strip()
+                and _infer_routing_provider(str(routing.get('default_model')), pinned_provider=pinned) == pinned
+                else ''
+            )
+            or None
+        )
+        if pinned == 'agy' and not default_model:
+            raise ValueError("Pinned provider 'agy' requires an explicit model identifier")
+        if default_model:
+            for key in _ALL_MODEL_ENV_KEYS:
+                if not env.get(key, '').strip():
+                    env[key] = default_model
+        if pinned == 'agy':
+            bridge_applied = _apply_model_pool_bridge_route(env, required_provider='agy', force_all_urls=True)
+            if not bridge_applied:
+                explicit_agent = env.get('FACTORY_AGENT_OPENAI_BASE_URL', '').strip()
+                health = _probe_bridge_health(explicit_agent) if explicit_agent else None
+                if health is not None and 'agy' in (health.get('providers') or ()):
+                    agent_key_file = env.get('FACTORY_AGENT_API_KEY_FILE', '').strip() or None
+                    agent_key = None if agent_key_file else (env.get('FACTORY_AGENT_API_KEY', '').strip() or None)
+                    _bind_role_endpoints_atomically(
+                        env,
+                        explicit_agent,
+                        key_file=agent_key_file,
+                        api_key=agent_key,
+                        force_all_urls=True,
+                    )
+                    bridge_applied = True
+                else:
+                    raise ValueError("Pinned provider 'agy' is unavailable on the configured model bridge")
+        elif applied_pool_routing:
+            bridge_applied = _apply_model_pool_bridge_route(env, required_provider=pinned, force_all_urls=True)
+            if not bridge_applied and pinned in {'codex', 'gemini'}:
+                raise ValueError(f'Pinned provider {pinned!r} is unavailable on the configured model bridge')
+    else:
+        # Unpinned legacy behavior: managed waves keep ACTOR_MODEL defaults; release waves pin ACTOR_MODEL.
+        if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
+            env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
+        env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
+        env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+        if not (fresh or release) and applied_pool_routing:
+            bridge_applied = _apply_model_pool_bridge_route(env)
+
+    effective_model = (env.get('FACTORY_AGENT_MODEL') or env.get('FACTORY_ACTOR_MODEL') or '').strip() or None
+    effective_provider = pinned or (
+        _infer_routing_provider(effective_model) if effective_model else None
+    )
+    bridge_url = _sanitize_bridge_url(env.get('FACTORY_AGENT_OPENAI_BASE_URL'))
+    failover_enabled = (
+        False
+        if pinned is not None
+        else (
+            env.get('FACTORY_BRIDGE_FAILOVER', '').strip().lower() in {'1', 'true', 'yes'}
+            or bool(routing.get('failover_enabled'))
+        )
+    )
+    roles_env = {key: env[key].strip() for key in _ALL_MODEL_ENV_KEYS if env.get(key, '').strip()}
+    role_models = {role: env[key].strip() for role, key in _ROUTING_ROLE_ENV if env.get(key, '').strip()}
+    transport = (
+        'agy-stream-json-stdin' if effective_provider == 'agy'
+        else 'model-pool-bridge' if bridge_applied
+        else 'configured-openai-endpoint'
+    )
+    return {
+        'schema': 'factory.model-routing/1',
+        'pinned_provider': pinned,
+        'effective_provider': effective_provider,
+        'default_model': effective_model,
+        'role_models': role_models,
+        'roles_env': roles_env,
+        'transport': transport,
+        'bridge_url': bridge_url,
+        'failover_enabled': failover_enabled,
+    }
+
+
+def resolve_campaign_model_routing(
+    env=None,
+    *,
+    fresh=False,
+    release=False,
+    spec=None,
+    model_snapshot=None,
+    routing_data: dict | None = None,
+) -> dict:
+    """Return a frozen, credential-free model-routing record without mutating the caller env."""
+    working = dict(os.environ if env is None else env)
+    return _apply_campaign_model_routing(
+        working,
+        fresh=fresh,
+        release=release,
+        spec=spec,
+        model_snapshot=model_snapshot,
+        routing_data=routing_data,
+    )
 
 
 def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds):
@@ -330,34 +699,18 @@ def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds
     write_json(directory / 'wave-result.json', result)
 
 
-def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
+def _worker_environment(*, fresh=False, release=False, model_snapshot=None, spec=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    # Managed waves use the operator's actor. Only release waves pin the model.
-    if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
-        env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
     env.pop('COCKPIT_RELEASE_TOKEN', None)
-    env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-    env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
-    if not (fresh or release):
-        applied_pool_routing = False
-        if isinstance(model_snapshot, dict) and isinstance(model_snapshot.get('env'), dict):
-            frozen_env = {
-                str(k): str(v).strip()
-                for k, v in model_snapshot['env'].items()
-                if str(k).startswith('FACTORY_') and str(k).endswith('_MODEL') and str(v or '').strip()
-            }
-            if frozen_env:
-                env.update(frozen_env)
-                applied_pool_routing = True
-        else:
-            pool_overrides = _pool_routing_model_overrides()
-            if pool_overrides:
-                env.update(pool_overrides)
-                applied_pool_routing = True
-        if applied_pool_routing:
-            _apply_model_pool_bridge_route(env)
+    _apply_campaign_model_routing(
+        env,
+        fresh=fresh,
+        release=release,
+        spec=spec,
+        model_snapshot=model_snapshot,
+    )
     return env
 
 
@@ -469,6 +822,7 @@ class WaveExecutor:
                 fresh=fresh,
                 release=bool(release),
                 model_snapshot=spec.get('model_snapshot') or campaign.get('model_snapshot'),
+                spec=spec,
             )
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
@@ -1444,6 +1798,278 @@ def _stage_resident_tree(row, builds, warm_cache, build, key, *, admitted):
     return root / 'by-tree' / key[1]
 
 
+def _materialize_private_attempt_snapshots(resolved_attachments: list[dict], snapshot_dir: Path) -> list[dict]:
+    """Copy verified attachment bytes into private, exclusive, read-only (0o444) per-attempt snapshot files."""
+    import stat as _stat
+    from . import attachments
+
+    if not resolved_attachments:
+        return []
+    parent = snapshot_dir.parent
+    if attachments.is_link(parent) or attachments.is_link(snapshot_dir):
+        raise ValueError('Attempt attachment snapshot directory must not be a symlink or junction')
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_dir = snapshot_dir.resolve()
+    if not resolved_dir.is_relative_to(parent.resolve()):
+        raise ValueError('Attempt attachment snapshot directory escapes wave root')
+
+    snapshots: list[dict] = []
+    for row in resolved_attachments:
+        entry = row['entry']
+        did, fmt, sha, size_bytes = entry['id'], entry['format'], entry['sha256'], entry['size_bytes']
+        raw_bytes = row.get('bytes')
+        if raw_bytes is None:
+            src_path = Path(row['path'])
+            raw_bytes = attachments._verify_file_bytes(
+                src_path,
+                src_path.parent,
+                expected_sha256=sha,
+                expected_size=size_bytes,
+                label=f'Campaign attachment {did}',
+            )
+        elif not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) != size_bytes or hashlib.sha256(raw_bytes).hexdigest() != sha:
+            raise ValueError(f'Campaign attachment {did} failed digest or size verification before snapshotting')
+        data = bytes(raw_bytes)
+        dest = resolved_dir / f'{did}.{fmt}'
+        if attachments.is_link(dest):
+            raise ValueError(f'Attempt attachment snapshot {did} must not be a symlink or junction')
+        try:
+            with dest.open('xb') as handle:
+                handle.write(data)
+            attachments._set_readonly(dest)
+        except FileExistsError:
+            st_existing = os.lstat(dest)
+            if not _stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+                raise ValueError(f'Attempt attachment snapshot {did} must be a private immutable regular file (not a hardlink)') from None
+            existing_bytes = attachments._verify_file_bytes(
+                dest,
+                resolved_dir,
+                expected_sha256=sha,
+                expected_size=size_bytes,
+                label=f'Attempt attachment snapshot {did}',
+            )
+            if existing_bytes != data:
+                raise ValueError(f'Attempt attachment snapshot {did} changed across resume')
+            if st_existing.st_mode & 0o222:
+                attachments._set_readonly(dest)
+        st_final = os.lstat(dest)
+        if not _stat.S_ISREG(st_final.st_mode) or st_final.st_nlink != 1:
+            raise ValueError(f'Attempt attachment snapshot {did} must not share a hardlink inode')
+        snapshots.append({**row, 'path': dest, 'bytes': data})
+    return snapshots
+
+
+def _bind_batch_contract_digests(
+    batch: dict,
+    handoff: dict,
+    task: dict,
+    raw_contract: bytes,
+    *,
+    release: bool = False,
+    measured: bool = False,
+) -> None:
+    """Bind distinct Intent/wave and Planner/Scheduler contract digests onto an admitted batch."""
+    source_contract_digest = handoff.get('source_contract_digest')
+    if measured and source_contract_digest != batch['contract_sha256']:
+        raise ValueError('Bluezone Scheduler admitted a different Intent contract')
+    handoff_contract_sha = handoff.get('contract_sha256')
+    task_contract_sha = (task.get('constraints') or {}).get('contract_sha256')
+    if handoff_contract_sha and task_contract_sha and handoff_contract_sha != task_contract_sha:
+        raise ValueError('Bluezone Scheduler handoff contract_sha256 differs from task constraints')
+    wave_contract_sha256 = hashlib.sha256(raw_contract).hexdigest()
+    sched_contract_sha256 = handoff_contract_sha or task_contract_sha
+    batch['task_id'] = handoff['task_id']
+    batch['run_id'] = handoff['run_id']
+    batch['wave_contract_sha256'] = wave_contract_sha256
+    if source_contract_digest:
+        batch['source_contract_digest'] = source_contract_digest
+    batch['scheduler_contract_sha256'] = sched_contract_sha256
+    if not release and not measured and sched_contract_sha256:
+        batch['contract_sha256'] = sched_contract_sha256
+
+
+def _persist_scheduler_dispatch_receipts(
+    scheduler_stores: list[tuple[Path, str, dict]],
+    wave_directory: Path,
+    dispatch: dict,
+    *,
+    attempt_id: str | None = None,
+    release_digest: str | None = None,
+) -> None:
+    """Persist verified wave dispatch receipts into every admitted Scheduler-owned Store without host paths."""
+    from .store import NotFound, Store
+
+    if not isinstance(dispatch, dict):
+        return
+    wave_tid = str(dispatch.get('wave_task_id') or '').strip()
+    package_id = str(dispatch.get('package_id') or '').strip()
+    request_id = str(dispatch.get('request_id') or '').strip()
+    report_sha = str(dispatch.get('report_sha256') or '').strip()
+    if not (wave_tid and package_id and request_id and report_sha):
+        raise ValueError('Dispatch receipt is missing required identity or digest fields')
+    wave_name = wave_directory.name
+    if not wave_name or '/' in wave_name or '\\' in wave_name or '..' in wave_name:
+        raise ValueError('Invalid wave directory name for dispatch receipt')
+    eff_attempt = dispatch.get('attempt_id') or attempt_id
+    all_sched_ids = list(dict.fromkeys(
+        str(tid).strip() for (_, tid, _b) in scheduler_stores if str(tid).strip()
+    ))
+    raw_links = dispatch.get('scheduler_task_links')
+    links_by_tid: dict[str, list[dict]] = {}
+    if isinstance(raw_links, list):
+        for item in raw_links:
+            if not isinstance(item, dict):
+                continue
+            stid = str(item.get('scheduler_task_id') or '').strip()
+            if stid:
+                links_by_tid.setdefault(stid, []).append(item)
+
+    for home, sched_tid, batch_rec in scheduler_stores:
+        wave_contract_sha = dispatch.get('wave_contract_sha256') or batch_rec.get('wave_contract_sha256')
+        sched_contract_sha = batch_rec.get('scheduler_contract_sha256')
+        entry_links = []
+        for raw_link in links_by_tid.get(sched_tid, ()):
+            entry_links.append({
+                'wave_task_id': wave_tid,
+                'wave_id': wave_name,
+                'scheduler_task_id': sched_tid,
+                'scheduler_run_id': raw_link.get('scheduler_run_id') or batch_rec.get('run_id'),
+                'batch_id': raw_link.get('batch_id') or batch_rec.get('batch_id'),
+                'attempt_id': raw_link.get('attempt_id') or eff_attempt,
+                'plan_id': raw_link.get('plan_id') or batch_rec.get('plan_id'),
+                'intent_id': raw_link.get('intent_id') or batch_rec.get('intent_id'),
+                'wave_contract_sha256': raw_link.get('wave_contract_sha256') or wave_contract_sha,
+                'scheduler_contract_sha256': raw_link.get('scheduler_contract_sha256') or sched_contract_sha,
+                'contract_sha256': raw_link.get('scheduler_contract_sha256') or sched_contract_sha,
+            })
+        if not entry_links:
+            entry_links.append({
+                'wave_task_id': wave_tid,
+                'wave_id': wave_name,
+                'scheduler_task_id': sched_tid,
+                'scheduler_run_id': batch_rec.get('run_id'),
+                'batch_id': batch_rec.get('batch_id'),
+                'attempt_id': eff_attempt,
+                'plan_id': batch_rec.get('plan_id'),
+                'intent_id': batch_rec.get('intent_id'),
+                'wave_contract_sha256': wave_contract_sha,
+                'scheduler_contract_sha256': sched_contract_sha,
+                'contract_sha256': sched_contract_sha,
+            })
+        receipt_values = {
+            'schema': 'factory.scheduler-dispatch-receipt/1',
+            'wave_task_id': wave_tid,
+            'wave_id': wave_name,
+            'scheduler_task_id': sched_tid,
+            'scheduler_run_id': batch_rec.get('run_id'),
+            'batch_id': batch_rec.get('batch_id'),
+            'intent_id': batch_rec.get('intent_id'),
+            'plan_id': batch_rec.get('plan_id'),
+            'attempt_id': eff_attempt,
+            'package_id': package_id,
+            'request_id': request_id,
+            'evidence_id': dispatch.get('evidence_id') or f'{request_id}:report',
+            'wave_contract_sha256': wave_contract_sha,
+            'scheduler_contract_sha256': sched_contract_sha,
+            'contract_sha256': sched_contract_sha,
+            'manager_report_sha256': dispatch.get('manager_report_sha256'),
+            'report_sha256': report_sha,
+            'outcome': dispatch.get('outcome'),
+            'job_id': dispatch.get('job_id'),
+            'scheduler_task_ids': all_sched_ids or [sched_tid],
+            'scheduler_task_links': entry_links,
+        }
+        if release_digest:
+            receipt_values['release_digest'] = release_digest
+        obs_id = f'lab-dispatch-{wave_tid}-{request_id}'
+        with Store(home) as sched_store:
+            try:
+                existing = sched_store.read(sched_tid, obs_id)
+            except NotFound:
+                sched_store.append_observation(sched_tid, {
+                    'obs_id': obs_id,
+                    'kind': 'lab_dispatch',
+                    'values': receipt_values,
+                    'limitations': 'Verified Bluezone wave dispatch receipt linking Scheduler task to wave-lab report.',
+                })
+            else:
+                if existing.get('values') != receipt_values:
+                    raise ValueError('Conflicting Scheduler dispatch receipt already persisted')
+
+
+def _verify_contract_attachments(contract: dict, manifest: list[dict]) -> None:
+    """Fail closed if any admitted campaign attachment was dropped or mutated in contract.yaml."""
+    ws_res = contract.get('workspace_resources') if isinstance(contract, dict) else None
+    docs = (ws_res.get('documents') or []) if isinstance(ws_res, dict) else []
+    by_id: dict[str, dict] = {}
+    for entry in docs:
+        if not isinstance(entry, dict):
+            continue
+        did = entry.get('id')
+        if did in by_id:
+            raise ValueError(f'Compiled contract contains duplicate attachment document ID {did!r}')
+        if isinstance(did, str) and did:
+            by_id[did] = entry
+    for item in manifest:
+        did = item['id']
+        got = by_id.get(did)
+        if got is None:
+            raise ValueError(f'Compiled contract dropped campaign attachment {did!r}')
+        for key in ('role', 'format', 'sha256', 'size_bytes'):
+            if got.get(key) != item.get(key):
+                raise ValueError(
+                    f'Compiled contract mutated campaign attachment {did!r} field {key!r}'
+                )
+
+
+def _publish_campaign_attachments(store, task_id: str, resolved_attachments: list[dict]) -> list[dict]:
+    """Re-verify staged attachment files and retain immutable ``attachment:<id>`` artifacts in Store."""
+    from . import attachments
+
+    records: list[dict] = []
+    artifact_ids: list[str] = []
+    for row in resolved_attachments:
+        entry = row['entry']
+        path = Path(row['path'])
+        data = attachments._verify_file_bytes(
+            path,
+            path.parent,
+            expected_sha256=entry['sha256'],
+            expected_size=entry['size_bytes'],
+            label=f"Campaign attachment {entry['id']}",
+        )
+        artifact_id = f"attachment:{entry['id']}"
+        media_type = row['media_type']
+        store.put_artifact(
+            task_id,
+            artifact_id,
+            data,
+            media_type,
+            None,
+            expected=(entry['sha256'], entry['size_bytes']),
+        )
+        artifact_ids.append(artifact_id)
+        records.append({
+            'id': entry['id'],
+            'role': entry['role'],
+            'format': entry['format'],
+            'sha256': entry['sha256'],
+            'size_bytes': entry['size_bytes'],
+            'media_type': media_type,
+            'artifact_id': artifact_id,
+        })
+    if records:
+        store.append_observation(task_id, {
+            'obs_id': f'gui-campaign-attachments-{task_id}',
+            'kind': 'campaign_attachments',
+            'source_artifacts': artifact_ids,
+            'values': {'attachments': records},
+            'limitations': 'Operator-supplied immutable campaign attachments.',
+        })
+    return records
+
+
 def _publish_cuda_profile(store, task, profile, data, *, managed, measured):
     """Keep the same bytes from Intent's document through the source evidence check."""
     task_id = task['task_id']
@@ -1625,7 +2251,9 @@ def _default_profiling_policy(spec, *, enrollment=None):
 
 def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
     """Derive model_fully_resident from explicit residency flag or model size vs GPU VRAM budget."""
-    if resident:
+    if resident is not None and type(resident) is not bool:
+        raise ValueError('Residency flag must be a bool or None')
+    if resident is True:
         return True
     if not _speed(vram_limit) or not isinstance(inputs, dict):
         return None
@@ -1637,7 +2265,8 @@ def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
         except OSError:
             model_mib = None
     if model_mib is None:
-        size_gb = (inputs.get('model_meta') or {}).get('size_gb')
+        raw_meta = inputs.get('model_meta')
+        size_gb = raw_meta.get('size_gb') if isinstance(raw_meta, dict) else None
         if _speed(size_gb):
             model_mib = size_gb * 1024
     if not _speed(model_mib):
@@ -1645,8 +2274,26 @@ def _infer_model_fully_resident(inputs, vram_limit, *, resident=False):
     return bool(model_mib < vram_limit)
 
 
+def _resolve_wave_model_meta(inputs, *, spec=None, fresh_identity=None) -> tuple[dict | None, str | None]:
+    """Initialize optional `model_meta` consistently and derive `model_id` from pinned inputs."""
+    raw_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+    model_meta = raw_meta if isinstance(raw_meta, dict) else None
+    candidates: list[object] = []
+    if model_meta is not None:
+        candidates.append(model_meta.get('model_id'))
+    if isinstance(spec, dict):
+        candidates.append(spec.get('model_id'))
+    if isinstance(fresh_identity, dict) and isinstance(fresh_identity.get('model'), dict):
+        pinned_model = fresh_identity['model']
+        candidates.extend((pinned_model.get('id'), pinned_model.get('model_id'), pinned_model.get('name')))
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return model_meta, item.strip()
+    return model_meta, None
+
+
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
-    from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
+    from . import ai_planner, attachments, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
@@ -1698,9 +2345,35 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         inputs = fresh.files
     else:
         inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
-        model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
         if not release:
             quant = staged_quant(inputs['model'])
+    model_meta, wave_model_id = _resolve_wave_model_meta(
+        inputs,
+        spec=spec,
+        fresh_identity=fresh.identity if measured else None,
+    )
+    routing_env = dict(os.environ)
+    frozen_routing = _apply_campaign_model_routing(
+        routing_env,
+        spec=spec,
+        model_snapshot=spec.get('model_snapshot'),
+        fresh=measured,
+        release=bool(release),
+    )
+    _scoped_routing_keys = (
+        'FACTORY_PINNED_PROVIDER',
+        'FACTORY_BRIDGE_FAILOVER',
+        *_ALL_MODEL_ENV_KEYS,
+        *_ALL_URL_ENV_KEYS,
+        *(k for _u, k, kf in _URL_ROLE_KEY_PAIRS for k in (k, kf)),
+        'FACTORY_REVIEW_AUTH_ORIGIN',
+    )
+    routing_env_updates = {
+        key: routing_env.get(key)
+        for key in _scoped_routing_keys
+        if key in routing_env or key in os.environ
+    }
+    write_json(directory / 'model-routing.json', frozen_routing)
     gpus = _gpu_ids()
     check_isolation()
     try:
@@ -1724,7 +2397,26 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
     managed = not (release or measured)
+    attachment_manifest = attachments.validate_manifest(spec.get('attachments')) if spec.get('attachments') else []
+    if attachment_manifest and not managed:
+        raise ValueError('Campaign attachments are supported on managed Bluezone waves only')
+    resolved_attachments = (
+        attachments.resolve_campaign_attachment_files(directory.parent, spec['campaign_id'], attachment_manifest)
+        if attachment_manifest else []
+    )
+    if resolved_attachments:
+        import uuid as _uuid
+        raw_attempt = str(spec.get('attempt_id') or '').strip()
+        snap_key = re.sub(r'[^A-Za-z0-9_.-]', '_', raw_attempt)[:80] if raw_attempt else _uuid.uuid4().hex
+        resolved_attachments = _materialize_private_attempt_snapshots(
+            resolved_attachments,
+            directory / '.attempt-attachments' / snap_key,
+        )
+    published_attachments: list[dict] = []
+    doc_citations: list[dict] = []
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
+    if spec.get('bluezone_resident') is not None and type(spec.get('bluezone_resident')) is not bool:
+        raise ValueError('bluezone_resident must be a bool')
     resident = managed and (spec.get('bluezone_resident') is True or os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1')
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
@@ -1757,8 +2449,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
     else:
         ontology = intent_compiler.ontology_root()
-        resolved_mid = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
-        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=resolved_mid, quant=quant)
+        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=wave_model_id, quant=quant)
     enrollment_path = os.environ.get('FACTORY_CAMPAIGN_PROFILE_GAPS') if managed else None
     enrollment = read_object(Path(enrollment_path)) if enrollment_path else None
     if managed:
@@ -1801,6 +2492,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         if managed:
             profile_bytes = profile_doc.read_bytes()
     provenance = []
+    scheduler_stores: list[tuple[Path, str, dict]] = []
     batch_failures = []
     unsettled = None
 
@@ -1898,13 +2590,21 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 }
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
-                status = await intent_compiler.compile_intent(
-                    grounding, intent_dir, target=target_id, ontology_dir=ontology,
-                    docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
-                    delivery_mode='source_only', delivery_count=delivery_count,
-                    parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
-                    parent_tree=parent.get('head_tree'),
-                )
+                doc_specs = [{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}]
+                for row in resolved_attachments:
+                    att = row['entry']
+                    doc_spec = {'id': att['id'], 'path': str(row['path']), 'role': att['role']}
+                    if att.get('note'):
+                        doc_spec['note'] = att['note']
+                    doc_specs.append(doc_spec)
+                with _scoped_env(routing_env_updates):
+                    status = await intent_compiler.compile_intent(
+                        grounding, intent_dir, target=target_id, ontology_dir=ontology,
+                        docs=doc_specs,
+                        delivery_mode='source_only', delivery_count=delivery_count,
+                        parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
+                        parent_tree=parent.get('head_tree'),
+                    )
                 _phase_succeeded(status, 'Intent Compiler')
             contract_path = intent_dir / 'contract.yaml'
             if measured:
@@ -1920,6 +2620,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 raise ValueError('Compiled intent changed the pinned source revision')
             if requirements.target_info(contract)['profile'] != BLUEZONE:
                 raise ValueError('Compiled intent resolved to a different target')
+            if attachment_manifest:
+                _verify_contract_attachments(contract, attachment_manifest)
+            for cite in requirements.document_citations_info(contract):
+                if cite not in doc_citations:
+                    doc_citations.append(cite)
             on_stage('planner', plan_dir.name)
             batch['plan_id'] = plan_dir.name
             if measured:
@@ -2019,16 +2724,17 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             graph_path, home, mode='live', source_intent_id=intent_id, prepare_checkout=True, **admission,
         )
         task_id = handoff['task_id']
-        if measured:
-            if handoff['source_contract_digest'] != batch['contract_sha256']:
-                raise ValueError('Bluezone Scheduler admitted a different Intent contract')
-            batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
-            write_json(batch_path, batch)
+        if measured and handoff.get('source_contract_digest') != batch['contract_sha256']:
+            raise ValueError('Bluezone Scheduler admitted a different Intent contract')
         probe = Controller(home)
         try:
             task = probe.store.get_task(task_id)
         finally:
             probe.store.close()
+        _bind_batch_contract_digests(batch, handoff, task, raw_contract, release=bool(release), measured=bool(measured))
+        if measured:
+            batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
+            write_json(batch_path, batch)
         if revision and task['source']['pre_integration_commit'] != revision:
             raise ValueError('Scheduler task changed the pinned source revision')
         ctrl = Controller(home, grants=task['allowed_effects'])
@@ -2041,14 +2747,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
             _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            if resolved_attachments:
+                published_attachments = _publish_campaign_attachments(ctrl.store, task_id, resolved_attachments)
             wave_context = {}
             if model_fully_resident is not None:
                 wave_context['model_fully_resident'] = model_fully_resident
             if parent_tok_s is not None:
                 wave_context['parent_tok_s'] = parent_tok_s
-            wave_model_id = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
             if wave_model_id:
-                wave_context['model_id'] = str(wave_model_id)
+                wave_context['model_id'] = wave_model_id
             if wave_context:
                 ctrl.store.put_artifact(
                     task_id,
@@ -2136,6 +2843,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 observed_tokens.append(telemetry.summary(events)['metrics']['model_turns']['total_tokens'])
         if release or measured or batch_deliveries:
             provenance.append(batch)
+            scheduler_stores.append((home, task_id, dict(batch)))
         if unsettled:
             break
     progress = {}
@@ -2182,6 +2890,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     }
     if 'attempt_id' in spec:
         handoff['attempt_id'] = spec['attempt_id']
+    if published_attachments:
+        handoff['attachments'] = published_attachments
+    if doc_citations:
+        handoff['doc_citations'] = doc_citations
     if batch_failures:
         handoff['batch_failures'] = batch_failures
     if fast_screen:
@@ -2202,19 +2914,34 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'cost_usd': None,
         }
 
+    release_digest = scope.get('release_digest') if release and isinstance(scope, dict) else None
     try:
         handoff, board, contenders, dispatch = await asyncio.to_thread(
             bluezone_wave_dispatch.dispatch_wave, directory, inputs, gpus, deliveries, handoff,
             release=release, fresh=fresh.identity if measured else None, retry_collection=True, on_stage=on_stage,
         )
     except bluezone_wave_dispatch.WaveMeasurementError as exc:
+        if getattr(exc, 'receipt', None) and scheduler_stores:
+            _persist_scheduler_dispatch_receipts(
+                scheduler_stores, directory, exc.receipt,
+                attempt_id=spec.get('attempt_id'), release_digest=release_digest,
+            )
         if managed and not measured:
             _update_cc_scorecard(directory, spec, deliveries, exc.board['results'], diagnostic=True, board=exc.board)
         if measured and unsettled:
             raise RuntimeError(unsettled) from exc
         raise
+    if scheduler_stores:
+        _persist_scheduler_dispatch_receipts(
+            scheduler_stores, directory, dispatch,
+            attempt_id=spec.get('attempt_id'), release_digest=release_digest,
+        )
     completion = dict(status='completed', wave_id=directory.name, intent_id=provenance[0]['intent_id'],
                       lab_dispatch=dispatch, report_sha256=dispatch['report_sha256'])
+    if published_attachments:
+        completion['attachments'] = published_attachments
+    if doc_citations:
+        completion['doc_citations'] = doc_citations
     # Keep requested arms stable for dispatcher retries. Use effective settings for predictions.
     if managed:
         deliveries = [dict(row, runtime=arm['runtime'])

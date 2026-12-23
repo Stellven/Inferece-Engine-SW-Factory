@@ -138,10 +138,14 @@ def check_wave(directory):
     if (result['status'] != 'completed' or result['wave_id'] != job.wave_id or result.get('lab_dispatch') != job.receipt
             or result['report_sha256'] != job.receipt['report_sha256']):
         raise ValueError('Cockpit wave result differs from the verified queue receipt')
+    receipt_keys = (
+        'job_id', 'task_id', 'wave_task_id', 'wave_id', 'package_id', 'request_id',
+        'evidence_id', 'outcome', 'manager_report_sha256', 'report_sha256',
+        'wave_contract_sha256', 'scheduler_contract_sha256', 'attempt_id',
+        'scheduler_task_ids', 'scheduler_task_links',
+    )
     return dict(wave_id=job.wave_id, campaign_id=job.campaign_id, queued_at=job.created_at, started_at=job.started_at,
-                finished_at=job.finished_at, receipt={k: job.receipt[k] for k in (
-                    'job_id', 'task_id', 'package_id', 'request_id', 'evidence_id', 'outcome',
-                    'manager_report_sha256', 'report_sha256')})
+                finished_at=job.finished_at, receipt={k: job.receipt[k] for k in receipt_keys if k in job.receipt})
 
 
 def _summary(directory, attempt, profile):

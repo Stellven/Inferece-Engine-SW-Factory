@@ -2075,7 +2075,7 @@ function SchedulerStage({
                     )}
                   </div>
 
-                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1`) */}
+                  {/* 2. Lab Measurement & Terminal Decision (`factory.lab-report/1` / `factory.lab-readback/2`) */}
                   <div className="sf-deliverable-box" data-testid="sf-final-lab-report">
                     <h4>
                       <span>{t('softwareFactory.scheduler.finalDeliverables.labTitle')}</span>
@@ -2084,70 +2084,256 @@ function SchedulerStage({
                           className={`planner-badge ${
                             finalOutputs.lab_report.verdict === 'pass'
                               ? 'is-good'
-                              : finalOutputs.lab_report.verdict === 'fail'
+                              : finalOutputs.lab_report.verdict === 'fail' || finalOutputs.lab_report.verdict === 'invalid'
                                 ? 'is-bad'
                                 : 'is-warn'
                           }`}
                         >
-                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome}
+                          {finalOutputs.lab_report.verdict ?? finalOutputs.lab_report.outcome ?? 'none'}
                         </span>
                       ) : (
                         <span className="planner-badge">awaiting lab</span>
                       )}
                     </h4>
-                    {finalOutputs.lab_report ? (
-                      <>
-                        {finalOutputs.lab_report.summary && (
-                          <small className="factory-muted">{finalOutputs.lab_report.summary}</small>
-                        )}
-                        {finalOutputs.lab_report.arms.length > 0 && finalOutputs.lab_report.metrics.length > 0 && (
-                          <div style={{ overflowX: 'auto' }}>
-                            <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
-                              <thead>
-                                <tr>
-                                  <th>Arm</th>
-                                  {finalOutputs.lab_report.metrics.map((m) => (
-                                    <th key={m}><code>{m}</code></th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {finalOutputs.lab_report.arms.map((arm) => (
-                                  <tr key={arm}>
-                                    <td><code>{arm}</code></td>
-                                    {finalOutputs.lab_report!.metrics.map((m) => {
-                                      const cell = finalOutputs.lab_report!.per_arm_metrics[arm]?.[m];
-                                      return (
-                                        <td key={`${arm}-${m}`}>
-                                          {cell && cell.value !== null && cell.value !== undefined
-                                            ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
-                                            : '—'}
-                                        </td>
-                                      );
-                                    })}
+                    {finalOutputs.lab_report ? (() => {
+                      type ReadbackRow = {
+                        key?: string[];
+                        test_id: string;
+                        arm: string;
+                        request?: string;
+                        condition?: string;
+                        metric: string;
+                        unit?: string;
+                        statistic?: string;
+                        statistic_source?: string;
+                        value?: number | null;
+                        status?: 'valid' | 'invalid' | 'missing' | string;
+                        invalid_reasons?: string[];
+                        samples_count?: number | null;
+                        interval?: { low?: number; high?: number; level?: number } | null;
+                        is_reference?: boolean;
+                        baseline_arm?: string | null;
+                        better?: 'lower' | 'higher' | null;
+                        delta?: number | null;
+                        change_pct?: number | null;
+                        speedup_x?: number | null;
+                        verdict?: string;
+                      };
+                      type ReadbackSummary = {
+                        evidence_id: string;
+                        request_id?: string | null;
+                        valid: boolean;
+                        verdict?: string | null;
+                        problems?: string[];
+                        differs_from_selected?: boolean;
+                        mismatch_reasons?: string[];
+                      };
+                      const labReport = finalOutputs.lab_report as typeof finalOutputs.lab_report & {
+                        rows?: ReadbackRow[];
+                        ambiguous_conditions?: boolean;
+                        reference_arm?: { arm?: string | null; source?: string };
+                        linked_wave_task_ids?: string[];
+                        wave_task_id?: string | null;
+                        latest_attempt_status?: ReadbackSummary | null;
+                        latest_rejected?: ReadbackSummary | null;
+                        latest_rejected_after_selected?: boolean;
+                        rejected_reports?: ReadbackSummary[];
+                        quarantined_reports?: ReadbackSummary[];
+                        unmatched_reports?: ReadbackSummary[];
+                      };
+                      const rows = Array.isArray(labReport.rows) ? labReport.rows : [];
+                      const rejected = labReport.latest_rejected;
+                      const latestAttempt = labReport.latest_attempt_status;
+                      const rejectedAfterSelected = typeof labReport.latest_rejected_after_selected === 'boolean'
+                        ? labReport.latest_rejected_after_selected
+                        : Boolean(labReport.valid && latestAttempt && latestAttempt.differs_from_selected && !latestAttempt.valid);
+                      const shownRejection = rejectedAfterSelected && latestAttempt ? latestAttempt : rejected;
+                      const rejectionLabel = !labReport.valid
+                        ? 'report rejected'
+                        : rejectedAfterSelected
+                          ? 'later report rejected'
+                          : 'earlier report rejected';
+                      const rejectionBadgeClass = !labReport.valid || rejectedAfterSelected ? 'is-bad' : 'is-warn';
+                      const unmatched = Array.isArray(labReport.unmatched_reports) ? labReport.unmatched_reports : [];
+                      const formatSignedPct = (pct?: number | null) => {
+                        if (typeof pct !== 'number' || !Number.isFinite(pct)) return '—';
+                        const scaled = pct * 100;
+                        const digits = Math.abs(scaled) >= 10 ? 0 : 1;
+                        return `${scaled > 0 ? '+' : scaled < 0 ? '−' : '±'}${Math.abs(scaled).toFixed(digits)}%`;
+                      };
+                      const formatSignedDelta = (delta?: number | null, unit?: string) => {
+                        if (typeof delta !== 'number' || !Number.isFinite(delta)) return '—';
+                        const digits = Math.abs(delta) >= 100 ? 1 : 2;
+                        const sign = delta > 0 ? '+' : delta < 0 ? '−' : '±';
+                        return `${sign}${Math.abs(delta).toFixed(digits)}${unit ? ` ${unit}` : ''}`;
+                      };
+                      const formatSpeedupX = (sx?: number | null) => {
+                        if (typeof sx !== 'number' || !Number.isFinite(sx) || sx <= 0) return '—';
+                        return `${sx.toFixed(sx >= 10 ? 1 : 2)}×`;
+                      };
+                      return (
+                        <>
+                          {labReport.summary && (
+                            <small className="factory-muted">{labReport.summary}</small>
+                          )}
+                          {(labReport.reference_arm?.arm || labReport.wave_task_id) && (
+                            <small className="factory-muted" style={{ display: 'block', marginTop: 2 }}>
+                              {labReport.reference_arm?.arm ? `Baseline: ${labReport.reference_arm.arm}` : ''}
+                              {labReport.reference_arm?.arm && labReport.wave_task_id ? ' · ' : ''}
+                              {labReport.wave_task_id ? `Wave task: ${labReport.wave_task_id}` : ''}
+                            </small>
+                          )}
+                          {shownRejection && (
+                            <div
+                              role="alert"
+                              data-testid="sf-final-lab-rejected"
+                              style={{ marginTop: 6, fontSize: 12 }}
+                            >
+                              <span className={`planner-badge ${rejectionBadgeClass}`}>
+                                {rejectionLabel}
+                              </span>{' '}
+                              <code>{shownRejection.request_id ?? shownRejection.evidence_id}</code>
+                              {shownRejection.problems && shownRejection.problems.length > 0 && (
+                                <span>: {shownRejection.problems.join('; ')}</span>
+                              )}
+                            </div>
+                          )}
+                          {unmatched.length > 0 && (
+                            <small
+                              className="factory-muted"
+                              data-testid="sf-final-lab-unmatched"
+                              style={{ display: 'block', marginTop: 4 }}
+                            >
+                              {unmatched.length} historical/mismatched report(s) excluded from this release/attempt.
+                            </small>
+                          )}
+                          {rows.length > 0 ? (
+                            <div style={{ overflowX: 'auto', marginTop: 6 }}>
+                              <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
+                                <thead>
+                                  <tr>
+                                    <th>Test</th>
+                                    <th>Condition</th>
+                                    <th>Arm</th>
+                                    <th>Metric</th>
+                                    <th>Stat</th>
+                                    <th>Value</th>
+                                    <th>Delta</th>
+                                    <th>Speedup</th>
+                                    <th>Status</th>
                                   </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                        {finalOutputs.lab_report.checks.length > 0 && (
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                            {finalOutputs.lab_report.checks.map((chk, idx) => (
-                              <span
-                                key={`${chk.test_id}-${chk.check}-${idx}`}
-                                className={`planner-badge ${
-                                  chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
-                                }`}
-                              >
-                                {chk.check ?? chk.test_id}
-                                {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    ) : (
+                                </thead>
+                                <tbody>
+                                  {rows.map((row, idx) => (
+                                    <tr key={`${row.test_id}-${row.arm}-${row.request ?? ''}-${row.metric}-${row.unit ?? ''}-${row.statistic ?? ''}-${idx}`}>
+                                      <td><code>{row.test_id}</code></td>
+                                      <td>{row.request || row.condition || '—'}</td>
+                                      <td>
+                                        <code>{row.arm}</code>
+                                        {row.is_reference ? ' (baseline)' : ''}
+                                      </td>
+                                      <td>
+                                        <code>{row.metric}</code>
+                                        {row.better ? <small className="factory-muted"> ({row.better})</small> : null}
+                                      </td>
+                                      <td>{row.statistic ?? '—'}</td>
+                                      <td>
+                                        {row.status === 'invalid' ? (
+                                          <span title={(row.invalid_reasons ?? []).join('; ')}>invalid</span>
+                                        ) : row.value !== null && row.value !== undefined ? (
+                                          <>
+                                            {row.value}
+                                            {row.unit ? ` ${row.unit}` : ''}
+                                            {typeof row.samples_count === 'number' ? (
+                                              <small className="factory-muted"> (n={row.samples_count})</small>
+                                            ) : null}
+                                          </>
+                                        ) : (
+                                          '—'
+                                        )}
+                                      </td>
+                                      <td>
+                                        {row.is_reference
+                                          ? 'baseline'
+                                          : row.delta !== null && row.delta !== undefined
+                                            ? `${formatSignedDelta(row.delta, row.unit)} (${formatSignedPct(row.change_pct)})`
+                                            : '—'}
+                                      </td>
+                                      <td>{row.is_reference ? '1.00×' : formatSpeedupX(row.speedup_x)}</td>
+                                      <td>
+                                        <span
+                                          className={`planner-badge ${
+                                            row.verdict === 'better'
+                                              ? 'is-good'
+                                              : row.verdict === 'worse' || row.status === 'invalid'
+                                                ? 'is-bad'
+                                                : row.verdict === 'reference' || row.verdict === 'same'
+                                                  ? ''
+                                                  : 'is-warn'
+                                          }`}
+                                          title={(row.invalid_reasons ?? []).join('; ') || undefined}
+                                        >
+                                          {row.verdict ?? row.status ?? '—'}
+                                        </span>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : labReport.ambiguous_conditions ? (
+                            <small className="factory-muted" data-testid="sf-final-lab-ambiguous">
+                              Multiple conditions share an arm/metric; refusing collapsed 2D display.
+                            </small>
+                          ) : labReport.arms.length > 0 && labReport.metrics.length > 0 ? (
+                            <div style={{ overflowX: 'auto' }}>
+                              <table className="sf-diff-table" data-testid="sf-final-lab-metrics-table">
+                                <thead>
+                                  <tr>
+                                    <th>Arm</th>
+                                    {labReport.metrics.map((m) => (
+                                      <th key={m}><code>{m}</code></th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {labReport.arms.map((arm) => (
+                                    <tr key={arm}>
+                                      <td><code>{arm}</code></td>
+                                      {labReport.metrics.map((m) => {
+                                        const cell = labReport.per_arm_metrics[arm]?.[m];
+                                        return (
+                                          <td key={`${arm}-${m}`}>
+                                            {cell && cell.value !== null && cell.value !== undefined
+                                              ? `${cell.value}${cell.unit ? ` ${cell.unit}` : ''}`
+                                              : '—'}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : null}
+                          {labReport.checks.length > 0 && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                              {labReport.checks.map((chk, idx) => (
+                                <span
+                                  key={`${chk.test_id}-${chk.check}-${idx}`}
+                                  className={`planner-badge ${
+                                    chk.verdict === 'pass' ? 'is-good' : chk.verdict === 'fail' ? 'is-bad' : 'is-warn'
+                                  }`}
+                                >
+                                  {chk.check ?? chk.test_id}
+                                  {chk.arm ? ` (${chk.arm})` : ''}: {chk.verdict}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })() : (
                       <small className="factory-muted">
                         Per-arm benchmark metrics (c-ttft, c-decode, c-peak, c-mem, c-quality) and parity/activation checks populate upon lab report ingestion.
                       </small>

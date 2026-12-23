@@ -496,3 +496,93 @@ def test_direct_combine_cdr_respects_model_fully_resident_and_out_of_core_traits
     chosen_d = {row['choices'].get('D_cache') for row in report['matrix']}
     assert 'disk_offload' not in chosen_d
     assert 'in_mem_kv' in chosen_d or 'stock' in chosen_d
+
+
+def test_direct_combine_cdr_excludes_unmodified_stock_and_ships_both_lanes_when_tied(tmp_path: Path, monkeypatch):
+    """Wave A shape: 2 real lanes, budget=2, has_kernel_profile=False, tied score -> both real lanes, no stock x stock."""
+    import json
+
+    base_repo, base_commit = _make_git_lane(tmp_path, 'base', '', '')
+    wt_a, _ = _make_git_lane(tmp_path, 'alpha', 'kernel_a.cu', 'int ka() { return 1; }\n', base_repo)
+    wt_b, _ = _make_git_lane(tmp_path, 'beta', 'kernel_b.cu', 'int kb() { return 2; }\n', base_repo)
+    base_tree = subprocess.check_output(['git', 'rev-parse', f'{base_commit}^{{tree}}'], cwd=base_repo, text=True).strip()
+
+    receipts = {
+        'integrate_alpha': {'checkout': str(wt_a), 'base_commit': base_commit},
+        'integrate_beta': {'checkout': str(wt_b), 'base_commit': base_commit},
+    }
+    monkeypatch.setattr(
+        scheduler_direct,
+        '_upstream_diff_receipt',
+        lambda _host, _tid, node: receipts.get(node['node_id']),
+    )
+
+    node = {
+        'node_id': 'combine_cdr',
+        'kind': 'merge',
+        'depends_on': ['integrate_alpha', 'integrate_beta'],
+        'capsules': ['scheduler.select_cdr_wave'],
+    }
+    res = scheduler_direct.try_direct_combine_cdr(
+        host=None,
+        task_id='t-wave-a-shape',
+        node=node,
+        wave_dir=tmp_path / 'wave-a',
+        base_repo=base_repo,
+        base_ref=base_commit,
+        data_slot=SlotSpec(name='D_data', dimension='D', owned_paths=(), options=(SlotOption('stock'),)),
+        runtime_slot=SlotSpec(name='R_runtime', dimension='R', owned_paths=(), options=(SlotOption('stock'),)),
+        deliveries_budget=2,
+        target_profile='bluezone-sm89',
+        predictor=lambda _c: 645.76,
+    )
+    assert res is not None
+    report = json.loads(Path(res['report_path']).read_text(encoding='utf-8'))
+    manifest = json.loads(Path(res['manifest_path']).read_text(encoding='utf-8'))
+    assert report['predictor_context']['has_kernel_profile'] is False
+    assert report['funnel']['raw_total'] == 4
+    deliveries = manifest['deliveries']
+    assert len(deliveries) == 2
+    assert not any(all(v == 'stock' for v in d['choices'].values()) for d in deliveries)
+    assert [d['choices'] for d in deliveries] == [
+        {'C_integrate_alpha': 'integrate_alpha', 'C_integrate_beta': 'stock', 'D_data': 'stock', 'R_runtime': 'stock'},
+        {'C_integrate_alpha': 'stock', 'C_integrate_beta': 'integrate_beta', 'D_data': 'stock', 'R_runtime': 'stock'},
+    ]
+    for d in deliveries:
+        src = manifest['sources'][d['source_key']]
+        assert src['ok'] is True
+        assert src['tree'] != base_tree
+
+
+def test_plan_dimensional_wave_honors_include_stock_control_false_and_backfills_only_when_short():
+    from jiuwenswarm.factory import variant_matrix
+
+    two_lanes = [
+        SlotSpec('lane_a', (), (SlotOption('stock'), SlotOption('opt_a')), dimension='C'),
+        SlotSpec('lane_b', (), (SlotOption('stock'), SlotOption('opt_b')), dimension='C'),
+    ]
+    tied = lambda _c: 100.0
+
+    # include_stock_control=False drops stock x stock and isolates both lanes cleanly on ties.
+    no_stock = variant_matrix.plan_dimensional_wave(
+        two_lanes, dimension_shape='2x1x1', max_combos=2, ranking_mode='post_cartesian',
+        include_stock_control=False, predictor=tied,
+    )
+    assert [c.choices for c in no_stock] == [
+        {'lane_a': 'opt_a', 'lane_b': 'stock'},
+        {'lane_a': 'stock', 'lane_b': 'opt_b'},
+    ]
+
+    # Default include_stock_control=True stays backward-compatible.
+    with_stock = variant_matrix.plan_dimensional_wave(
+        two_lanes, dimension_shape='2x1x1', max_combos=2, ranking_mode='post_cartesian', predictor=tied,
+    )
+    assert with_stock[0].choices == {'lane_a': 'stock', 'lane_b': 'stock'}
+
+    # Sparse pool (1 real lane, budget=2, include_stock_control=False) puts real lane first, backfills stock last.
+    one_lane = [SlotSpec('lane_a', (), (SlotOption('stock'), SlotOption('opt_a')), dimension='C')]
+    sparse = variant_matrix.plan_dimensional_wave(
+        one_lane, dimension_shape='2x1x1', max_combos=2, ranking_mode='post_cartesian',
+        include_stock_control=False, predictor=tied,
+    )
+    assert [c.choices for c in sparse] == [{'lane_a': 'opt_a'}, {'lane_a': 'stock'}]

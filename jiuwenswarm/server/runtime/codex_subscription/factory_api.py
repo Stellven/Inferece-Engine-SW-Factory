@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import errno
+import hashlib
 import hmac
 from functools import partial
 import inspect
@@ -491,18 +492,42 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                 )
         else:
             system += ' Write only the assistant reply in the format the caller requested, with no bridge wrapper.'
-        prompt = json.dumps({
+        tools_header_obj = {
             'tools': body.get('tools') if schemas else [],
             'tool_choice': selected or ('required' if required else 'auto' if schemas else 'none'),
             'parallel_tool_calls': allow_parallel,
-            'messages': messages,
-        }, ensure_ascii=False)
+        }
+        tools_header = json.dumps(tools_header_obj, ensure_ascii=False)
+        prompt = json.dumps({**tools_header_obj, 'messages': messages}, ensure_ascii=False)
         invoke_kwargs = {'model': requested_model, 'system': system, 'timeout_s': provider_timeout}
         signature=inspect.signature(invoke).parameters
         if metered_pc and 'wire_id' in signature:
             invoke_kwargs['wire_id'] = request_id
         if 'deny_native_tools' in signature:
             invoke_kwargs['deny_native_tools'] = True
+        invoke_prompt = prompt
+        if 'session' in signature:
+            messages_json = [json.dumps(m, ensure_ascii=False) for m in messages]
+            message_hashes = [hashlib.sha256(m.encode('utf-8')).hexdigest() for m in messages_json]
+            system_sha256 = hashlib.sha256(system.encode('utf-8')).hexdigest()
+            tools_sha256 = hashlib.sha256(tools_header.encode('utf-8')).hexdigest()
+            caller_scope = (request.headers.get('x-factory-session') or factory_role or 'default').strip()
+            first_user_hash = next(
+                (h for m, h in zip(messages, message_hashes) if m.get('role') == 'user'),
+                message_hashes[0],
+            )
+            session_key = hashlib.sha256(
+                f'{caller_scope}\0{requested_model}\0{system_sha256}\0{tools_sha256}\0{first_user_hash}'.encode('utf-8')
+            ).hexdigest()
+            invoke_kwargs['session'] = {
+                'key': session_key,
+                'system_sha256': system_sha256,
+                'tools_sha256': tools_sha256,
+                'tools_header': tools_header,
+                'messages': messages_json,
+                'message_hashes': message_hashes,
+            }
+            invoke_prompt = ''
         provider_used = _infer_initial_provider(requested_model, standalone_agy=standalone_agy, pool=pool)
         effective_model = requested_model
         failover_from: str | None = None
@@ -524,7 +549,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
                                 raise TimeoutError('Caller deadline exhausted')
                             call_kwargs['timeout_s'] = remaining_after_slot
                             started = time.monotonic()
-                            reply = await invoke(prompt, **call_kwargs)
+                            reply = await invoke(invoke_prompt, **call_kwargs)
                     break
                 except Exception as exc:
                     if not _is_provider_error(exc):

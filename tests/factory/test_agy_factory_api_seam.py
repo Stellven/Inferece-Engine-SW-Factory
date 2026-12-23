@@ -617,3 +617,154 @@ raise SystemExit(1)
     finally:
         relay.stop()
 
+
+def test_opt4_factory_api_delta_session_end_to_end_300kb_and_parallel_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    calls_log = tmp_path / 'seam_opt4_calls.jsonl'
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import hashlib, json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raw = sys.stdin.read()
+evt = json.loads(raw.splitlines()[0])
+content = evt['message']['content']
+args = sys.argv[1:]
+conv = None
+for i, a in enumerate(args):
+    if a == '--conversation' and i + 1 < len(args):
+        conv = args[i + 1]
+home = os.environ.get('USERPROFILE', '')
+state_file = Path(home) / 'turn.txt'
+turn_n = (int(state_file.read_text()) if state_file.exists() else 0) + 1
+state_file.write_text(str(turn_n))
+if conv is None:
+    conv = 'seam-' + hashlib.sha256(home.encode('utf-8')).hexdigest()[:12]
+cum_out = turn_n * 20
+cum_think = turn_n * 10
+inp = 30000 * turn_n
+cache = 0 if turn_n == 1 else (inp + 50000 if turn_n >= 3 else 30000)
+with Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:
+    fh.write(json.dumps({{
+        'conv_arg': conv if '--conversation' in args else None,
+        'returned_conv': conv,
+        'home': home,
+        'content_bytes': len(content.encode('utf-8')),
+        'content': content,
+        'turn_n': turn_n,
+    }}) + '\\n')
+print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-medium'}}}}))
+print(json.dumps({{'event': 'result', 'result': {{
+    'conversation_id': conv,
+    'num_turns': turn_n,
+    'status': 'SUCCESS',
+    'response': json.dumps({{'content': f'turn-{{turn_n}}-ok'}}),
+    'usage': {{
+        'input_tokens': inp,
+        'output_tokens': cum_out,
+        'thinking_tokens': cum_think,
+        'cache_read_tokens': cache,
+        'total_tokens': inp + cum_out,
+    }},
+}}}}))
+""",
+        name='fake_seam_opt4',
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        bridge_token_file, bridge_token = _write_bridge_token(tmp_path, 'seam-opt4.token')
+        timings_path = tmp_path / 'seam-opt4-timings.jsonl'
+        app, _ = _capture_main_app(
+            monkeypatch,
+            [
+                '--agy-relay-url', relay.base_url,
+                '--agy-token-file', str(relay.token_file),
+                '--token-file', str(bridge_token_file),
+                '--model', 'agy/gemini-helium-medium',
+                '--port', '0',
+                '--timings', str(timings_path),
+            ],
+        )
+        client = TestClient(app)
+        tools = [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'read_slice',
+                    'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}},
+                },
+            }
+        ]
+        messages: list[dict[str, Any]] = [
+            {'role': 'system', 'content': 'Shared actor system prompt.'},
+            {'role': 'user', 'content': 'Main task ' + ('A' * 60_000)},
+        ]
+        for t in range(1, 7):
+            if t >= 2:
+                cid = f'call_seam_{t}'
+                messages.append({
+                    'role': 'assistant',
+                    'content': None,
+                    'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': 'read_slice', 'arguments': '{"path":"a.cu"}'}}],
+                })
+                messages.append({'role': 'tool', 'tool_call_id': cid, 'content': f'data-{t}-' + ('B' * 60_000)})
+            r = client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {bridge_token}', 'X-Factory-Role': 'actor'},
+                json={
+                    'model': 'agy/gemini-helium-medium',
+                    'messages': messages,
+                    'tools': tools,
+                    'tool_choice': 'auto',
+                },
+            )
+            assert r.status_code == 200, (t, r.text)
+            usage = r.json()['usage']
+            assert usage['completion_tokens'] == 20, (t, usage)
+            assert usage['thinking_tokens'] == 10, (t, usage)
+            if t >= 3:
+                assert 'prompt_tokens_details' not in usage, (t, usage)
+
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(calls) == 6
+        assert calls[0]['conv_arg'] is None
+        conv_id = calls[0]['returned_conv']
+        for idx, c in enumerate(calls[1:], start=2):
+            assert c['conv_arg'] == conv_id
+            assert c['content_bytes'] < 75_000
+            assert f'call_seam_{idx}' in c['content']
+
+        # Two parallel identical-system sessions with distinct user canaries get distinct conv_ids.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _post_canary(tag: str):
+            return client.post(
+                '/v1/chat/completions',
+                headers={'Authorization': f'Bearer {bridge_token}', 'X-Factory-Role': 'actor'},
+                json={
+                    'model': 'agy/gemini-helium-medium',
+                    'messages': [
+                        {'role': 'system', 'content': 'Shared actor system prompt.'},
+                        {'role': 'user', 'content': f'UNIQUE_CANARY_{tag}'},
+                    ],
+                    'tools': tools,
+                    'tool_choice': 'auto',
+                },
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            ra, rb = list(ex.map(_post_canary, ['ONE', 'TWO']))
+        assert ra.status_code == 200 and rb.status_code == 200
+        calls_all = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(calls_all) == 8
+        assert calls_all[6]['returned_conv'] != calls_all[7]['returned_conv']
+        assert calls_all[6]['conv_arg'] is None and calls_all[7]['conv_arg'] is None
+    finally:
+        relay.stop()
+

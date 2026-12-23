@@ -351,6 +351,7 @@ class AgyTunnelTransport:
             'active_turns': _nonneg_int(body.get('active_turns')),
             'queued_turns': _nonneg_int(body.get('queued_turns')),
             'max_concurrency': _nonneg_int(body.get('max_concurrency')),
+            'delta_sessions': body.get('delta_sessions') is True,
         }
 
     async def list_models(self, *, timeout_s: float = 3.0) -> list[str]:
@@ -387,6 +388,7 @@ class AgyTunnelTransport:
         timeout_s: float = 180.0,
         wire_id: str | None = None,
         deny_native_tools: bool = True,
+        session: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_model = validate_agy_model(model)
         remaining_s = float(timeout_s)
@@ -415,6 +417,8 @@ class AgyTunnelTransport:
         }
         if wire_id:
             req_body['request_id'] = str(wire_id)
+        if session is not None:
+            req_body['session'] = session
 
         encoded_body = json.dumps(req_body, ensure_ascii=False).encode('utf-8')
         if len(encoded_body) > _MAX_REQUEST_BODY_BYTES:
@@ -611,6 +615,7 @@ class AgyTunnelService:
         timeout_s: float = 180.0,
         wire_id: str | None = None,
         deny_native_tools: bool = True,
+        session: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         chosen = model if model is not None else self.config.max_models[0]
         return await self._transport.invoke_text(
@@ -620,6 +625,7 @@ class AgyTunnelService:
             timeout_s=timeout_s,
             wire_id=wire_id,
             deny_native_tools=deny_native_tools,
+            session=session,
         )
 
     async def test_connection(self, model: str | None = None, *, timeout_s: float = 15.0) -> dict[str, object]:

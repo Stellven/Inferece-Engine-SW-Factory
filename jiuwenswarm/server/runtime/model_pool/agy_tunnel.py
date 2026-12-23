@@ -300,15 +300,15 @@ class AgyTunnelTransport:
             raw_code = payload['error'].get('code')
             if isinstance(raw_code, str) and raw_code in _KNOWN_ERROR_CODES:
                 code = raw_code
-        if not code:
+        if resp.status_code == 413:
+            code = AgyErrorCode.PAYLOAD_TOO_LARGE.value
+        elif not code:
             if resp.status_code == 401:
                 code = AgyErrorCode.BRIDGE_AUTH_REQUIRED.value
             elif resp.status_code == 404:
                 code = AgyErrorCode.MODEL_UNAVAILABLE.value
             elif resp.status_code == 408:
                 code = AgyErrorCode.RUNTIME_TIMEOUT.value
-            elif resp.status_code == 413:
-                code = AgyErrorCode.PAYLOAD_TOO_LARGE.value
             elif resp.status_code == 429:
                 code = AgyErrorCode.PROVIDER_OVERLOADED.value
             elif resp.status_code == 504:

@@ -838,6 +838,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         return bool(re.search(r'\bqualif(?:y|ication|ied)\b|\bscreen(?:ing)?\b|\baudit\b', blob))
 
     task_obj_low = req.objective_text(task_input).lower()
+    cited_doc_ids = {c['doc_id'] for c in req.document_citations_info(task_input) if c.get('doc_id')}
 
     def _attach_workspace_resources(step: dict, inputs: list[dict]) -> list[dict]:
         if not ws_resources or len(inputs) >= MAX_NODE_INPUTS:
@@ -871,6 +872,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 rid.lower() in raw_blob
                 or bool(for_need and (for_need in sneeds or for_need in implied_needs or for_need.lower() in raw_blob))
                 or (rkind == 'document' and skind in {'inspect', 'integrate'} and rid.lower() in task_obj_low)
+                or (rkind == 'document' and skind in {'inspect', 'integrate', 'decide', 'investigate'} and rid in cited_doc_ids)
             )
             if not matched and rkind == 'dataset' and skind in {'measure', 'accept', 'report'}:
                 if rrole == 'speed_prompts' and any(w in raw_blob for w in ('speed', 'prompt', 'ttft', 'decode')):

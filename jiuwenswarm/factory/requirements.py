@@ -1139,10 +1139,26 @@ def measurement_info(document):
     }
 
 
+def _is_none_sentinel(raw: str) -> bool:
+    from . import intent_compiler
+
+    rel = Path('compiler') / 'scripts' / 'grounding_checks.py'
+    candidates = (
+        intent_compiler.ontology_root() / rel,
+        Path(__file__).resolve().parents[2] / 'system-ontology' / rel,
+        Path(__file__).resolve().parent / 'system_ontology' / rel,
+    )
+    path = next(
+        (cand.resolve() for cand in candidates if cand.is_file()),
+        (intent_compiler._bundled_ontology_root() / rel).resolve(),
+    )
+    return bool(intent_compiler._load_script(path).is_none_sentinel(raw))
+
+
 def _normalize_report_ref(raw) -> dict | None:
     if isinstance(raw, str) and raw.strip():
         txt = raw.strip()
-        if txt.lower().startswith('none'):
+        if _is_none_sentinel(txt):
             return None
         return {'ref': txt}
     if isinstance(raw, dict) and raw:
@@ -1173,6 +1189,8 @@ def _semantic_arm_role(arm: dict, idx: int, total: int) -> str:
         return 'reference'
     if aid in {'on', 'combined'}:
         return 'combined'
+    if aid == 'off':
+        return 'baseline'
     if idx == 0 and total > 1:
         return 'reference'
     return 'candidate'
@@ -1532,6 +1550,28 @@ def _detect_quants(text: str) -> set[str]:
     if not text:
         return set()
     return {name for name, pat in _QUANT_PATTERNS if pat.search(text)}
+
+
+def document_citations_info(document) -> list[dict]:
+    """Return host-path-free document citations declared via ``obligations[].from.doc``."""
+    out: list[dict] = []
+    for ob in obligations_list(document):
+        src = ob.get('from')
+        if not isinstance(src, dict) or src.get('origin') != 'document':
+            continue
+        dc = src.get('doc')
+        if not isinstance(dc, dict):
+            continue
+        entry: dict = {
+            'obligation_id': str(ob.get('id') or ''),
+            'doc_id': str(dc.get('doc_id') or ''),
+            'sha256': str(dc.get('sha256') or ''),
+            'chunk_id': str(dc.get('chunk_id') or ''),
+        }
+        if isinstance(dc.get('locator'), str) and dc['locator']:
+            entry['locator'] = dc['locator']
+        out.append(entry)
+    return out
 
 
 def grounding_problems(
@@ -1895,6 +1935,66 @@ def grounding_problems(
                 f'{dinfo["min_deliveries"]}..{dinfo["max_deliveries"]} staged pack routes',
                 len(staged_packs),
                 f'Contract declares {len(staged_packs)} staged treatment packs but delivery requires {dinfo["min_deliveries"]}..{dinfo["max_deliveries"]}.',
+            )
+
+    # 8. Explicit document citation provenance checks (Shape B)
+    ws_res = document.get('workspace_resources')
+    doc_entries_by_id: dict[str, dict] = {}
+    dup_doc_ids: set[str] = set()
+    if isinstance(ws_res, dict) and isinstance(ws_res.get('documents'), list):
+        for entry in ws_res['documents']:
+            if not isinstance(entry, dict):
+                continue
+            did = entry.get('id')
+            if isinstance(did, str) and did:
+                if did in doc_entries_by_id:
+                    dup_doc_ids.add(did)
+                else:
+                    doc_entries_by_id[did] = entry
+    for idx, ob in enumerate(obligations_list(document)):
+        src = ob.get('from')
+        if not isinstance(src, dict) or src.get('origin') != 'document':
+            continue
+        oid = str(ob.get('id') or idx)
+        dc = src.get('doc')
+        if not isinstance(dc, dict):
+            _refuse(
+                'document_citation_mismatch',
+                f'obligations.{oid}.from.doc',
+                'document citation object {doc_id, sha256, chunk_id, quote}',
+                dc,
+                f'Obligation {oid} uses origin=document without a valid from.doc object.',
+            )
+            continue
+        did = str(dc.get('doc_id') or '')
+        cite_sha = str(dc.get('sha256') or '')
+        if did in dup_doc_ids:
+            _refuse(
+                'document_citation_mismatch',
+                f'obligations.{oid}.from.doc',
+                f'unique workspace_resources.documents entry for {did!r}',
+                'duplicate_id',
+                f'Obligation {oid} cites duplicate document id {did!r} in workspace_resources.documents.',
+            )
+            continue
+        doc_entry = doc_entries_by_id.get(did)
+        if doc_entry is None:
+            _refuse(
+                'document_citation_mismatch',
+                f'obligations.{oid}.from.doc',
+                f'declared workspace_resources.documents entry for {did!r}',
+                did,
+                f'Obligation {oid} cites unknown document {did!r} absent from workspace_resources.documents.',
+            )
+            continue
+        expected_sha = str(doc_entry.get('sha256') or '')
+        if not expected_sha or cite_sha != expected_sha:
+            _refuse(
+                'document_citation_mismatch',
+                f'obligations.{oid}.from.doc',
+                expected_sha or '64-hex sha256',
+                cite_sha,
+                f'Obligation {oid} cites document {did!r} with sha256 {cite_sha!r} != pinned {expected_sha!r}.',
             )
 
     return found

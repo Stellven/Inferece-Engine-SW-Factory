@@ -1228,3 +1228,190 @@ def test_b2_two_store_refuses_wave_contract_used_as_scheduler_contract(tmp_path:
     assert lab['valid'] is False
     assert lab['evidence_id'] is None
     assert lab['rows'] == []
+
+
+def test_p1_managed_wave_stamps_planner_contract_sha_distinct_from_intent_digest(tmp_path: Path) -> None:
+    """P1 #1: gui_wave_executor must stamp scheduler_contract_sha256 from Planner/task.constraints, not source_contract_digest."""
+    from jiuwenswarm.factory import gui_wave_executor
+
+    ns = _load_dispatch_pure_module()
+    waves_root = tmp_path / 'waves'
+    wave_dir = waves_root / 'wave-p1'
+    wave_dir.mkdir(parents=True, exist_ok=True)
+    wave_tid = ns['wave_task_id'](wave_dir, 'att-p1')
+    raw_contract = b'schema: intent.contract/1\nintent: p1-test\n'
+    intent_sha = hashlib.sha256(raw_contract).hexdigest()  # e.g. 5158a3cc...
+    planner_sha = 'a' * 64  # distinct Planner release-contract SHA stored in task.constraints.contract_sha256
+    wave_lab_contract_sha = 'b' * 64  # distinct wave-lab contract.json SHA
+    assert len({intent_sha, planner_sha, wave_lab_contract_sha}) == 3
+
+    sched_root = tmp_path / 'sched-root'
+    svc, sched_home, run_id = _make_home(
+        sched_root,
+        'sched-p1',
+        contract=_base_contract('decode_tok_s', 'higher', 'tok/s'),
+        meta_extra={'contract_sha256': planner_sha, 'attempt_id': 'att-p1'},
+        task_constraints={'contract_sha256': planner_sha},
+    )
+    svc.wave_lab_roots = (waves_root.resolve(),)
+    task = {'task_id': 'sched-p1', 'constraints': {'contract_sha256': planner_sha}}
+    handoff = {'task_id': 'sched-p1', 'run_id': run_id, 'source_contract_digest': intent_sha}
+    batch: dict[str, Any] = {'batch_id': 'wave-p1-batch1', 'intent_id': 'intent-p1', 'plan_id': 'plan-p1'}
+
+    # Exercise the real gui_wave_executor batch-digest binding helper (must NOT stamp intent_sha as scheduler_contract_sha256).
+    gui_wave_executor._bind_batch_contract_digests(batch, handoff, task, raw_contract, release=False, measured=False)
+    assert batch['wave_contract_sha256'] == intent_sha
+    assert batch['source_contract_digest'] == intent_sha
+    assert batch['scheduler_contract_sha256'] == planner_sha
+    assert batch['contract_sha256'] == planner_sha
+
+    # Ensure measured=True preserves batch['contract_sha256'] == raw Intent SHA and still rejects mismatch.
+    measured_batch: dict[str, Any] = {'batch_id': 'm1', 'contract_sha256': intent_sha}
+    gui_wave_executor._bind_batch_contract_digests(measured_batch, handoff, task, raw_contract, release=False, measured=True)
+    assert measured_batch['contract_sha256'] == intent_sha
+    assert measured_batch['scheduler_contract_sha256'] == planner_sha
+    with pytest.raises(ValueError, match='different Intent contract'):
+        gui_wave_executor._bind_batch_contract_digests(
+            {'batch_id': 'm2', 'contract_sha256': '0' * 64},
+            handoff,
+            task,
+            raw_contract,
+            release=False,
+            measured=True,
+        )
+
+    # Seed wave-lab using bluezone_wave_dispatch.scheduler_task_links(batch) -> real two-store readback.
+    links = ns['scheduler_task_links']({'campaign_id': 'wave-p1', 'attempt_id': 'att-p1', 'pipeline': [batch]}, wave_tid)
+    assert links[0]['scheduler_contract_sha256'] == planner_sha
+    assert links[0]['contract_sha256'] == planner_sha
+    digests = _seed_two_store_wave(
+        wave_dir / 'wave-lab',
+        wave_tid=wave_tid,
+        sched_tid='sched-p1',
+        request_id='req-p1',
+        package_id='pkg-p1',
+        attempt_id='att-p1',
+        wave_contract_sha=wave_lab_contract_sha,
+        sched_contract_sha=planner_sha,
+        results=[
+            {'test_id': 'stock-tier1', 'arm': 'stock', 'request': 'tier1', 'metric': 'decode_tok_s', 'unit': 'tok/s', 'value': 297.29},
+            {'test_id': 'cand-tier1', 'arm': 'cand', 'request': 'tier1', 'metric': 'decode_tok_s', 'unit': 'tok/s', 'value': 300.0},
+        ],
+        links=links,
+    )
+    dispatch = {
+        'wave_task_id': wave_tid,
+        'wave_id': 'wave-p1',
+        'package_id': 'pkg-p1',
+        'request_id': 'req-p1',
+        'evidence_id': digests['evidence_id'],
+        'attempt_id': 'att-p1',
+        'wave_contract_sha256': wave_lab_contract_sha,
+        'scheduler_contract_sha256': planner_sha,
+        'manager_report_sha256': digests['manager_report_sha256'],
+        'report_sha256': digests['report_sha256'],
+        'outcome': 'completed',
+        'job_id': 'job-p1',
+        'scheduler_task_links': [dict(links[0], wave_contract_sha256=wave_lab_contract_sha)],
+    }
+    gui_wave_executor._persist_scheduler_dispatch_receipts(
+        [(sched_home, 'sched-p1', dict(batch))],
+        wave_dir,
+        dispatch,
+        attempt_id='att-p1',
+    )
+    with Store(sched_home) as sstore:
+        receipt_vals = sstore.read('sched-p1', f'lab-dispatch-{wave_tid}-req-p1')['values']
+    assert receipt_vals['wave_contract_sha256'] == wave_lab_contract_sha
+    assert receipt_vals['scheduler_contract_sha256'] == planner_sha
+
+    lab = _extract_lab_report(svc, sched_home, 'sched-p1', run_id)
+    assert lab is not None
+    assert lab['valid'] is True
+    assert lab['binding']['matched'] is True
+    assert lab['source_store'] == 'wave-lab'
+    assert lab['evidence_id'] == 'req-p1:report'
+    by_arm = {r['arm']: r for r in lab['rows']}
+    assert by_arm['cand']['value'] == pytest.approx(300.0)
+
+
+def _seed_decision_store(tmp_path: Path, values_override: dict[str, Any]) -> tuple[Store, dict[str, Any], dict[str, Any]]:
+    from jiuwenswarm.factory import node_check
+
+    home = tmp_path / 'run-rec-home'
+    store = Store(home)
+    store.create_task({'task_id': 't-rr', 'objective': 'P2 run_record check'})
+    binding_digest = 'b' * 64
+    release_sha = 'c' * 64
+    bindings = {binding_digest: {'node_id': 'integrate', 'releases': {'factory.source_workbench': {'release': release_sha}}}}
+    values = {
+        'format': node_check.FORMAT,
+        'node_id': 'integrate',
+        'output': 'cc:factory.source_workbench',
+        'state': 'finished',
+        'passed': True,
+        'outcome': 'pass',
+        'binding': binding_digest,
+        'candidates': {'change': 'd' * 64},
+        'measurements': [],
+        'findings': [],
+        'release': release_sha,
+        'decided_by': 'host',
+        'deterministic': True,
+        'reviewer': 'host:deterministic',
+        'session_id': 'det-sess-1',
+        'agent_reply': None,
+        'tool_rows': [],
+    }
+    values.update(values_override)
+    obs = {
+        'obs_id': 'node-check:integrate:cc:factory.source_workbench:6:ae09267a',
+        'kind': node_check.KIND,
+        'created': 10.0,
+        'values': values,
+        'source_artifacts': [],
+        'host_run': {},
+    }
+    store.append_observation('t-rr', {
+        'obs_id': obs['obs_id'],
+        'kind': obs['kind'],
+        'created': obs['created'],
+        'values': obs['values'],
+        'source_artifacts': [],
+    })
+    return store, obs, bindings
+
+
+def test_p2_run_record_allows_host_deterministic_capsule_check_without_kit(tmp_path: Path) -> None:
+    from jiuwenswarm.factory import run_record
+
+    store, obs, bindings = _seed_decision_store(tmp_path, {})
+    try:
+        rec = run_record._decision(store, 't-rr', obs, bindings)
+        assert rec['passed'] is True
+        assert rec['verdict'] == 'pass'
+        assert rec['session'] == 'det-sess-1'
+        assert rec['checker_kit_digest'] is None
+        assert rec['cc'] == 'factory.source_workbench'
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    'override',
+    [
+        {'decided_by': 'reviewer', 'deterministic': False, 'reviewer': 'model-x', 'session_id': 's1'},
+        {'decided_by': 'reviewer', 'deterministic': False, 'reviewer': 'model-x', 'kit_version': {'k': 'v'}, 'session_id': None},
+        {'decided_by': 'host', 'deterministic': True, 'reviewer': 'model-x', 'session_id': 's2'},
+        {'decided_by': 'host', 'deterministic': True, 'reviewer': 'host:deterministic', 'session_id': None},
+    ],
+)
+def test_p2_run_record_rejects_agent_or_sessionless_capsule_check(tmp_path: Path, override: dict[str, Any]) -> None:
+    from jiuwenswarm.factory import run_record
+
+    store, obs, bindings = _seed_decision_store(tmp_path, override)
+    try:
+        with pytest.raises(ValueError, match='no checker kit or session'):
+            run_record._decision(store, 't-rr', obs, bindings)
+    finally:
+        store.close()

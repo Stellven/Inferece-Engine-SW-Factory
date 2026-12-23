@@ -1860,6 +1860,35 @@ def _materialize_private_attempt_snapshots(resolved_attachments: list[dict], sna
     return snapshots
 
 
+def _bind_batch_contract_digests(
+    batch: dict,
+    handoff: dict,
+    task: dict,
+    raw_contract: bytes,
+    *,
+    release: bool = False,
+    measured: bool = False,
+) -> None:
+    """Bind distinct Intent/wave and Planner/Scheduler contract digests onto an admitted batch."""
+    source_contract_digest = handoff.get('source_contract_digest')
+    if measured and source_contract_digest != batch['contract_sha256']:
+        raise ValueError('Bluezone Scheduler admitted a different Intent contract')
+    handoff_contract_sha = handoff.get('contract_sha256')
+    task_contract_sha = (task.get('constraints') or {}).get('contract_sha256')
+    if handoff_contract_sha and task_contract_sha and handoff_contract_sha != task_contract_sha:
+        raise ValueError('Bluezone Scheduler handoff contract_sha256 differs from task constraints')
+    wave_contract_sha256 = hashlib.sha256(raw_contract).hexdigest()
+    sched_contract_sha256 = handoff_contract_sha or task_contract_sha
+    batch['task_id'] = handoff['task_id']
+    batch['run_id'] = handoff['run_id']
+    batch['wave_contract_sha256'] = wave_contract_sha256
+    if source_contract_digest:
+        batch['source_contract_digest'] = source_contract_digest
+    batch['scheduler_contract_sha256'] = sched_contract_sha256
+    if not release and not measured and sched_contract_sha256:
+        batch['contract_sha256'] = sched_contract_sha256
+
+
 def _persist_scheduler_dispatch_receipts(
     scheduler_stores: list[tuple[Path, str, dict]],
     wave_directory: Path,
@@ -1897,7 +1926,7 @@ def _persist_scheduler_dispatch_receipts(
                 links_by_tid.setdefault(stid, []).append(item)
 
     for home, sched_tid, batch_rec in scheduler_stores:
-        wave_contract_sha = batch_rec.get('wave_contract_sha256')
+        wave_contract_sha = dispatch.get('wave_contract_sha256') or batch_rec.get('wave_contract_sha256')
         sched_contract_sha = batch_rec.get('scheduler_contract_sha256')
         entry_links = []
         for raw_link in links_by_tid.get(sched_tid, ()):
@@ -2695,24 +2724,17 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             graph_path, home, mode='live', source_intent_id=intent_id, prepare_checkout=True, **admission,
         )
         task_id = handoff['task_id']
-        wave_contract_sha256 = hashlib.sha256(raw_contract).hexdigest()
-        sched_contract_sha256 = handoff.get('source_contract_digest')
-        batch['task_id'] = task_id
-        batch['run_id'] = handoff['run_id']
-        batch['wave_contract_sha256'] = wave_contract_sha256
-        batch['scheduler_contract_sha256'] = sched_contract_sha256
-        if not release and not measured and sched_contract_sha256:
-            batch['contract_sha256'] = sched_contract_sha256
-        if measured:
-            if sched_contract_sha256 != batch['contract_sha256']:
-                raise ValueError('Bluezone Scheduler admitted a different Intent contract')
-            batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
-            write_json(batch_path, batch)
+        if measured and handoff.get('source_contract_digest') != batch['contract_sha256']:
+            raise ValueError('Bluezone Scheduler admitted a different Intent contract')
         probe = Controller(home)
         try:
             task = probe.store.get_task(task_id)
         finally:
             probe.store.close()
+        _bind_batch_contract_digests(batch, handoff, task, raw_contract, release=bool(release), measured=bool(measured))
+        if measured:
+            batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
+            write_json(batch_path, batch)
         if revision and task['source']['pre_integration_commit'] != revision:
             raise ValueError('Scheduler task changed the pinned source revision')
         ctrl = Controller(home, grants=task['allowed_effects'])

@@ -383,7 +383,7 @@ def test_compact_preserves_trailing_system_nudges_and_base_message_objects():
     ]
     for i in range(90):
         cid = f'm_{i}'
-        msgs.append(_FakeMsg(role='assistant', content='', tool_calls=[_FakeToolCall(id=cid, name='cc_source_find', arguments='{"q":"a"}')]))
+        msgs.append(_FakeMsg(role='assistant', content='', tool_calls=[_FakeToolCall(id=cid, name='cc_source_find', arguments=json.dumps({'q': f'a_{i}'}))]))
         msgs.append(_FakeMsg(role='tool', tool_call_id=cid, content='y' * 1500))
     msgs.append(_FakeMsg(role='system', content='[FactoryDecisionWrapUpRail] stop exploring and finish.'))
 

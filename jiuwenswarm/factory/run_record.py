@@ -354,6 +354,28 @@ def _check_links(store, task_id, nodes, actions):
                 raise ValueError(f'Revision cites {failed_check} without a failed check or merge conflict')
 
 
+def _is_verified_direct_combine_cdr(store, task_id, node_id, obs_id):
+    """Accept a host-recorded direct_combine_cdr completion record without leaking its host paths."""
+    try:
+        obs = store._get('observations', task_id, obs_id)
+    except NotFound:
+        return False
+    values = obs.get('values')
+    host_run = obs.get('host_run')
+    checks = values.get('checks') if isinstance(values, dict) else None
+    return (
+        obs.get('kind') == 'direct_combine_cdr'
+        and isinstance(host_run, dict)
+        and host_run.get('by') == 'controller'
+        and host_run.get('module') == 'jiuwenswarm.factory.scheduler_direct'
+        and isinstance(values, dict)
+        and values.get('node_id') == node_id
+        and isinstance(checks, list)
+        and bool(checks)
+        and all(isinstance(row, dict) and row.get('status') == 'pass' for row in checks)
+    )
+
+
 def _snapshot(store, task_id):
     task = store.get_task(task_id)
     contract, declared = _contract(store, task)
@@ -444,8 +466,11 @@ def _snapshot(store, task_id):
         else:
             changes.append(integration['failed'])
         for change in changes:
-            if not any(change['check'] in (verdict['obs_id'], *(m['obs_id'] for m in verdict['measurements']))
-                       for verdict in nodes[change['node_id']]['node_verdicts']):
+            if (
+                not any(change['check'] in (verdict['obs_id'], *(m['obs_id'] for m in verdict['measurements']))
+                        for verdict in nodes[change['node_id']]['node_verdicts'])
+                and not _is_verified_direct_combine_cdr(store, task_id, change['node_id'], change['check'])
+            ):
                 raise ValueError(f'Integration cites missing node check {change["check"]}')
     decisions = [store._decode('decisions', row) for row in store._db.execute(
         'SELECT * FROM decisions WHERE task_id=? ORDER BY rev', (task_id,))]

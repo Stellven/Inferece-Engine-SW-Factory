@@ -1415,3 +1415,56 @@ def test_p2_run_record_rejects_agent_or_sessionless_capsule_check(tmp_path: Path
             run_record._decision(store, 't-rr', obs, bindings)
     finally:
         store.close()
+
+
+def test_p2_run_record_verified_direct_combine_cdr_helper(tmp_path: Path) -> None:
+    from jiuwenswarm.factory import run_record, scheduler
+
+    with Store(tmp_path / 'cdr-rr') as store:
+        store.create_task({'task_id': 't-cdr', 'objective': 'direct cdr check'})
+        good = scheduler.host_record(
+            store,
+            't-cdr',
+            'direct_combine_cdr',
+            {
+                'mode': 'direct_combine_cdr',
+                'node_id': 'combine_cdr',
+                'selected_count': 2,
+                'checks': [
+                    {'name': 'budget_bound', 'status': 'pass'},
+                    {'name': 'non_empty', 'status': 'pass'},
+                    {'name': 'unique_choices', 'status': 'pass'},
+                ],
+                'report_path': '/secret/host/path/report.json',
+            },
+            by='controller',
+            module='jiuwenswarm.factory.scheduler_direct',
+            limitations='Host-direct CDR selection.',
+        )
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', good['obs_id']) is True
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'wrong_node', good['obs_id']) is False
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', 'nonexistent') is False
+        bad_mod = scheduler.host_record(
+            store, 't-cdr', 'direct_combine_cdr',
+            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'pass'}]},
+            by='controller', module='jiuwenswarm.factory.other', limitations='wrong mod',
+        )
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', bad_mod['obs_id']) is False
+        bad_chk = scheduler.host_record(
+            store, 't-cdr', 'direct_combine_cdr',
+            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'fail'}]},
+            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='failed check',
+        )
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', bad_chk['obs_id']) is False
+        empty_chk = scheduler.host_record(
+            store, 't-cdr', 'direct_combine_cdr',
+            {'node_id': 'combine_cdr', 'checks': []},
+            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='empty checks',
+        )
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', empty_chk['obs_id']) is False
+        other_kind = scheduler.host_record(
+            store, 't-cdr', 'other_kind',
+            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'pass'}]},
+            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='wrong kind',
+        )
+        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', other_kind['obs_id']) is False

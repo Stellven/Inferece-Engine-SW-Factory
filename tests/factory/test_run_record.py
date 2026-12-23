@@ -567,3 +567,73 @@ def test_passing_non_deterministic_or_sessionless_capsule_check_still_rejected(c
     replace_check(store, part['obs_id'], **fields)
     with pytest.raises(ValueError, match='no checker kit or session'):
         run_record(store, 'run')
+
+
+def test_integration_accepts_verified_direct_combine_cdr_check(checked):
+    from jiuwenswarm.factory import parallel, scheduler
+    from jiuwenswarm.factory.run_record import run_record
+
+    store, _, _, artifact = checked
+    direct = scheduler.host_record(
+        store,
+        'run',
+        'direct_combine_cdr',
+        {
+            'mode': 'direct_combine_cdr',
+            'node_id': 'integrate',
+            'selected_count': 2,
+            'checks': [
+                {'name': 'budget_bound', 'status': 'pass'},
+                {'name': 'non_empty', 'status': 'pass'},
+                {'name': 'unique_choices', 'status': 'pass'},
+            ],
+        },
+        by='controller',
+        module='jiuwenswarm.factory.scheduler_direct',
+        limitations='Host-direct CDR selection.',
+    )
+    change = dict(node_id='integrate', output='change', check=direct['obs_id'], diff_sha256=artifact['sha256'])
+    host_observation(
+        store,
+        parallel.INTEGRATION_KIND,
+        dict(base='a' * 40, stamp='s-cdr', applied=[change], failed=None,
+             commit='b' * 40, ref='refs/factory/run/integrated', artifact_id='sample', diff_sha256=artifact['sha256']),
+    )
+    record = run_record(store, 'run')
+    assert record['integration']['applied'][0]['check'] == direct['obs_id']
+    Draft202012Validator(schema('run-record-2.schema.json')).validate(record)
+
+
+@pytest.mark.parametrize(
+    'kind,node_id,module,checks',
+    [
+        ('direct_combine_cdr', 'other_node', 'jiuwenswarm.factory.scheduler_direct', [{'name': 'non_empty', 'status': 'pass'}]),
+        ('direct_combine_cdr', 'integrate', 'jiuwenswarm.factory.other', [{'name': 'non_empty', 'status': 'pass'}]),
+        ('direct_combine_cdr', 'integrate', 'jiuwenswarm.factory.scheduler_direct', [{'name': 'non_empty', 'status': 'fail'}]),
+        ('direct_combine_cdr', 'integrate', 'jiuwenswarm.factory.scheduler_direct', []),
+        ('other_kind', 'integrate', 'jiuwenswarm.factory.scheduler_direct', [{'name': 'non_empty', 'status': 'pass'}]),
+    ],
+)
+def test_integration_rejects_invalid_direct_combine_cdr_check(checked, kind, node_id, module, checks):
+    from jiuwenswarm.factory import parallel, scheduler
+    from jiuwenswarm.factory.run_record import run_record
+
+    store, _, _, artifact = checked
+    bad = scheduler.host_record(
+        store,
+        'run',
+        kind,
+        {'mode': 'direct_combine_cdr', 'node_id': node_id, 'selected_count': 1, 'checks': checks},
+        by='controller',
+        module=module,
+        limitations='invalid fixture',
+    )
+    change = dict(node_id='integrate', output='change', check=bad['obs_id'], diff_sha256=artifact['sha256'])
+    host_observation(
+        store,
+        parallel.INTEGRATION_KIND,
+        dict(base='a' * 40, stamp='s-bad-cdr', applied=[change], failed=None,
+             commit='b' * 40, ref='refs/factory/run/integrated', artifact_id='sample', diff_sha256=artifact['sha256']),
+    )
+    with pytest.raises(ValueError, match='missing node check'):
+        run_record(store, 'run')

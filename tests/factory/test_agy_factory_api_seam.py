@@ -728,8 +728,18 @@ print(json.dumps({{'event': 'result', 'result': {{
             usage = r.json()['usage']
             assert usage['completion_tokens'] == 20, (t, usage)
             assert usage['thinking_tokens'] == 10, (t, usage)
-            if t >= 3:
-                assert 'prompt_tokens_details' not in usage, (t, usage)
+            if t == 1:
+                assert usage['prompt_tokens'] == 30000
+                assert usage['prompt_tokens_details']['cached_tokens'] == 0
+            elif t == 2:
+                assert usage['prompt_tokens'] == 60000
+                assert usage['prompt_tokens_details']['cached_tokens'] == 30000
+            elif t == 3:
+                assert usage['prompt_tokens'] == 140000
+                assert usage['prompt_tokens_details']['cached_tokens'] == 110000
+            else:
+                assert usage['prompt_tokens'] == 60000
+                assert usage['prompt_tokens_details']['cached_tokens'] == 30000
 
         calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
         assert len(calls) == 6

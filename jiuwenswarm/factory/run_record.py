@@ -286,7 +286,15 @@ def _decision(store, task_id, obs, bindings):
         pin = binding['releases'].get(cc)
         if pin is None or values.get('release', pin['release']) != pin['release']:
             raise ValueError(f'Capsule check {obs["obs_id"]} differs from its pinned release')
-        if values['outcome'] == 'pass' and (not values.get('kit_version') or not values.get('session_id')):
+        host_deterministic = (
+            values.get('decided_by') == 'host'
+            and values.get('deterministic') is True
+            and values.get('reviewer') == 'host:deterministic'
+        )
+        if values['outcome'] == 'pass' and (
+            not values.get('session_id')
+            or (not host_deterministic and not values.get('kit_version'))
+        ):
             raise ValueError(f'Passing capsule check {obs["obs_id"]} has no checker kit or session')
         kit = values.get('kit_version')
         tools = values.get('tool_rows')

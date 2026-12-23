@@ -523,3 +523,78 @@ def test_pause_resume_and_task_decisions_change_release_identity(checked):
     assert decided['pause_history'] == [pause, resume]
     assert decided['decisions'] == [store.read('run', decision['decision_id'])]
     assert decided == run_record(store, 'run')
+
+
+def test_passing_host_deterministic_capsule_check_allowed_without_kit_version(checked):
+    from jiuwenswarm.factory.run_record import run_record
+
+    store = checked[0]
+    part = integrate_record(store)['cc_signoffs'][0]
+    replace_check(
+        store,
+        part['obs_id'],
+        decided_by='host',
+        deterministic=True,
+        reviewer='host:deterministic',
+        kit_version=None,
+        session_id='det-session-1',
+    )
+    record = run_record(store, 'run')
+    node = next(n for n in record['nodes'] if n['node_id'] == 'integrate')
+    updated = next(c for c in node['cc_signoffs'] if c['obs_id'] == part['obs_id'])
+    assert updated['passed'] is True
+    assert updated['verdict'] == 'pass'
+    assert updated['session'] == 'det-session-1'
+    assert updated['checker_kit_digest'] is None
+    validator = Draft202012Validator(schema('run-record-2.schema.json'))
+    validator.validate(record)
+
+
+@pytest.mark.parametrize(
+    'fields',
+    [
+        {'decided_by': 'reviewer', 'deterministic': False, 'reviewer': 'model-x', 'kit_version': None, 'session_id': 's1'},
+        {'decided_by': 'reviewer', 'deterministic': False, 'reviewer': 'model-x', 'session_id': None},
+        {'decided_by': 'host', 'deterministic': True, 'reviewer': 'model-x', 'kit_version': None, 'session_id': 's2'},
+        {'decided_by': 'host', 'deterministic': True, 'reviewer': 'host:deterministic', 'kit_version': None, 'session_id': None},
+    ],
+)
+def test_passing_non_deterministic_or_sessionless_capsule_check_still_rejected(checked, fields):
+    from jiuwenswarm.factory.run_record import run_record
+
+    store = checked[0]
+    part = integrate_record(store)['cc_signoffs'][0]
+    replace_check(store, part['obs_id'], **fields)
+    with pytest.raises(ValueError, match='no checker kit or session'):
+        run_record(store, 'run')
+
+
+def test_integration_rejects_direct_combine_cdr_check(checked):
+    """run_record stays strictly fail-closed if a non-verdict direct_combine_cdr record leaks into node_integration."""
+    from jiuwenswarm.factory import parallel, scheduler
+    from jiuwenswarm.factory.run_record import run_record
+
+    store, _, _, artifact = checked
+    direct = scheduler.host_record(
+        store,
+        'run',
+        'direct_combine_cdr',
+        {
+            'mode': 'direct_combine_cdr',
+            'node_id': 'integrate',
+            'selected_count': 2,
+            'checks': [{'name': 'budget_bound', 'status': 'pass'}],
+        },
+        by='controller',
+        module='jiuwenswarm.factory.scheduler_direct',
+        limitations='Host-direct CDR selection.',
+    )
+    change = dict(node_id='integrate', output='change', check=direct['obs_id'], diff_sha256=artifact['sha256'])
+    host_observation(
+        store,
+        parallel.INTEGRATION_KIND,
+        dict(base='a' * 40, stamp='s-cdr', applied=[change], failed=None,
+             commit='b' * 40, ref='refs/factory/run/integrated', artifact_id='sample', diff_sha256=artifact['sha256']),
+    )
+    with pytest.raises(ValueError, match='missing node check'):
+        run_record(store, 'run')

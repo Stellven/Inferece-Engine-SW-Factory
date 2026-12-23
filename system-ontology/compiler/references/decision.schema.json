@@ -261,6 +261,20 @@
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "doc_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+    "chunk_id": {"type": "string", "pattern": "^C[1-9][0-9]*$"},
+    "doc_citation_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["doc_id", "chunk_id", "quote"],
+      "properties": {
+        "doc_id": {"$ref": "#/$defs/doc_id"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "chunk_id": {"$ref": "#/$defs/chunk_id"},
+        "locator": {"type": "string", "minLength": 1},
+        "quote": {"type": "string", "minLength": 8, "maxLength": 300}
+      }
+    },
     "feature_item": {
       "type": "object",
       "additionalProperties": false,
@@ -347,17 +361,32 @@
         "form": {"enum": ["provide", "bound", "invariant", "report"]},
         "statement": {"type": "string", "minLength": 8},
         "from": {
-          "type": "object", "additionalProperties": false, "required": ["origin"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["origin"],
           "properties": {
-            "origin": {"enum": ["request", "kind", "node_type_rule", "target_requirement", "output_level", "agent"]},
+            "origin": {"enum": ["request", "kind", "node_type_rule", "target_requirement", "output_level", "document", "agent"]},
             "item": {"type": "string"},
             "quote": {"type": "string"},
             "field": {"type": "string"},
             "part": {"type": "string"},
             "requirement": {"type": "string"},
+            "doc": {"$ref": "#/$defs/doc_citation_input"},
             "as": {"enum": ["aim", "guard", "report"]},
             "because": {"type": "string"}
-          }
+          },
+          "allOf": [
+            {
+              "if": {"properties": {"origin": {"const": "document"}}, "required": ["origin"]},
+              "then": {
+                "required": ["doc"],
+                "not": {"anyOf": [{"required": ["quote"]}, {"required": ["field"]}, {"required": ["part"]}, {"required": ["requirement"]}]}
+              },
+              "else": {
+                "not": {"required": ["doc"]}
+              }
+            }
+          ]
         },
         "deliverable": {
           "type": "object", "additionalProperties": false, "required": ["kind"],

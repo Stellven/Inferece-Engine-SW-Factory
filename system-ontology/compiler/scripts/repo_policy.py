@@ -27,7 +27,16 @@ _REPO_ERR = (
 
 
 def strip_git_suffix(url):
-    return re.sub(r'\.git$', '', str(url).rstrip('/'))
+    """Strip trailing slashes and one or more case-insensitive ``.git`` suffixes."""
+    return re.sub(r'(?:\.git)+$', '', str(url).rstrip('/'), flags=re.IGNORECASE)
+
+
+def _extract_path_engine_name(repo_path):
+    if not repo_path:
+        return ''
+    leaf = repo_path.rstrip('/').rsplit('/', 1)[-1]
+    name = strip_git_suffix(leaf)
+    return '' if name in ('', '.', '..') else name
 
 
 def _has_control_or_space(text):
@@ -48,7 +57,7 @@ def _valid_host(host, netloc=''):
 
 def _valid_repo_path(repo_path):
     cleaned = strip_git_suffix(repo_path) if repo_path else ''
-    if not repo_path or repo_path.startswith('//') or not cleaned.strip('/'):
+    if not repo_path or repo_path.startswith('//') or not cleaned.strip('/') or not _extract_path_engine_name(repo_path):
         return False
     decoded = repo_path
     for _ in range(8):
@@ -60,7 +69,7 @@ def _valid_repo_path(repo_path):
         if unquote(decoded) != decoded:
             return False
     decoded_clean = strip_git_suffix(decoded)
-    if '//' in decoded or '\\' in decoded or _CTRL_RE.search(decoded) or not decoded_clean.strip('/'):
+    if '//' in decoded or '\\' in decoded or _CTRL_RE.search(decoded) or not decoded_clean.strip('/') or not _extract_path_engine_name(decoded):
         return False
     return not any(seg in ('.', '..') for seg in (*repo_path.split('/'), *cleaned.split('/'), *decoded.split('/'), *decoded_clean.split('/')))
 
@@ -107,6 +116,18 @@ def is_valid_repository(value, *, allow_local_id=True):
             return False
         return _valid_host(parsed.hostname, parsed.netloc) and _valid_repo_path(parsed.path)
     return is_scp_repository(value)
+
+
+def extract_engine_name(repo_url):
+    """Return the canonical engine/repository name from a valid remote URL, SCP spec, or ``local://<id>``, else ``''``."""
+    if not is_valid_repository(repo_url):
+        return ''
+    if repo_url.startswith('local://'):
+        return repo_url[len('local://'):]
+    if '://' in repo_url:
+        return _extract_path_engine_name(urlsplit(repo_url).path)
+    match = _SCP_REPO_RE.match(repo_url)
+    return _extract_path_engine_name(match.group(2)) if match else ''
 
 
 def _lookup_field(raw, path, *, error_cls=ValueError):

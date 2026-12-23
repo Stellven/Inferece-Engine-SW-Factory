@@ -1509,6 +1509,7 @@ def test_p7_seam_multi_resource_workspace_resources_accepted_by_planner(tmp_path
         'ground',
         '--text', req_desc,
         '--id', 'p7-multi-res',
+        '--repo', PINNED_REPO,
         '--revision', PINNED_REV,
         '--doc', f'doc-note:design_spec={doc_file}',
         '--dataset', f'ds-ranking:calibration_ranking:N-ranking={DEMO / "datasets" / "expert-ranking-smoke.json"}',
@@ -1530,6 +1531,66 @@ def test_p7_seam_multi_resource_workspace_resources_accepted_by_planner(tmp_path
     assert ws_res['datasets'][0]['usage_scope'] == 'smoke_only'
     assert ws_res['code_dir']['id'] == 'code-local'
     assert req.problems(contract) == []
+
+
+def test_p7_seam_implicit_local_code_dir_exempts_verbatim_target_baseline(tmp_path):
+    """P1-05: Unversioned code_dir without --repo keeps local:// id and passes verify on verbatim target baseline."""
+    work = tmp_path / 'implicit-local'
+    code_dir = tmp_path / 'local_engine'
+    code_dir.mkdir()
+    (code_dir / 'README.md').write_text('Local engine snapshot\n', encoding='utf-8')
+
+    req_desc = load_yaml(PRELOAD / 'request.json')['description']
+    g = run_cli(
+        'ground',
+        '--text', req_desc,
+        '--id', 'p7-implicit-local',
+        '--revision', PINNED_REV,
+        '--code-dir', f'code-local:local_project={code_dir}',
+        '--out-dir', str(work),
+    )
+    assert g.returncode == 0, f'ground failed:\n{g.stdout}\n{g.stderr}'
+
+    dec = base_preload_decision('p7-implicit-local')
+    # Rewrite authored decision prose (NOT the pinned target baseline) to capability terms and add N-desc
+    # since local://code-local has no stored engine inventory at PINNED_REV.
+    for ob in dec.get('obligations') or []:
+        if isinstance(ob.get('statement'), str):
+            ob['statement'] = ob['statement'].replace('llama.cpp', 'the inference engine')
+        if ob.get('id') == 'O1':
+            deps = list(ob.get('depends_on') or [])
+            if 'N-desc' not in deps:
+                deps.append('N-desc')
+            ob['depends_on'] = deps
+    for arm in (dec.get('arms') or {}).get('list') or []:
+        if isinstance(arm.get('settings'), str):
+            arm['settings'] = arm['settings'].replace('llama.cpp', 'the inference engine')
+    dec.setdefault('extra_needs', []).append({
+        'id': 'N-desc',
+        'need': 'description',
+        'says': 'Describe local engine snapshot parts.',
+        'met': False,
+        'owner': 'engine owner',
+        'settled_by': 'engine inventory inspection',
+    })
+    dump_yaml(work / 'decision.yaml', dec)
+
+    v = run_cli('verify', '--work-dir', str(work))
+    assert v.returncode == 0, f'verify failed:\n{v.stdout}\n{v.stderr}'
+    assert '0 findings' in v.stdout
+
+    contract = load_yaml(work / 'contract.yaml')
+    assert contract['subject']['engine']['repository'] == 'local://code-local'
+    assert 'llama.cpp' in contract['measurement']['observed']['c-quality']['definition']['baseline']
+
+    # Tampering the verbatim target baseline string must STILL trigger [FORBIDDEN].
+    tampered = copy.deepcopy(contract)
+    tampered['measurement']['observed']['c-quality']['definition']['baseline'] += ' modified'
+    tampered_p = work / 'tampered.yaml'
+    dump_yaml(tampered_p, tampered)
+    chk = run_check_core(work / 'request.json', tampered_p, work / 'tampered.check.txt')
+    assert chk.returncode != 0
+    assert '[FORBIDDEN]' in (chk.stdout + chk.stderr)
 
 
 def test_p7_seam_behavior_requirement_polarity_none_on_spark_profile(tmp_path):

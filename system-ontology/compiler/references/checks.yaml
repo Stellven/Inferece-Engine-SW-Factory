@@ -1,6 +1,6 @@
 # Closed vocabularies and checking tables for intent.contract/2 (v5.2, 2026-11-26).
 # Shared reference for the agent, assembler, and independent checker.
-# Nothing here names a specific request, model, machine, engine, or node type.
+# Nothing here names a specific request, model, machine, or engine (open_means_primary_candidates lists generic node types below).
 format: intent.checks/2
 
 kinds:

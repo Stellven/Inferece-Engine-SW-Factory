@@ -1086,9 +1086,11 @@ def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
         dec = _load_yaml(fixture)
         dec["request_id"] = meta["request_id"]
-        if not authored_need:
-            declare = next(o for o in dec["obligations"] if o["from"].get("item") == "DECLARE")
-            declare["depends_on"].remove("N-desc")
+        declare = next(o for o in dec["obligations"] if o["from"].get("item") == "DECLARE")
+        deps = [d for d in declare.get("depends_on", []) if d != "N-desc"]
+        if authored_need:
+            deps.append("N-desc")
+        declare["depends_on"] = deps
         # Confirm fixture combines requirements list with prose aims_at (regression guard)
         assert dec["objective"]["in_target_terms"].get("requirements") == ["c-decode"]
         assert " " in str(dec["objective"]["in_target_terms"].get("aims_at") or "")
@@ -1120,9 +1122,11 @@ def test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling(
     doc = yaml.safe_load(raw)
     fresh = revision == STOCK_REV
     assert _load_yaml(run_dir / "ground.yaml")["subject"]["engine"]["inventory_matches_pinned"] is fresh
-    for record in (_load_yaml(run_dir / "decision.yaml"), doc):
-        declare = next(o for o in record["obligations"] if o["from"].get("item") == "DECLARE")
-        assert declare["depends_on"] == (["O1"] if fresh else ["O1", "N-desc"])
+    dec_declare = next(o for o in _load_yaml(run_dir / "decision.yaml")["obligations"] if o["from"].get("item") == "DECLARE")
+    expected_dec_deps = ["O1"] if (fresh or not authored_need) else ["O1", "N-desc"]
+    assert dec_declare["depends_on"] == expected_dec_deps
+    con_declare = next(o for o in doc["obligations"] if o["from"].get("item") == "DECLARE")
+    assert con_declare["depends_on"] == (["O1"] if fresh else ["O1", "N-desc"])
     assert any(n["id"] == "N-desc" for n in doc["open"]["needs"]) == (not fresh)
     adm = ai_planner.admit_contract(doc, raw_contract_yaml=raw, expected_contract_digest=status["contract_sha256"])
     assert adm["admitted"] is True, adm

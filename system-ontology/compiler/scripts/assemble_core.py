@@ -31,6 +31,7 @@ from grounding_checks import (
     norm_report_ref,
 )
 import ground_core as ground
+from repo_policy import extract_engine_name
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -224,10 +225,13 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     auto_defects = ground.detect_target_defects(ws, target)
     misfits = ground.compute_misfits(ws, target)
 
-    engine_name = ground._strip_git_suffix(req['source']['repository'].rstrip('/').split('/')[-1])
+    engine_name = extract_engine_name(req['source']['repository'])
+    if not engine_name:
+        return False, ['[GROUNDING] /source/repository: cannot derive a valid engine name']
     revision = req['source']['revision']
     inv, mapping = ground.load_engine_inventory(onto, engine_name, revision)
-    inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None
+    inv_rev_parts = str(inv.get('revision') or '').split() if inv else []
+    inv_rev = inv_rev_parts[0] if inv_rev_parts else None
     inv_fresh = bool(inv and mapping and ground.rev_matches(revision, inv_rev))
 
     req_id = dec['request_id']
@@ -367,7 +371,11 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         objective['rests_on'] = {'mechanism': mech_id, 'on_this_target': verdict, 'unknown_preconditions': unk}
 
     scope_parts = []
-    for p in dec['scope']['parts']:
+    seen_scope_types = set()
+    for idx, p in enumerate(dec['scope']['parts']):
+        if p['node_type'] in seen_scope_types:
+            return False, [f'[SCOPE_HONESTY] /scope/parts/{idx}/node_type: duplicate node_type {p["node_type"]} in scope.parts']
+        seen_scope_types.add(p['node_type'])
         nt = TYPES.get(p['node_type'])
         entry = {'node_type': p['node_type'], 'role': p['role']}
         if nt and 'summary' in nt:
@@ -426,8 +434,12 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
 
     if local_unverified:
         scope['acted_through_status'] = 'omitted: local code_dir has unverified changes (requires N-local-diff)'
-        snapshot = (f'{code_dir["changed_files_count"]} changed file(s)' if code_dir['is_git']
-                    else f'unversioned snapshot with {code_dir["file_count"]} file(s)')
+        if code_dir['is_git']:
+            cnt = code_dir.get('changed_files_count')
+            snapshot = f'{cnt} changed file(s)' if cnt is not None else 'uncounted changed file(s)'
+        else:
+            cnt = code_dir.get('file_count')
+            snapshot = f'unversioned snapshot with {cnt} file(s)' if cnt is not None else 'unversioned snapshot'
         auto_needs['N-local-diff'] = {
             'id': 'N-local-diff', 'need': 'description', 'met': False,
             'says': f'Inspect {code_dir["id"]} ({snapshot}) relative to pinned revision {revision}.',
@@ -435,6 +447,29 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         }
 
     obligations = [dict(o) for o in dec['obligations']]
+    req_docs_raw = (ws_res.get('documents') or []) if isinstance(ws_res, dict) else []
+    req_docs_by_id = {}
+    for d_idx, doc_entry in enumerate(req_docs_raw):
+        did = doc_entry.get('id')
+        if did in req_docs_by_id:
+            return False, [f'[SOURCE] /workspace_resources/documents/{d_idx}/id: duplicate document id {did!r}']
+        req_docs_by_id[did] = doc_entry
+    for idx, o in enumerate(obligations):
+        if o['from'].get('origin') == 'document':
+            src_from = dict(o['from'])
+            dc = dict(src_from['doc'])
+            did = dc['doc_id']
+            rd = req_docs_by_id.get(did)
+            if rd is None:
+                return False, [f'[SOURCE] /obligations/{idx}/from/doc/doc_id: unknown document {did!r}']
+            if 'sha256' in dc and dc['sha256'] != rd['sha256']:
+                return False, [
+                    f'[SOURCE] /obligations/{idx}/from/doc/sha256: digest mismatch for {did!r} '
+                    f'(expected {rd["sha256"]}, got {dc["sha256"]})'
+                ]
+            dc['sha256'] = rd['sha256']
+            src_from['doc'] = dc
+            o['from'] = src_from
     for o in obligations:
         if o.get('form') == 'bound' and isinstance(o.get('bound'), dict) and 'basis' not in o['bound']:
             b = dict(o['bound'])
@@ -459,6 +494,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             for r in TYPES.get(tid, {}).get('rules', []):
                 if r['strength'] != 'must' or (tid, r['rule']) in existing_musts:
                     continue
+                existing_musts.add((tid, r['rule']))
                 ob = {
                     'id': f'O{next_o}', 'form': 'report', 'statement': r['rule'],
                     'from': {'origin': 'node_type_rule', 'part': tid},
@@ -565,11 +601,17 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     same_em = [e for e in ev_screen if 'engine' not in e['fails'] and 'machine' not in e['fails']]
     fail_reasons = sorted({f for e in same_em for f in e['fails']})
     seen_models = sorted({e['model'] for e in same_em})
-    screened_summary = (
-        f'{len(same_em)} stored run(s) on {engine_name}/{target["given"]["hardware"]}: 0 comparable '
-        f'(fail {", ".join(fail_reasons)}; stored models: {"; ".join(seen_models)})'
-        if same_em else '0 stored runs on this engine and machine'
-    )
+    if same_em:
+        details = []
+        if fail_reasons:
+            details.append(f'fail {", ".join(fail_reasons)}')
+        details.append(f'stored models: {"; ".join(seen_models)}')
+        screened_summary = (
+            f'{len(same_em)} stored run(s) on {engine_name}/{target["given"]["hardware"]}: '
+            f'{len(comparable_ids)} comparable ({"; ".join(details)})'
+        )
+    else:
+        screened_summary = '0 stored runs on this engine and machine'
 
     measured_reqs = [rid for rid, entry in observed.items() if ws.quantities.get(entry['quantity'], {}).get('role') == 'measurement']
     auto_needs['N-baseline'] = {
@@ -596,7 +638,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     srr = facts['measurement'].get('stock_report_ref')
     if dec['arms'].get('stock_report_ref') is not None:
         decision_ref, errors = norm_report_ref(dec['arms']['stock_report_ref'])
-        if errors or srr is None or decision_ref != srr:
+        if errors or decision_ref != srr:
             return False, ['[GROUNDING] /measurement/stock_report_ref: decision reference must match grounded facts']
     ssp = facts['measurement'].get('shared_stock_policy') or dec['arms'].get('shared_stock_policy')
 
@@ -629,8 +671,9 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             if parent_report:
                 ssp['parent_report_ref'] = policy_report_ref(parent_report)
         reference_evidence = comparable_ids or stock_evidence
-        auto_needs['N-baseline'].update(met=True, screened_summary=stock_evidence,
-                                        settled_by='stock report with shared stock policy')
+        if not comparable_ids:
+            auto_needs['N-baseline'].update(met=True, screened_summary=stock_evidence,
+                                            settled_by='stock report with shared stock policy')
 
     measurement = {
         'workload': {
@@ -648,13 +691,22 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         **({'shared_stock_policy': ssp} if ssp is not None else {}),
     }
 
-    extra_u = {u['id']: u for u in dec.get('extra_undecided', [])}
-    extra_n = {
-        n['id']: {'id': n['id'], 'need': n['need'], 'says': n['says'], 'met': False,
-                  **{k: n[k] for k in ('for_requirement', 'produced_by_node_type', 'owner') if k in n},
-                  'settled_by': n['settled_by']}
-        for n in dec.get('extra_needs', [])
-    }
+    extra_u = {}
+    for idx, u in enumerate(dec.get('extra_undecided', [])):
+        uid = u['id']
+        if uid in extra_u:
+            return False, [f'[SOURCE] /extra_undecided/{idx}/id: duplicate undecided id {uid}']
+        extra_u[uid] = u
+    extra_n = {}
+    for idx, n in enumerate(dec.get('extra_needs', [])):
+        nid = n['id']
+        if nid in extra_n:
+            return False, [f'[SOURCE] /extra_needs/{idx}/id: duplicate need id {nid}']
+        extra_n[nid] = {
+            'id': nid, 'need': n['need'], 'says': n['says'], 'met': False,
+            **{k: n[k] for k in ('for_requirement', 'produced_by_node_type', 'owner') if k in n},
+            'settled_by': n['settled_by'],
+        }
 
     base_arms = baseline_arm_ids(arms)
     has_stock_policy = bool(srr is not None and ssp is not None)
@@ -704,6 +756,23 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
                 changed_deps = True
         if changed_deps:
             o['depends_on'] = deps
+
+    if (
+        kind_cfg['engine_changed']
+        and not inv_fresh
+        and 'N-desc' in auto_needs
+        and not any('N-desc' in (o.get('depends_on') or []) for o in obligations)
+    ):
+        preferred = ('DECLARE', 'IMPLEMENT') if kind_cfg['means'] == 'open' else ('SOURCE',)
+        target_ob = next(
+            (
+                o for item in preferred for o in obligations
+                if (o.get('from') or {}).get('item') == item and not _settled_by_ob('N-desc', o['id'])
+            ),
+            None,
+        )
+        if target_ob is not None:
+            target_ob['depends_on'] = list(target_ob.get('depends_on') or []) + ['N-desc']
 
     ref_u, ref_n = set(), set()
     if local_unverified:
@@ -755,9 +824,16 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     for nid, n_obj in extra_n.items():
         if nid == 'N-local-diff' and local_unverified:
             continue
-        merged = dict(all_needs.get(nid, {}))
-        merged.update(n_obj)
-        all_needs[nid] = merged
+        if nid in auto_needs and nid not in provided_by:
+            merged = dict(n_obj)
+            for keep in ('need', 'met', 'comparable_evidence_for', 'screened_summary', 'for_requirement', 'precondition_of', 'owner'):
+                if keep in auto_needs[nid]:
+                    merged[keep] = auto_needs[nid][keep]
+            all_needs[nid] = merged
+        else:
+            merged = dict(all_needs.get(nid, {}))
+            merged.update(n_obj)
+            all_needs[nid] = merged
     final_n = []
     for nid in sorted(ref_n):
         if nid in all_needs:

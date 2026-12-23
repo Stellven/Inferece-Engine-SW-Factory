@@ -12,9 +12,11 @@ import hashlib
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import sys
+from urllib.parse import urlsplit
 
 import jsonschema
 import yaml
@@ -25,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from grounding_checks import (  # noqa: E402
+    EVIDENCE_REV_TOKEN_RE,
     FEATURE_OPT_PATH_RE,
     REF_ARM_ROLES,
     SHARD_NAME_PATH_RE,
@@ -35,6 +38,7 @@ from grounding_checks import (  # noqa: E402
     check_grounding,
     delivery_problems,
     dimension_shape_error,
+    engine_matches_build,
     exp_model_profile,
     exp_obs_def,
     exp_platform,
@@ -45,10 +49,233 @@ from grounding_checks import (  # noqa: E402
     obligation_compares_baseline,
     obligation_referenced_reqs,
     parent_winner_error,
+    quote_anchored_in_text,
     rev_matches,
     stock_evidence_description,
 )
-from repo_policy import is_scp_repository  # noqa: E402
+from repo_policy import RES_ID_RE, is_scp_repository, is_valid_repository, strip_git_suffix  # noqa: E402
+
+_SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _is_link(path):
+    is_junc = getattr(os.path, 'isjunction', None)
+    return path.is_symlink() or bool(is_junc and is_junc(path))
+
+
+def _file_doc_sha256(path, doc_format):
+    raw = path.read_bytes()
+    if doc_format != 'pdf':
+        raw = raw.replace(b'\r\n', b'\n')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _extraction_digest(doc_id, source_sha256, chunks):
+    material = json.dumps(
+        {
+            'doc_id': doc_id,
+            'source_sha256': source_sha256,
+            'chunks': [
+                {
+                    'chunk_id': c.get('chunk_id'),
+                    'locator': c.get('locator'),
+                    'char_range': c.get('char_range'),
+                    'text': c.get('text'),
+                }
+                for c in chunks
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(material).hexdigest()
+
+
+def _read_regular_file_bytes(path):
+    """Read a regular file once without following symlinks on supporting platforms."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.open(path, flags)
+    try:
+        import stat
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('bound source path is not a regular file')
+        reparse = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if reparse and (getattr(st, 'st_file_attributes', 0) & reparse):
+            raise OSError('bound source path must not be a reparse point')
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def _extract_source_text_from_bytes(raw_bytes, doc_format):
+    """Independently extract canonical text from verified source bytes (zero ground_core imports)."""
+    if doc_format == 'pdf':
+        import pypdf
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        pages = [(pg.extract_text() or '') for pg in reader.pages]
+        parts = [pg.strip() for pg in pages if pg.strip()]
+        text = '\n\n'.join(parts)
+        page_spans = []
+        offset = 0
+        for page_no, body in enumerate((pg.strip() for pg in pages), 1):
+            if body:
+                page_spans.append((page_no, offset, offset + len(body)))
+                offset += len(body) + 2
+        return raw_bytes, text, page_spans
+    canon = raw_bytes.replace(b'\r\n', b'\n')
+    return canon, canon.decode('utf-8'), None
+
+
+def _verify_doc_extraction_against_source(doc_obj, source_text, page_spans):
+    """Verify chunk/inline payload text directly against freshly extracted verified source text."""
+    chunks = doc_obj['chunks']
+    if doc_obj.get('tier') == 'inline':
+        if len(chunks) != 1 or chunks[0].get('text') != source_text:
+            return 'inline document text does not match verified source bytes'
+        return None
+    prev_stop = 0
+    for ch in chunks:
+        if not isinstance(ch, dict):
+            return 'chunk entry must be a JSON object'
+        text = ch.get('text')
+        cr = ch.get('char_range')
+        if not isinstance(text, str):
+            return f'chunk "{ch.get("chunk_id")}" missing text string'
+        if not (
+            isinstance(cr, list)
+            and len(cr) == 2
+            and type(cr[0]) is int
+            and type(cr[1]) is int
+            and 0 <= cr[0] <= cr[1] <= len(source_text)
+        ):
+            return f'chunk "{ch.get("chunk_id")}" missing valid char_range for provenance check'
+        start, stop = cr
+        if start != prev_stop:
+            return f'chunk "{ch.get("chunk_id")}" char_range is non-contiguous (expected start {prev_stop}, got {start})'
+        if source_text[start:stop] != text:
+            return f'chunk "{ch.get("chunk_id")}" text does not match verified source bytes'
+        if page_spans is not None and 'pages' in ch:
+            expected_pages = [
+                pno for pno, pstart, pstop in page_spans
+                if pstop > start and pstart < stop
+            ]
+            if ch.get('pages') != expected_pages:
+                return f'chunk "{ch.get("chunk_id")}" pages metadata does not match verified PDF pages'
+        prev_stop = stop
+    return None
+
+
+def _load_cited_doc(work_dir, doc_id):
+    """Load strictly ONE grounded document by ``doc_id`` with symlink/traversal and doc_id guards.
+
+    Never globs or searches across other extracted documents.
+    Returns ``(doc_dict_or_none, error_path_suffix, error_message)``.
+    """
+    if not isinstance(doc_id, str) or not RES_ID_RE.match(doc_id):
+        return None, '/from/doc/doc_id', f'invalid document id {doc_id!r}'
+    work_resolved = work_dir.resolve()
+    raw_extracted = work_dir / 'extracted_docs'
+    raw_chunk = raw_extracted / f'{doc_id}.chunks.json'
+    if _is_link(raw_extracted):
+        return None, '/from/doc/doc_id', f'extracted_docs directory must not be a symlink or junction'
+    if raw_chunk.exists() or _is_link(raw_chunk):
+        if _is_link(raw_chunk):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" must not be a symlink or junction'
+        extracted_resolved = raw_extracted.resolve()
+        chunk_resolved = raw_chunk.resolve()
+        if chunk_resolved.parent != extracted_resolved or not chunk_resolved.is_relative_to(work_resolved):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" escapes work directory'
+        try:
+            payload = json.loads(_read_regular_file_bytes(chunk_resolved).decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" is unreadable ({type(exc).__name__})'
+        if not isinstance(payload, dict):
+            return None, '/from/doc/doc_id', f'chunk file for "{doc_id}" must be a JSON object'
+        if payload.get('doc_id') != doc_id:
+            return None, '/from/doc/doc_id', f'chunk payload doc_id mismatch (expected "{doc_id}", got {payload.get("doc_id")!r})'
+        src_sha = payload.get('source_sha256')
+        if not isinstance(src_sha, str) or not _SHA256_HEX_RE.match(src_sha):
+            return None, '/from/doc/sha256', f'chunk payload for "{doc_id}" missing valid 64-hex source_sha256'
+        chunks = payload.get('chunks')
+        if not isinstance(chunks, list) or not chunks:
+            return None, '/from/doc/chunk_id', f'chunk payload for "{doc_id}" has no chunks'
+        seen_chunk_ids = set()
+        for ch in chunks:
+            if not isinstance(ch, dict) or not isinstance(ch.get('chunk_id'), str) or not ch['chunk_id'].strip():
+                return None, '/from/doc/chunk_id', f'chunk payload for "{doc_id}" contains invalid chunk entry'
+            ch_id = ch['chunk_id']
+            if ch_id in seen_chunk_ids:
+                return None, '/from/doc/chunk_id', f'duplicate chunk_id "{ch_id}" in chunk payload for "{doc_id}"'
+            seen_chunk_ids.add(ch_id)
+        ext_sha = payload.get('extraction_sha256')
+        ext_sha_err = None
+        if ext_sha is not None:
+            if not isinstance(ext_sha, str) or not _SHA256_HEX_RE.match(ext_sha):
+                ext_sha_err = f'chunk payload for "{doc_id}" has invalid extraction_sha256'
+            elif ext_sha != _extraction_digest(doc_id, src_sha, chunks):
+                ext_sha_err = f'chunk payload extraction_sha256 mismatch for "{doc_id}"'
+        return {
+            'tier': 'chunked',
+            'doc_id': doc_id,
+            'source_sha256': src_sha,
+            'extraction_sha256': ext_sha,
+            'extraction_sha_err': ext_sha_err,
+            'chunks': chunks,
+        }, None, None
+
+    raw_ground = work_dir / 'ground.yaml'
+    if raw_ground.exists() or _is_link(raw_ground):
+        if _is_link(raw_ground):
+            return None, '/from/doc/doc_id', 'ground.yaml must not be a symlink or junction'
+        ground_resolved = raw_ground.resolve()
+        if ground_resolved.parent != work_resolved:
+            return None, '/from/doc/doc_id', 'ground.yaml escapes work directory'
+        try:
+            packet = yaml.load(_read_regular_file_bytes(ground_resolved).decode('utf-8'), Loader=_YAML_LOADER) or {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            return None, '/from/doc/doc_id', f'ground.yaml is unreadable ({type(exc).__name__})'
+        if isinstance(packet, dict):
+            for doc in ((packet.get('user_resources') or {}).get('documents') or []):
+                if isinstance(doc, dict) and doc.get('id') == doc_id and isinstance(doc.get('text'), str):
+                    src_sha = doc.get('sha256')
+                    if not isinstance(src_sha, str) or not _SHA256_HEX_RE.match(src_sha):
+                        return None, '/from/doc/sha256', f'inline document "{doc_id}" missing valid 64-hex sha256 in ground.yaml'
+                    return {
+                        'tier': 'inline',
+                        'doc_id': doc_id,
+                        'source_sha256': src_sha,
+                        'chunks': [{'chunk_id': 'C1', 'locator': 'full text', 'text': doc['text']}],
+                    }, None, None
+
+    return None, '/from/doc/doc_id', f'grounded document "{doc_id}" unavailable for citation verification'
+
+PART_ID_BOUNDARY_FMT = r'(?<![A-Za-z0-9_-]){}(?![A-Za-z0-9_-])'
+_URL_OR_SCP_TOKEN_RE = re.compile(
+    r"""(?<![\w./+\\-])(?:(?:https?|ssh|git)://[^\s"'\x60<>|\\,;)\]}]+|[A-Za-z0-9_][A-Za-z0-9._-]*@(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?![A-Za-z]:[/\\])[^\s"'\x60<>|\\,;)\]}]+)"""
+)
+
+
+def part_id_pattern(node_type):
+    return re.compile(PART_ID_BOUNDARY_FMT.format(re.escape(node_type)))
+
+
+def _canonical_repo_token(token):
+    if not is_valid_repository(token, allow_local_id=True):
+        return None
+    if token.startswith('local://'):
+        return token
+    if '://' in token:
+        parsed = urlsplit(token)
+        host = (parsed.hostname or '').lower()
+        if ':' in host:
+            host = f'[{host}]'
+        port = f':{parsed.port}' if parsed.port is not None else ''
+        user = f'{parsed.username}@' if parsed.username is not None else ''
+        return f'{parsed.scheme.lower()}://{user}{host}{port}{strip_git_suffix(parsed.path)}'
+    return strip_git_suffix(token)
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
@@ -114,6 +341,7 @@ _ALL_UNIT_PAT = '(?:' + '|'.join(
 ) + ')'
 _NUM_PAT = r'(-?[0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
 _VAL_UNIT_RE = re.compile(rf'(?<![\w.]) {_NUM_PAT} \s* ({_ALL_UNIT_PAT}) (?![A-Za-z0-9_/])', re.I | re.X)
+_HYPHEN_VAL_UNIT_RE = re.compile(rf'(?<![\w.]) {_NUM_PAT} - ({_ALL_UNIT_PAT}) (?![A-Za-z0-9_/])', re.I | re.X)
 _AGAINST_BARE_RE = re.compile(
     rf'^\s*(?:<=|>=|<|>|≤|≥|at\s+most|at\s+least|under|below|within)?\s*{_NUM_PAT}(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?',
     re.I,
@@ -131,11 +359,11 @@ _STRONG_CMP_RE = re.compile(
     re.I,
 )
 _UPPER_PROSE_RE = re.compile(
-    rf'({_UPPER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:\s*({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
+    rf'({_UPPER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:(\s*|-)({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
     re.I,
 )
 _LOWER_PROSE_RE = re.compile(
-    rf'({_LOWER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:\s*({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
+    rf'({_LOWER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:(\s*|-)({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
     re.I,
 )
 _AGAINST_QUALIFIERS = frozenset({
@@ -241,18 +469,42 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
     against = b.get('against')
     if isinstance(against, str) and against.strip():
         matches = list(_VAL_UNIT_RE.finditer(against))
-        if matches:
-            for m in matches:
-                num = float(m.group(1).replace(',', ''))
-                win = against[max(0, m.start() - 24): m.end() + 24]
+        hyphen_matches = list(_HYPHEN_VAL_UNIT_RE.finditer(against))
+        matched_dim = False
+        wrong_units = []
+        for m in matches:
+            num = float(m.group(1).replace(',', ''))
+            win = against[max(0, m.start() - 24): m.end() + 24]
+            dim, scale = _resolve_unit(m.group(2), win, req_unit=req_unit, req_unit_basis=req_basis)
+            if dim == req_dim and scale is not None:
+                matched_dim = True
                 _compare(num, m.group(2), win, path + '/bound/against')
-        elif bm := _AGAINST_BARE_RE.match(against):
+            else:
+                wrong_units.append(m.group(2))
+        for m in hyphen_matches:
+            num = float(m.group(1).replace(',', ''))
+            win = against[max(0, m.start() - 24): m.end() + 24]
+            dim, scale = _resolve_unit(m.group(2), win, req_unit=req_unit, req_unit_basis=req_basis)
+            if dim == req_dim and scale is not None:
+                matched_dim = True
+                _compare(num, m.group(2), win, path + '/bound/against')
+            else:
+                prefix = against[:m.start()]
+                has_leading_cmp = bool(re.search(rf'(?:{_UPPER_CMP}|{_LOWER_CMP})\s*$', prefix, re.I))
+                has_trailing_noun = bool(re.match(r'^\s+[A-Za-z]', against[m.end():]))
+                if has_leading_cmp or not has_trailing_noun:
+                    wrong_units.append(m.group(2))
+        bm = _AGAINST_BARE_RE.match(against)
+        bm_is_hyphenated = bool(bm and re.match(r'^-[A-Za-z]', against[bm.end(1):]))
+        if not matched_dim and not matches and bm and not bm_is_hyphenated:
             num = float(bm.group(1).replace(',', ''))
             tail = (bm.group(2) or '').strip()
             if tail and tail.lower() not in _AGAINST_QUALIFIERS:
                 bad('SOURCE', path + '/bound/against', f'unit {tail!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
             else:
                 _compare(num, None, against, path + '/bound/against')
+        elif (matches or hyphen_matches) and not matched_dim and wrong_units:
+            bad('SOURCE', path + '/bound/against', f'unit {wrong_units[0]!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
 
     prose_re = _UPPER_PROSE_RE if rel == 'at_most' else _LOWER_PROSE_RE
     v = ob.get('verdict') or {}
@@ -270,7 +522,7 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
         matched_dim = False
         wrong_strong = []
         for m in found:
-            cmp_tok, num_s, unit_tok = m.group(1).strip(), m.group(2), m.group(3)
+            cmp_tok, num_s, sep, unit_tok = m.group(1).strip(), m.group(2), (m.group(3) or ''), m.group(4)
             num = float(num_s.replace(',', ''))
             win = text[max(0, m.start() - 24): m.end() + 24]
             if unit_tok:
@@ -278,7 +530,7 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
                 if dim == req_dim and scale is not None:
                     matched_dim = True
                     _compare(num, unit_tok, win, fpath)
-                elif _STRONG_CMP_RE.match(cmp_tok):
+                elif sep != '-' and _STRONG_CMP_RE.match(cmp_tok):
                     wrong_strong.append(unit_tok)
             elif req_dim == 'score':
                 tail = text[m.end():].lstrip()
@@ -296,6 +548,8 @@ def main():
     ap.add_argument('--contract', required=True)
     ap.add_argument('--ontology', required=True)
     ap.add_argument('--out-check', default=None)
+    ap.add_argument('--json-out', default=None)
+    ap.add_argument('--work-dir', default=None)
     ap.add_argument('--review', default=None)
     ap.add_argument('--quiet', action='store_true')
     args = ap.parse_args()
@@ -303,22 +557,37 @@ def main():
     onto = pathlib.Path(args.ontology).resolve()
     contract_path = pathlib.Path(args.contract).resolve()
     req_file = pathlib.Path(args.request).resolve()
+    work_dir_explicit = args.work_dir is not None
+    work_dir = pathlib.Path(args.work_dir).resolve() if args.work_dir else req_file.parent.resolve()
     out_check = (
         pathlib.Path(args.out_check).resolve()
         if args.out_check
         else contract_path.with_suffix('').with_suffix('.check.txt')
     )
+    findings = []
+    finding_records = []
+
+    def bad(check, path, msg, **meta):
+        findings.append((check, path, msg))
+        rec = {'tag': check, 'path': path, 'message': msg}
+        rec.update({k: v for k, v in meta.items() if v is not None})
+        finding_records.append(rec)
+
+    def write_json_out():
+        if args.json_out:
+            jp = pathlib.Path(args.json_out).resolve()
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(finding_records, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+
     if not contract_path.exists():
-        print(f'[IO] contract file not found: {contract_path}')
+        msg = f'contract file not found: {contract_path}'
+        bad('IO', '', msg)
+        print(f'[IO] {msg}')
+        write_json_out()
         raise SystemExit(1)
 
     sys.path.insert(0, str(onto / 'tools'))
     import so_check  # noqa: E402
-
-    findings = []
-
-    def bad(check, path, msg):
-        findings.append((check, path, msg))
 
     c = yaml.safe_load(contract_path.read_text(encoding='utf-8'))
     checks = yaml.safe_load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'))
@@ -338,13 +607,17 @@ def main():
         print(summary)
         if not args.quiet:
             out_check.write_text('\n'.join(out_lines + [summary]) + '\n', encoding='utf-8', newline='\n')
+        write_json_out()
         raise SystemExit(1)
 
     ws = so_check.Workspace(onto)
     target_id = c['basis']['target']['spec']
     target = ws.objects.get(target_id)
     if target is None:
-        print(f'[PIN] /basis/target/spec: unknown target {target_id}')
+        msg = f'unknown target {target_id}'
+        bad('PIN', '/basis/target/spec', msg)
+        print(f'[PIN] /basis/target/spec: {msg}')
+        write_json_out()
         raise SystemExit(1)
     nt_doc = yaml.load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
     TYPES = {t['id']: t for t in nt_doc['types']}
@@ -379,6 +652,17 @@ def main():
     obligations = c['obligations']
     parts = c['scope']['parts']
     meas = c['measurement']
+    for label, items, base_path in (
+        ('obligation', obligations, '/obligations'),
+        ('undecided', c['open']['undecided'], '/open/undecided'),
+        ('need', c['open']['needs'], '/open/needs'),
+    ):
+        seen_ids = set()
+        for idx, obj in enumerate(items):
+            oid = obj['id']
+            if oid in seen_ids:
+                bad('SOURCE', f'{base_path}/{idx}/id', f'duplicate {label} id {oid}')
+            seen_ids.add(oid)
     obs_by_id = {o['id']: o for o in obligations}
     arm_ids = [a['id'] for a in meas['arms']]
     undecided = {u['id']: u for u in c['open']['undecided']}
@@ -413,7 +697,7 @@ def main():
                 if type(gmin) is int and gmin > rmax:
                     bad('DELIVERY', '/delivery/min_deliveries', f'min_deliveries ({gmin}) exceeds pinned request max_deliveries ({rmax})')
 
-    engine_name = c['subject']['engine']['name']
+    engine_name = strip_git_suffix(c['subject']['engine']['name']).strip()
     revision = c['subject']['engine']['revision']
     norm_eng = engine_name.lower().replace('.', '-')
     eng_dirs = (onto / 'validation/engines', onto / 'validation/held-out')
@@ -520,6 +804,32 @@ def main():
     exp_ws_res = req.get('workspace_resources') or None
     if c.get('workspace_resources') != exp_ws_res:
         bad('SOURCE', '/workspace_resources', 'workspace_resources does not match request.json')
+    req_docs_by_id = {}
+    for d_idx, doc_entry in enumerate(((exp_ws_res or {}).get('documents') or []) if isinstance(exp_ws_res, dict) else []):
+        did = doc_entry.get('id')
+        if did in req_docs_by_id:
+            bad('SOURCE', f'/workspace_resources/documents/{d_idx}/id', f'duplicate document id {did!r}')
+        else:
+            req_docs_by_id[did] = doc_entry
+    c_docs_by_id = {
+        doc_entry.get('id'): doc_entry
+        for doc_entry in (((c.get('workspace_resources') or {}).get('documents') or []) if isinstance(c.get('workspace_resources'), dict) else [])
+        if isinstance(doc_entry, dict) and doc_entry.get('id') not in (None, '')
+    }
+    cited_doc_cache = {}
+    meta_bindings = None
+    meta_file_err = None
+    meta_file = work_dir / 'meta.json'
+    if meta_file.exists() or _is_link(meta_file):
+        if _is_link(meta_file) or meta_file.resolve().parent != work_dir:
+            meta_file_err = 'meta.json must not be a symlink, junction, or outside work directory'
+        else:
+            try:
+                loaded_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+                if isinstance(loaded_meta, dict) and isinstance(loaded_meta.get('resource_bindings'), dict):
+                    meta_bindings = loaded_meta['resource_bindings']
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                meta_file_err = 'meta.json is unreadable'
     req_cd = exp_ws_res.get('code_dir') if isinstance(exp_ws_res, dict) else None
     exp_lw = (
         {
@@ -539,7 +849,7 @@ def main():
     )
     local_unverified = bool(req_cd and (not req_cd.get('is_git') or req_cd.get('dirty')))
     if local_unverified:
-        expected_description += ' + local uncommitted drift (unverified)' if req_cd['is_git'] else ' + unversioned local snapshot (unverified)'
+        expected_description += ' + local uncommitted drift (unverified)' if req_cd.get('is_git') else ' + unversioned local snapshot (unverified)'
         if needs.get('N-local-diff', {}).get('need') != 'description' or needs.get('N-local-diff', {}).get('met') is not False:
             bad('SCOPE_HONESTY', '/open/needs/N-local-diff', 'unverified workspace requires an open description need')
         if c['scope'].get('acted_through_status') != 'omitted: local code_dir has unverified changes (requires N-local-diff)':
@@ -654,7 +964,7 @@ def main():
         for choice in st.get('choices', []):
             if choice not in [x['what'] for x in t.get('choices', [])]:
                 bad('SOURCE', path + '/stays/choices', f'"{choice}" not in choices of {t["id"]}')
-        if 'because_quote' in st and squash(st['because_quote']) not in squash(req['description']):
+        if 'because_quote' in st and (not squash(st['because_quote']) or squash(st['because_quote']) not in squash(req['description'])):
             bad('SOURCE', path + '/stays/because_quote', 'quote not found in request description')
 
     EXPECTED_THROUGH = set()
@@ -711,8 +1021,8 @@ def main():
 
     def screen_ev(ev, req_ids):
         build, under = str(ev.get('engine_build_digest', '')), ev.get('measured_under') or {}
-        tokens, fails = re.findall(r'\b[0-9a-f]{7,40}\b', build), []
-        if engine_name.lower() not in build.lower():
+        tokens, fails = EVIDENCE_REV_TOKEN_RE.findall(build), []
+        if not engine_matches_build(engine_name, build):
             fails.append('engine')
         if not any(rev_matches(revision, t) for t in tokens):
             fails.append('revision')
@@ -854,14 +1164,86 @@ def main():
                     for ctx_id, ctx in REQS.items():
                         if ctx.get('quantity') == 'context_length' and blocking_under(f'contract.requirements.{ctx_id}') and f'U-{ctx_id}' not in held(v):
                             bad('BINDING', p + '/verdict/withheld', f'aim on {rid} must also be withheld on U-{ctx_id}')
-        if 'quote' in f and squash(f['quote']) not in squash(req['description']):
-            src_obj = (
-                REQS.get(f.get('requirement'), {})
-                if f['origin'] == 'target_requirement'
-                else (TYPES.get(f.get('part'), {}) if f['origin'] == 'node_type_rule' else {})
-            )
-            if not any(squash(f['quote']) in squash(val) for _, val in strings(src_obj)):
-                bad('SOURCE', p + '/from/quote', 'quote not found in its cited source')
+        if f['origin'] == 'document':
+            dc = f['doc']
+            did, sha, cid, q = dc['doc_id'], dc['sha256'], dc['chunk_id'], dc['quote']
+            if did not in req_docs_by_id or did not in c_docs_by_id:
+                bad('SOURCE', p + '/from/doc/doc_id', f'unknown cited document "{did}"')
+            elif sha != req_docs_by_id[did]['sha256'] or sha != c_docs_by_id[did]['sha256']:
+                bad('SOURCE', p + '/from/doc/sha256', f'cited sha256 mismatch for "{did}" (expected {req_docs_by_id[did]["sha256"]})')
+            else:
+                if did not in cited_doc_cache:
+                    cited_doc_cache[did] = _load_cited_doc(work_dir, did)
+                doc_obj, err_suffix, err_msg = cited_doc_cache[did]
+                if doc_obj is None:
+                    bad('SOURCE', p + err_suffix, err_msg)
+                else:
+                    provenance_err = doc_obj.get('extraction_sha_err')
+                    if meta_file_err:
+                        provenance_err = meta_file_err
+                    elif meta_bindings is not None and did in meta_bindings:
+                        bound_raw = meta_bindings.get(did)
+                        bound_path = pathlib.Path(bound_raw) if isinstance(bound_raw, str) and bound_raw else None
+                        if bound_path is not None and (bound_path.exists() or _is_link(bound_path)):
+                            if _is_link(bound_path) or not bound_path.is_file():
+                                provenance_err = f'bound source file for "{did}" must not be a symlink or junction'
+                            else:
+                                try:
+                                    raw_bound = _read_regular_file_bytes(bound_path)
+                                    canon_bound, source_text, page_spans = _extract_source_text_from_bytes(
+                                        raw_bound, req_docs_by_id[did].get('format'),
+                                    )
+                                    got_bound_sha = hashlib.sha256(canon_bound).hexdigest()
+                                except Exception:
+                                    got_bound_sha = None
+                                    source_text = None
+                                    page_spans = None
+                                if got_bound_sha != req_docs_by_id[did]['sha256']:
+                                    provenance_err = f'bound source file digest mismatch for "{did}"'
+                                elif source_text is not None:
+                                    source_err = _verify_doc_extraction_against_source(
+                                        doc_obj, source_text, page_spans,
+                                    )
+                                    if source_err:
+                                        provenance_err = provenance_err or source_err
+                        elif work_dir_explicit:
+                            provenance_err = provenance_err or f'bound source file unavailable for digest verification of "{did}"'
+                    elif meta_bindings is not None and work_dir_explicit:
+                        provenance_err = provenance_err or f'bound source file binding missing for "{did}" in meta.json'
+                    if doc_obj['source_sha256'] != req_docs_by_id[did]['sha256']:
+                        bad('SOURCE', p + '/from/doc/sha256', f'grounded payload source_sha256 mismatch for "{did}"')
+                    else:
+                        by_chunk = {
+                            ch['chunk_id']: ch
+                            for ch in doc_obj['chunks']
+                            if isinstance(ch, dict) and isinstance(ch.get('chunk_id'), str)
+                        }
+                        if cid not in by_chunk:
+                            bad('SOURCE', p + '/from/doc/chunk_id', f'unknown chunk "{cid}" in "{did}" (valid: {", ".join(sorted(by_chunk))})')
+                        else:
+                            if 'locator' in dc and dc['locator'] != by_chunk[cid].get('locator'):
+                                bad('SOURCE', p + '/from/doc/locator', f'locator mismatch for {did} {cid} (expected {by_chunk[cid].get("locator")!r})')
+                            if not quote_anchored_in_text(q, by_chunk[cid].get('text', '')):
+                                # Hint strictly within OTHER chunks of the SAME document; never scan other docs.
+                                same_doc_hits = [
+                                    k for k, ch in by_chunk.items()
+                                    if k != cid and quote_anchored_in_text(q, ch.get('text', ''))
+                                ]
+                                hint = f' (found in {did} {", ".join(same_doc_hits)} instead)' if same_doc_hits else ''
+                                bad('SOURCE', p + '/from/doc/quote', f'quote not found in {did} {cid}{hint}')
+                        if provenance_err:
+                            bad('SOURCE', p + '/from/doc/sha256', provenance_err)
+        if 'quote' in f:
+            if not squash(f['quote']):
+                bad('SOURCE', p + '/from/quote', 'quote must not be empty')
+            elif squash(f['quote']) not in squash(req['description']):
+                src_obj = (
+                    REQS.get(f.get('requirement'), {})
+                    if f['origin'] == 'target_requirement'
+                    else (TYPES.get(f.get('part'), {}) if f['origin'] == 'node_type_rule' else {})
+                )
+                if not any(squash(f['quote']) in squash(val) for _, val in strings(src_obj)):
+                    bad('SOURCE', p + '/from/quote', 'quote not found in its cited source')
         if f['origin'] == 'request' and 'field' in f:
             node = req
             try:
@@ -871,9 +1253,12 @@ def main():
                 bad('SOURCE', p + '/from/field', f'request has no field {f["field"]}')
         if f['origin'] == 'node_type_rule' and f.get('item') != 'MUST-DECLARED':
             part_id = f.get('part')
-            used_parts.add(part_id)
-            if o['statement'] not in [r['rule'] for r in TYPES.get(part_id, {}).get('rules', []) if r['strength'] == 'must']:
-                bad('MUST', p + '/statement', f'not a verbatim must-rule of {part_id}')
+            if not part_id:
+                bad('MUST', p + '/from/part', 'node_type_rule obligation must specify from.part (or item: MUST-DECLARED)')
+            else:
+                used_parts.add(part_id)
+                if o['statement'] not in [r['rule'] for r in TYPES.get(part_id, {}).get('rules', []) if r['strength'] == 'must']:
+                    bad('MUST', p + '/statement', f'not a verbatim must-rule of {part_id}')
             if o['form'] != 'report' or o['judged_by'] != 'review' or 'opinion' not in v:
                 bad('MUST', p, 'must-rule must be form: report, judged_by: review, verdict.opinion')
         if f['origin'] == 'output_level':
@@ -952,18 +1337,52 @@ def main():
         for o in obligations
         if (o.get('deliverable') or {}).get('kind') == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild'
     }
+    ev_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'evidence'}
+    avail_obligations = {
+        'source_change': sorted(src_ids),
+        'build': sorted(bld_ids),
+        'evidence': sorted(ev_ids),
+    }
+    delivery_mode = 'source_only' if source_only else 'built'
     for o in obligations:
         dk = (o.get('deliverable') or {}).get('kind')
         if dk not in ('build', 'evidence'):
             continue
         anc = reachable_obs(o['id'])
         if dk == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild' and src_ids and not (anc & src_ids):
-            bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'build obligation must depend on source_change {sorted(src_ids)}')
+            bad(
+                'DEPENDENCY',
+                f'/obligations/{o["id"]}/depends_on',
+                f'build obligation must depend on source_change {sorted(src_ids)}',
+                delivery_mode=delivery_mode,
+                missing_ancestor_class='source_change',
+                obligation_id=o['id'],
+                available_obligations=avail_obligations,
+                existing_build_ids=sorted(bld_ids),
+            )
         if dk == 'evidence' and o['id'] not in bad_part_of:
             if bld_ids and not (anc & bld_ids):
-                bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on build {sorted(bld_ids)}')
+                bad(
+                    'DEPENDENCY',
+                    f'/obligations/{o["id"]}/depends_on',
+                    f'evidence obligation must depend on build {sorted(bld_ids)}',
+                    delivery_mode=delivery_mode,
+                    missing_ancestor_class='build',
+                    obligation_id=o['id'],
+                    available_obligations=avail_obligations,
+                    existing_build_ids=sorted(bld_ids),
+                )
             elif not bld_ids and source_only and src_ids and not (anc & src_ids):
-                bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode')
+                bad(
+                    'DEPENDENCY',
+                    f'/obligations/{o["id"]}/depends_on',
+                    f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode',
+                    delivery_mode=delivery_mode,
+                    missing_ancestor_class='source_change',
+                    obligation_id=o['id'],
+                    available_obligations=avail_obligations,
+                    existing_build_ids=sorted(bld_ids),
+                )
 
     # --- KIND ---
     aimed_ids = list(terms['requirements']) if terms.get('requirements') else ([terms['aims_at']] if terms.get('aims_at') else [])
@@ -978,13 +1397,19 @@ def main():
             'aimed_requirement': aimed_ids,
             'delivery_item': [d['item'] for d in (target.get('delivery') or {}).get('deliverables', [])],
         }.get(entry.get('per'), [None])
+        if entry.get('per') == 'aimed_requirement' and not targets_for_per:
+            if not (when == 'not_source_only' and source_only):
+                bad('KIND', '/objective/in_target_terms', f'{kind} owes {entry["item"]}: objective.in_target_terms must declare requirements or aims_at')
+            continue
         for one in targets_for_per:
-            fit = [
+            by_target = [
                 o
                 for o in met_by
                 if (one is None or o['from'].get('requirement') == one or (o.get('deliverable') or {}).get('named') == one)
-                and arms_fit(entry.get('arms'), o.get('arms', []), meas, role_tagged)
             ]
+            fit = [o for o in by_target if arms_fit(entry.get('arms'), o.get('arms', []), meas, role_tagged)]
+            if not fit and by_target:
+                fit = by_target
             if not fit:
                 if when == 'not_source_only' and source_only:
                     continue
@@ -1004,7 +1429,7 @@ def main():
                     bad('KIND', f'/obligations/{o["id"]}/deliverable/kind', f'{entry["item"]} requires deliverable kind {entry["deliverable"]}')
                 if entry.get('arms') and not arms_fit(entry['arms'], o.get('arms', []), meas, role_tagged):
                     bad('KIND', f'/obligations/{o["id"]}/arms', f'{entry["item"]} requires arms {entry["arms"]}')
-                if entry.get('quotes_request') and ('quote' not in o['from'] or squash(o['from']['quote']) not in squash(req['description'])):
+                if entry.get('quotes_request') and ('quote' not in o['from'] or not squash(o['from']['quote']) or squash(o['from']['quote']) not in squash(req['description'])):
                     bad('KIND', f'/obligations/{o["id"]}/from/quote', f'{entry["item"]} must quote the request')
 
     if ev_obs := by_item.get('EVIDENCE', []):
@@ -1057,7 +1482,10 @@ def main():
         for tid in changed + relied:
             for r in TYPES.get(tid, {}).get('rules', []):
                 if r['strength'] == 'must' and not any(
-                    o['from'].get('origin') == 'node_type_rule' and o['from'].get('part') == tid and o['statement'] == r['rule']
+                    o['from'].get('origin') == 'node_type_rule'
+                    and o['from'].get('item') != 'MUST-DECLARED'
+                    and o['from'].get('part') == tid
+                    and o['statement'] == r['rule']
                     for o in obligations
                 ):
                     bad('MUST', '/obligations', f'missing must-rule of {tid}')
@@ -1098,12 +1526,25 @@ def main():
     used_parts |= {x['part'] for x in terms.get('changes', [])}
     for o in obligations:
         used_parts.update((o.get('levels') or {}).get('through', []))
-    rec_text = json.dumps(meas.get('recorded_settings', []), ensure_ascii=False)
+    rec_text = '\n'.join(val for _, val in strings(meas.get('recorded_settings', [])))
+    ob_texts = ['\n'.join(val for _, val in strings(o)) for o in obligations]
     for i, p in enumerate(parts):
-        if p['role'] == 'relied_on' and KIND['engine_changed'] and any(r['strength'] == 'must' for r in TYPES.get(p['node_type'], {}).get('rules', [])):
-            used_parts.add(p['node_type'])
-        if p['node_type'] not in used_parts and p['node_type'] not in rec_text and not any(p['node_type'] in json.dumps(o) for o in obligations):
-            bad('USED', f'/scope/parts/{i}', f'part {p["node_type"]} is not used by any obligation, recorded_settings, or objective')
+        nt = p['node_type']
+        if nt not in TYPES:
+            continue
+        if p['role'] == 'relied_on' and KIND['engine_changed'] and any(r['strength'] == 'must' for r in TYPES.get(nt, {}).get('rules', [])):
+            used_parts.add(nt)
+        if nt not in used_parts:
+            pat = part_id_pattern(nt)
+            if not pat.search(rec_text) and not any(pat.search(ot) for ot in ob_texts):
+                bad(
+                    'USED',
+                    f'/scope/parts/{i}',
+                    f'part {nt} (role={p["role"]}) is not used by any obligation, recorded_settings, or objective; '
+                    f'remove this unused {p["role"]} entry from scope.parts or reference {nt} in an obligation, recorded_settings, or objective',
+                    node_type=nt,
+                    role=p['role'],
+                )
     for rid in meas['observed']:
         if rid not in used_reqs:
             bad('USED', f'/measurement/observed/{rid}', 'not referenced by any obligation')
@@ -1125,35 +1566,67 @@ def main():
             bad('USED', f'/open/needs/{n["id"]}', 'need is not referenced')
     target_values = [value for _, value in strings(target)]
     for index, defect in enumerate(c['open'].get('target_defects', [])):
-        if not any(defect['quote'] in value for value in target_values):
+        if not defect['quote'] or not any(defect['quote'] in value for value in target_values):
             bad('SOURCE', f'/open/target_defects/{index}/quote', 'quote not found in pinned target')
 
     # --- FORBIDDEN ---
     verbatim = re.compile(
         r'/objective/request|/execution_constraints/operational_notes/\d+'
-        r'|/obligations/\d+/from/quote|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
+        r'|/obligations/\d+/from/quote|/obligations/\d+/from/doc/quote'
+        r'|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
     )
     host_path = host_path_pattern(checks['forbidden_in_a_contract'])
-    repo = re.escape(c['subject']['engine']['repository'])
-    repo_ref = re.compile(r'(?<![\w/.-])' + repo + r'(?![\w/#?-]|\.\w)')
-    engine_base = engine_name[:-4] if engine_name.lower().endswith('.git') else engine_name
-    eng_tokens = sorted({t for t in (engine_name, engine_base) if t}, key=len, reverse=True)
-    eng_ref = re.compile(r'(?<![\w./-])(?:' + '|'.join(re.escape(t) for t in eng_tokens) + r')(?![\w-])')
+    canon_repo = _canonical_repo_token(c['subject']['engine']['repository'])
+
+    def _strip_exact_repo_tokens(text):
+        if not canon_repo:
+            return text
+
+        def _repl(match):
+            tok = match.group(0)
+            trimmed = tok[:-1] if tok.endswith('.') and not tok.endswith('..') else tok
+            if _canonical_repo_token(trimmed) == canon_repo:
+                return '.' if trimmed != tok else ''
+            return tok
+
+        return _URL_OR_SCP_TOKEN_RE.sub(_repl, text)
+
+    def _is_pinned_target_baseline(path, text):
+        m = re.fullmatch(r'/measurement/observed/([^/]+)/definition/baseline', path)
+        if not m:
+            return False
+        rid = m.group(1).replace('~1', '/').replace('~0', '~')
+        req_entry = REQS.get(rid)
+        return bool(req_entry and isinstance(req_entry.get('baseline'), str) and text == req_entry['baseline'])
+
+    eng_ref = (
+        re.compile(r'(?<![\w./-])' + re.escape(engine_name) + r'(?![\w-]|\.\w)', re.I)
+        if engine_name
+        else None
+    )
     scp_fields = frozenset({'/subject/engine/repository', '/workspace_resources/code_dir/origin_url'})
     for path, text in strings(c, include_keys=True):
         is_scp = path in scp_fields and is_scp_repository(text)
         if not is_scp and (hit := host_path.search(text)):
             bad('FORBIDDEN', path, f'holds a host path: "{hit.group()}"')
-        if verbatim.fullmatch(path) or (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
+        if (
+            verbatim.fullmatch(path)
+            or _is_pinned_target_baseline(path, text)
+            or (path.startswith('/proposals/') and path.endswith('/raw_value'))
+            or path.startswith('/basis/written_by/')
+        ):
             continue
-        without_repo = repo_ref.sub('', text)
+        without_repo = _strip_exact_repo_tokens(text)
         for rule in checks['forbidden_in_a_contract']:
             rr = rule['id']
             if rr == 'host_path' or (path == '/workspace_resources/code_dir/origin_url' and (rr == 'link' or (rr == 'source_file' and is_scp))):
                 continue
             if (rr == 'source_file' and SHARD_NAME_PATH_RE.fullmatch(path)) or (rr == 'option' and FEATURE_OPT_PATH_RE.fullmatch(path)):
                 continue
-            val = without_repo if rr == 'link' else (eng_ref.sub('', without_repo) if rr == 'source_file' else text)
+            val = (
+                without_repo if rr == 'link'
+                else ((eng_ref.sub('', without_repo) if eng_ref else without_repo) if rr == 'source_file' else text)
+            )
             if hit := re.search(rule['pattern'], val):
                 bad('FORBIDDEN', path, f'holds {rule["what"]}: "{hit.group(0).strip()}"')
     for arm in arm_ids:
@@ -1197,6 +1670,7 @@ def main():
     print(summary)
     if not args.quiet:
         out_check.write_text('\n'.join(out_lines + [summary]) + '\n', encoding='utf-8', newline='\n')
+    write_json_out()
     raise SystemExit(1 if findings else 0)
 
 

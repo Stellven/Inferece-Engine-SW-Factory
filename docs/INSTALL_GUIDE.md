@@ -169,6 +169,9 @@ report. The laptop needs no GPU or local worker.
 - **HTTP 401** — Check the Factory operator credential and restart the desktop
   with an explicit `--studio-url`. The desktop does not send the operator
   credential to an address inherited from `config.json` or `COCKPIT_STUDIO_URL`.
+  The desktop keeps browser cookies and cached browser credentials local.
+  For read-only access, select a Factory viewer that permits unauthenticated
+  reads on your trusted network.
 - **HTTP 502, 503 or 504** — Check the Factory URL, network and service. Check run
   history before submitting again in case only the reply was lost.
 

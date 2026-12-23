@@ -15,7 +15,9 @@ $env:COCKPIT_OPERATOR_TOKEN_FILE = "$HOME\.factory-cockpit\operator.token"
 ```
 
 This mode ignores saved service URLs. The Linux Factory runs the campaign
-and contacts the Lab Agent. Omit `--allow-writes` for read-only access.
+and contacts the Lab Agent. For read-only access, omit `--allow-writes` and
+choose a Factory viewer that allows unauthenticated reads on your trusted
+network. The proxy keeps browser cookies and cached credentials local.
 
 ## Connect to remote services
 

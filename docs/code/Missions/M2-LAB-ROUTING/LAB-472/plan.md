@@ -13,10 +13,12 @@ and the following checks with the same Python dependencies and built SPA.
 
 ```bash
 PYTHONPATH=. python -m pytest -o addopts='' -q \
-  tests/factory/test_{cockpit_launch_unblock,installers_and_lab_bootstrap,windows_desktop_compat}.py
+  tests/factory/test_{cockpit_launch_unblock,installers_and_lab_bootstrap,windows_desktop_compat}.py \
+  tests/factory/test_{cockpit_tailnet_server,cockpit_device_queue}.py
 PYTHONPATH=. BLUEZONE_LIVE_E2E=0 python -m pytest -o addopts='' -q \
   tests/factory/test_cockpit_ux_e2e.py::test_issue_472_desktop_factory_errors \
-  tests/factory/test_deterministic_agent_replay_e2e.py
+  tests/factory/test_deterministic_agent_replay_e2e.py \
+  tests/factory/test_unattended_frontend_e2e_gate.py
 ```
 
 For AC4, confirm the deployed revisions and idle GPUs, then use the printed

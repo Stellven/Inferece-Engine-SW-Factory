@@ -121,6 +121,7 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
                             return
                     if allow_writes:
                         request.state.cockpit_operator_authenticated = True
+                    request.state.desktop_session = True
                     # Keep desktop session credentials out of Studio proxy requests.
                     cookies = [part.strip() for header in request.headers.getlist('cookie') for part in header.split(';')
                                if not part.strip().startswith(_SESSION_COOKIE_PREFIX)]

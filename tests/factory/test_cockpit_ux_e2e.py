@@ -1392,7 +1392,7 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
 @pytest.mark.parametrize("status,code,guidance", [
     (401, "desktop_factory_auth", r"HTTP 401.*COCKPIT_OPERATOR_TOKEN_FILE.*restart"),
     (502, "desktop_factory_unreachable", r"HTTP 502.*Factory address and network.*run history"),
-    (503, "desktop_factory_unreachable", r"HTTP 503.*Factory address and network.*run history"),
+    (503, None, r"HTTP 503.*Factory address and network.*run history"),
     (504, "desktop_factory_unreachable", r"HTTP 504.*Factory address and network.*run history"),
 ])
 def test_issue_472_desktop_factory_errors(browser, cockpit_client, status, code, guidance):
@@ -1412,14 +1412,20 @@ def test_issue_472_desktop_factory_errors(browser, cockpit_client, status, code,
                 return
         elif path not in ("/api/factory/cockpit/models", "/api/factory/cockpit/snapshot"):
             return backend.route(route)
-        route.fulfill(status=status, json={"code": code, "detail": "private-upstream-diagnostic"})
+        payload = {"detail": "private-upstream-diagnostic"}
+        if code:
+            payload["code"] = code
+        route.fulfill(status=status, json=payload)
 
     with browser.new_context() as context:
         context.route("**/*", serve)
         page = context.new_page()
         page.set_default_timeout(6000)
         page.goto(OFFLINE_ORIGIN)
+        telemetry = page.get_by_role("alert").filter(has_text="Cockpit telemetry")
+        expect(telemetry).to_contain_text(re.compile(guidance))
         expect(page.get_by_test_id("optimize-server-error-banner")).to_contain_text(re.compile(guidance))
+        expect(page.locator("body")).not_to_contain_text("private-upstream-diagnostic")
         page.get_by_test_id("optimize-start-btn").click()
         expect(page.get_by_test_id("optimize-error-banner")).to_contain_text(re.compile(guidance))
         expect(page.locator("body")).not_to_contain_text("private-upstream-diagnostic")

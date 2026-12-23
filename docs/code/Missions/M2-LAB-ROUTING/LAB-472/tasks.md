@@ -49,3 +49,25 @@ at this revision was `3d6daddebf0dfea6ee67af254e14252e9b17496d40507bc7caa766ecb2
   the 612 tests selected by the Factory CI job.
 - AC4 remains open. The checks used local fixtures and Chromium. Native
   Windows, live TLS and GPU execution were outside this run.
+
+## 2026-12-23 · Integration with M2 after #520 and #590
+
+Rebased `b467bec60` on M2 `bed491b35`. Preserved both the read-only queue
+credential checks and the explicit Studio selection during conflict resolution.
+The SHA-256 of `git diff --binary bed491b35 HEAD -- deploy jiuwenswarm tests`
+is `b8f181c726f2545f0535bf509a7b359d74b575281da3a3ab6563f6e5c8e2da6d`.
+
+- AC1. Regression tests reproduced browser credentials reaching a saved
+  Studio. The desktop now isolates cookies and browser authentication on
+  both read-only and writable sessions, with and without a local Lab.
+- AC2. The desktop connected to a loopback read-only HTTP viewer backed by
+  a Manager and four simulated devices. The viewer reported one active
+  lease, withheld protected history and rejected writes with HTTP 403.
+- AC3. Chromium reproduced a gateway diagnostic in the telemetry banner on
+  a snapshot GET without a proxy code. The banner and both launchers now
+  show fixed guidance. Each launch click still sends one POST.
+- The Factory workflow selection passed 619 tests locally. The checks in
+  the plan passed 150 tests, including the desktop report replay, and
+  skipped the paid live run. TypeScript, Vite and 30 frontend checks passed.
+- AC4 remains open. These checks cover a Linux desktop with simulated
+  devices. They do not establish native Windows or live GPU results.

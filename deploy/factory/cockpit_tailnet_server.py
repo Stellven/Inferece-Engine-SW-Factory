@@ -364,17 +364,15 @@ def create_cockpit_app(
             raise HTTPException(404, 'Production Studio is not configured for non-cockpit factory routes')
         if request.url.query:
             raw_path = f'{raw_path}?{request.url.query}'
-        fwd_headers = {
-            key: value for key, value in request.headers.items()
-            if read_only or key.lower() != 'authorization'
-        }
+        # A desktop with a local Lab still proxies Studio reads. A read-only thin
+        # desktop has no launch session. Neither may share the browser's credentials.
+        desktop_proxy = thin_remote_proxy or getattr(request.state, 'desktop_session', False)
+        excluded = set() if read_only else {'authorization'}
+        if desktop_proxy:
+            excluded.update({'authorization', 'cookie', 'origin', 'referer'})
+        fwd_headers = {key: value for key, value in request.headers.items() if key.lower() not in excluded}
         if thin_remote_proxy and studio:
-            upstream_origin = _studio_origin(studio)
-            fwd_headers = {
-                key: value for key, value in fwd_headers.items()
-                if key.lower() not in {'origin', 'referer'}
-            }
-            fwd_headers['origin'] = upstream_origin
+            fwd_headers['origin'] = _studio_origin(studio)
             if desktop_upstream and expected_auth is not None:
                 fwd_headers['authorization'] = 'Basic ' + expected_auth.decode('ascii')
         try:
@@ -399,17 +397,23 @@ def create_cockpit_app(
             if not desktop_upstream or read_only:
                 raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
             return _desktop_gateway_error(502)
-        if (desktop_upstream and not read_only and normalized.startswith('/api/factory/cockpit/')
+        if (thin_remote_proxy and normalized.startswith('/api/factory/cockpit/')
                 and status_code in (502, 503, 504)):
             return _desktop_gateway_error(status_code)
-        if desktop_upstream and not read_only and status_code == 401:
+        if desktop_proxy and status_code == 401:
             # The upstream challenge cannot be satisfied from the browser's local session.
+            if read_only or not thin_remote_proxy:
+                return JSONResponse(status_code=401, content={
+                    'detail': 'Factory authentication required. Select a Factory with read-only viewer access.',
+                })
             return JSONResponse(status_code=401, content={
                 'code': 'desktop_factory_auth',
                 'detail': 'Check COCKPIT_OPERATOR_TOKEN_FILE and restart with the intended --studio-url.',
             })
         response = Response(content=body, status_code=status_code)
         for key, value in resp_headers:
+            if desktop_proxy and key.lower() == 'set-cookie':
+                continue
             response.headers.append(key, value)
         return response
 

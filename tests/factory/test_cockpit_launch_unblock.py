@@ -297,6 +297,42 @@ def test_only_explicit_studio_receives_operator_credential(tmp_path, monkeypatch
     assert seen == [('GET', trusted), ('POST', trusted)]
 
 
+@pytest.mark.parametrize('allow_writes', [False, True])
+@pytest.mark.parametrize('lab_url', [None, 'https://lab.example'])
+def test_saved_studio_cannot_exchange_browser_credentials(tmp_path, monkeypatch, allow_writes, lab_url):
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-only')
+    (tmp_path / 'index.html').write_text('<html></html>')
+    app = cockpit_desktop.create_desktop_app(dist_dir=tmp_path, studio_url=STUDIO, allow_writes=allow_writes,
+                                              lab_url=lab_url)
+    # With a local Lab the Cockpit API stays local, while Studio still serves Factory reads.
+    route = '/api/factory/runs' if lab_url else RUNS
+    seen = []
+
+    def upstream(conn, method, path, headers, body=None):
+        seen.append((method, {k.lower() for k in headers}))
+        if len(seen) == 1:
+            return 200, [('Set-Cookie', 'remote=unexpected')], b'{}'
+        return 401, [('WWW-Authenticate', 'Basic realm="Studio"')], b'{"detail":"private-upstream-diagnostic"}'
+
+    monkeypatch.setattr(cockpit_tailnet_server, '_proxy_request', upstream)
+    origin = 'http://127.0.0.1:5175'
+    with closing(TestClient(app, base_url=origin, headers={'Origin': origin})) as client:
+        if app.state.desktop_launch_token:
+            assert client.get('/', params={'launch_token': app.state.desktop_launch_token}).is_success
+        client.cookies.set('factory_cockpit_session_old', 'stale')
+        client.cookies.set('other_local_app', 'local')
+        client.headers['Authorization'] = 'Basic browser-only'
+        first = client.get(route)
+        denied = client.get(route)
+        if not allow_writes:
+            assert client.post(RUNS, json={}).status_code == 403
+    assert [method for method, _ in seen] == ['GET', 'GET']
+    assert all(names.isdisjoint({'cookie', 'authorization'}) for _, names in seen)
+    assert first.status_code == 200 and 'set-cookie' not in first.headers
+    assert denied.status_code == 401 and 'www-authenticate' not in denied.headers
+    assert 'private-upstream-diagnostic' not in denied.text
+
+
 @pytest.mark.parametrize('status', [502, 503, 504])
 @pytest.mark.parametrize('route', [RUNS, RUNS + '/fresh-bluezone'])
 def test_desktop_sanitizes_gateway_responses_without_retry(tmp_path, monkeypatch, status, route):

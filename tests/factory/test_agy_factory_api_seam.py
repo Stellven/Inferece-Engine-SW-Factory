@@ -487,3 +487,133 @@ def test_seam_role_correlation_thinking_tokens_and_413_semantics(tmp_path: Path)
     assert timings[-1]['role'] == 'actor'
     assert timings[-1]['http_status'] == 413
 
+
+def test_p0_prompt_serializes_tools_before_messages_and_propagates_413_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv('FACTORY_BRIDGE_RETRIES', '3')
+    captured_prompts: list[str] = []
+
+    async def _capture(prompt: str, *_a, **_kw):
+        captured_prompts.append(prompt)
+        return {
+            'text': '{"content":"done"}',
+            'usage': {'input_tokens': 10, 'output_tokens': 4},
+            'usage_known': True,
+            'identity': {
+                'provider': 'agy',
+                'effective': 'gemini-helium-medium',
+                'effective_source': 'cli_reported',
+                'transport': 'agy-stream-json-stdin',
+                'transport_version': '1.6.2',
+                'cli_confirmed_model': 'gemini-helium-medium',
+            },
+        }
+
+    messages = [
+        {'role': 'system', 'content': 'Stay concise.'},
+        {'role': 'user', 'content': 'Inspect target.'},
+        {
+            'role': 'assistant',
+            'content': None,
+            'tool_calls': [
+                {'id': 'call_abc123', 'type': 'function', 'function': {'name': 'read_item', 'arguments': '{"k":"v"}'}}
+            ],
+        },
+        {'role': 'tool', 'tool_call_id': 'call_abc123', 'content': 'payload-data'},
+    ]
+    tools = [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'read_item',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'k': {'type': 'string'}},
+                    'required': ['k'],
+                },
+            },
+        }
+    ]
+    app_order = factory_api.create_app(
+        _capture,
+        model='agy/gemini-helium-medium',
+        token='tok',
+        providers=('agy',),
+    )
+    resp = TestClient(app_order).post(
+        '/v1/chat/completions',
+        headers={'Authorization': 'Bearer tok', 'X-Factory-Role': 'actor'},
+        json={
+            'model': 'agy/gemini-helium-medium',
+            'messages': messages,
+            'tools': tools,
+            'tool_choice': 'auto',
+            'parallel_tool_calls': False,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(captured_prompts) == 1
+    raw_prompt = captured_prompts[0]
+    parsed = json.loads(raw_prompt)
+    assert list(parsed.keys()) == ['tools', 'tool_choice', 'parallel_tool_calls', 'messages']
+    assert raw_prompt.index('"tools"') < raw_prompt.index('"tool_choice"') < raw_prompt.index('"parallel_tool_calls"') < raw_prompt.index('"messages"')
+    assert parsed['messages'] == messages
+    assert parsed['tools'] == tools
+    assert parsed['tool_choice'] == 'auto'
+    assert parsed['parallel_tool_calls'] is False
+
+    # End-to-end real agy_relay.py + factory_api.main: over-cap prompt -> 413 request_too_large, 1 attempt, zero agy spawn.
+    invoked_marker = tmp_path / 'seam_agy_invoked.txt'
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+Path({str(invoked_marker)!r}).write_text('ran', encoding='ascii')
+raise SystemExit(1)
+""",
+        name='fake_seam_413',
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        bridge_token_file, bridge_token = _write_bridge_token(tmp_path, 'seam-bridge.token')
+        timings_path = tmp_path / 'seam-timings.jsonl'
+        app, _ = _capture_main_app(
+            monkeypatch,
+            [
+                '--agy-relay-url', relay.base_url,
+                '--agy-token-file', str(relay.token_file),
+                '--token-file', str(bridge_token_file),
+                '--model', 'agy/gemini-helium-medium',
+                '--port', '0',
+                '--timings', str(timings_path),
+            ],
+        )
+        over_resp = TestClient(app).post(
+            '/v1/chat/completions',
+            headers={'Authorization': f'Bearer {bridge_token}', 'X-Factory-Role': 'actor'},
+            json={
+                'model': 'agy/gemini-helium-medium',
+                'messages': [{'role': 'user', 'content': 'Z' * 180_000}],
+            },
+        )
+        assert over_resp.status_code == 413, over_resp.text
+        err = over_resp.json()['error']
+        assert err['code'] == 'request_too_large'
+        assert err['reason_code'] == 'PAYLOAD_TOO_LARGE'
+        assert not invoked_marker.exists(), 'agy.exe must never spawn on over-cap request'
+        rows = _read_jsonl(timings_path)
+        assert len(rows) == 1, f'expected exactly 1 non-retried attempt, got {len(rows)}'
+        assert rows[0]['http_status'] == 413
+        assert rows[0]['reason_code'] == 'PAYLOAD_TOO_LARGE'
+        assert rows[0]['role'] == 'actor'
+    finally:
+        relay.stop()
+

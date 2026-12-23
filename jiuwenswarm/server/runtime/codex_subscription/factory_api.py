@@ -492,10 +492,10 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
         else:
             system += ' Write only the assistant reply in the format the caller requested, with no bridge wrapper.'
         prompt = json.dumps({
-            'messages': messages,
             'tools': body.get('tools') if schemas else [],
             'tool_choice': selected or ('required' if required else 'auto' if schemas else 'none'),
             'parallel_tool_calls': allow_parallel,
+            'messages': messages,
         }, ensure_ascii=False)
         invoke_kwargs = {'model': requested_model, 'system': system, 'timeout_s': provider_timeout}
         signature=inspect.signature(invoke).parameters

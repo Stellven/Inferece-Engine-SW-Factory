@@ -10,6 +10,10 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
 """
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Mapping
+import copy
+import dataclasses
 import json
 import os
 from typing import Any
@@ -28,6 +32,17 @@ SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 54
 ACTOR_HARD_BUDGET = 64
 DEFAULT_MODEL_TIMEOUT_S = 180.0
+# Safe decoded-UTF-8 `messages` byte cap for `agy.exe 1.6.2` (~192 KiB CLI wall;
+# `agy_relay.py` enforces 176,000 B total prompt, leaving ~40 KiB headroom for tools).
+DEFAULT_AGY_MAX_REQUEST_BYTES = 135_000
+AGY_TOTAL_ENVELOPE_BYTES = 174_000
+_MAX_DIGEST_REFS = 8
+_MAX_DIGEST_REF_CHARS = 60
+_REF_FIELD_NAMES = ('receipt_id', 'receipt_path', 'artifact_id', 'evidence_id', 'node_id', 'path', 'file')
+
+
+class RequestBudgetExceededError(ValueError):
+    """Raised when pinned messages/tools or the latest exchange cannot fit the request byte budget."""
 
 
 def _env_bool(name: str, *, default: bool = True) -> bool:
@@ -223,6 +238,412 @@ _TOOL_CALL_500_RECOVERY_HINT = (
 )
 
 
+def _utf8_json_bytes(value: Any) -> int:
+    """Measure UTF-8 bytes matching `factory_api.py`'s `json.dumps(..., ensure_ascii=False)`."""
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode('utf-8'))
+
+
+def _is_agy_route(model_name: str | None, source: Mapping[str, str]) -> bool:
+    pinned = (source.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
+    model = (model_name or source.get('FACTORY_AGENT_MODEL') or '').strip().lower()
+    return pinned == 'agy' or model.startswith('agy/')
+
+
+def resolve_max_request_bytes(
+    model_name: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve outbound serialized-message UTF-8 byte cap (`None` leaves non-agy routes unbounded)."""
+    source = os.environ if env is None else env
+    raw = source.get('FACTORY_AGENT_MAX_REQUEST_BYTES')
+    if raw is not None and raw.strip():
+        try:
+            value = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f'FACTORY_AGENT_MAX_REQUEST_BYTES must be a positive integer, got {raw!r}') from exc
+        if value <= 0:
+            raise ValueError(f'FACTORY_AGENT_MAX_REQUEST_BYTES must be positive, got {value}')
+        return value
+    if _is_agy_route(model_name, source):
+        return DEFAULT_AGY_MAX_REQUEST_BYTES
+    return None
+
+
+def _tool_to_dict(tool: Any) -> dict[str, Any]:
+    if isinstance(tool, dict):
+        return tool
+    params = getattr(tool, 'parameters', {})
+    if hasattr(params, 'model_dump'):
+        params = params.model_dump()
+    return {
+        'type': getattr(tool, 'type', 'function'),
+        'function': {
+            'name': getattr(tool, 'name', ''),
+            'description': getattr(tool, 'description', ''),
+            'parameters': params,
+        },
+    }
+
+
+def _tool_call_to_dict(tc: Any) -> dict[str, Any]:
+    if isinstance(tc, dict):
+        return tc
+    return {
+        'id': getattr(tc, 'id', ''),
+        'type': getattr(tc, 'type', 'function'),
+        'function': {
+            'name': getattr(tc, 'name', ''),
+            'arguments': getattr(tc, 'arguments', ''),
+        },
+    }
+
+
+def _msg_role(msg: Any) -> str:
+    if isinstance(msg, dict):
+        return str(msg.get('role') or '').strip().lower()
+    return str(getattr(msg, 'role', '') or '').strip().lower()
+
+
+def _msg_content(msg: Any) -> Any:
+    return msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', '')
+
+
+def _msg_tool_calls(msg: Any) -> list[dict[str, Any]]:
+    raw = msg.get('tool_calls') if isinstance(msg, dict) else getattr(msg, 'tool_calls', None)
+    if not raw:
+        return []
+    return [_tool_call_to_dict(tc) for tc in raw]
+
+
+def _msg_tool_call_id(msg: Any) -> str | None:
+    raw = msg.get('tool_call_id') if isinstance(msg, dict) else getattr(msg, 'tool_call_id', None)
+    return str(raw) if raw is not None else None
+
+
+def _msg_to_dict(msg: Any) -> dict[str, Any]:
+    if isinstance(msg, dict):
+        return msg
+    role = _msg_role(msg)
+    out: dict[str, Any] = {'role': role, 'content': getattr(msg, 'content', '')}
+    tcs = _msg_tool_calls(msg)
+    if tcs:
+        out['tool_calls'] = tcs
+        reasoning = getattr(msg, 'reasoning_content', None)
+        if reasoning:
+            out['reasoning_content'] = reasoning
+    if role == 'tool':
+        out['tool_call_id'] = getattr(msg, 'tool_call_id', None)
+    return out
+
+
+def _clone_with_content(msg: Any, content: str) -> Any:
+    if isinstance(msg, dict):
+        return {**msg, 'content': content}
+    if hasattr(msg, 'model_copy'):
+        return msg.model_copy(update={'content': content})
+    if dataclasses.is_dataclass(msg) and not isinstance(msg, type):
+        return dataclasses.replace(msg, content=content)
+    cloned = copy.copy(msg)
+    setattr(cloned, 'content', content)
+    return cloned
+
+
+def _make_digest_message(sample: Any, text: str) -> Any:
+    if isinstance(sample, dict):
+        return {'role': 'user', 'content': text}
+    try:
+        from openjiuwen.core.foundation.llm.schema.message import UserMessage
+        return UserMessage(content=text)
+    except Exception:
+        pass
+    if dataclasses.is_dataclass(sample) and not isinstance(sample, type):
+        return type(sample)(role='user', content=text)
+    cloned = copy.copy(sample)
+    setattr(cloned, 'role', 'user')
+    setattr(cloned, 'content', text)
+    if hasattr(cloned, 'tool_calls'):
+        setattr(cloned, 'tool_calls', [])
+    if hasattr(cloned, 'tool_call_id'):
+        setattr(cloned, 'tool_call_id', None)
+    return cloned
+
+
+def _extract_refs_from_obj(obj: Any, refs: list[str], seen: set[str]) -> None:
+    if len(refs) >= _MAX_DIGEST_REFS or not isinstance(obj, dict):
+        return
+    for key in _REF_FIELD_NAMES:
+        val = obj.get(key)
+        if isinstance(val, str):
+            item = val.strip()
+            if item and len(item) <= _MAX_DIGEST_REF_CHARS and item not in seen:
+                seen.add(item)
+                refs.append(f'{key}={item}')
+                if len(refs) >= _MAX_DIGEST_REFS:
+                    return
+
+
+def _format_compaction_digest(
+    dropped_exchanges: list[list[Any]],
+    budget_bytes: int,
+    *,
+    include_refs: bool = True,
+) -> str:
+    tool_counts: Counter[str] = Counter()
+    refs: list[str] = []
+    seen_refs: set[str] = set()
+    omitted_msgs = 0
+
+    for exchange in dropped_exchanges:
+        omitted_msgs += len(exchange)
+        for msg in exchange:
+            for tc in _msg_tool_calls(msg):
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                name = str(fn.get('name') or tc.get('name') or 'unknown')
+                tool_counts[name] += 1
+                if include_refs and len(refs) < _MAX_DIGEST_REFS:
+                    raw_args = fn.get('arguments')
+                    if isinstance(raw_args, str):
+                        parsed_args = _parse_json(raw_args)
+                        _extract_refs_from_obj(parsed_args, refs, seen_refs)
+                    elif isinstance(raw_args, dict):
+                        _extract_refs_from_obj(raw_args, refs, seen_refs)
+            if include_refs and len(refs) < _MAX_DIGEST_REFS and _msg_role(msg) == 'tool':
+                content = _msg_content(msg)
+                parsed = _parse_json(content) if isinstance(content, str) else content
+                _extract_refs_from_obj(parsed, refs, seen_refs)
+
+    total_calls = sum(tool_counts.values())
+    if total_calls:
+        counts_str = ', '.join(
+            f'{name} x{count}'
+            for name, count in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        )
+        if len(tool_counts) > 12:
+            counts_str += f', +{len(tool_counts) - 12} more'
+        refs_part = f'; refs: {", ".join(refs)}' if include_refs and refs else ''
+        return (
+            f'[context_compacted: {len(dropped_exchanges)} older tool exchanges '
+            f'({total_calls} calls: {counts_str}; omitted_messages={omitted_msgs}) '
+            f'omitted to fit {budget_bytes}B request budget{refs_part}. '
+            'Use receipts or narrower queries rather than repeating identical broad searches.]'
+        )
+    return (
+        f'[context_compacted: {len(dropped_exchanges)} older exchanges '
+        f'(omitted_messages={omitted_msgs}) omitted to fit {budget_bytes}B request budget. '
+        'Use concise queries or retained receipts/artifacts.]'
+    )
+
+
+def _group_exchanges(messages: list[Any]) -> tuple[list[list[Any]], list[Any]]:
+    """Split non-pinned messages into atomic exchanges (preserving assistant+tool pairs) and system notes."""
+    exchanges: list[list[Any]] = []
+    system_notes: list[Any] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        role = _msg_role(msg)
+        if role in ('system', 'developer'):
+            system_notes.append(msg)
+            i += 1
+            continue
+        if role == 'assistant' and _msg_tool_calls(msg):
+            group = [msg]
+            i += 1
+            while i < n and _msg_role(messages[i]) == 'tool':
+                group.append(messages[i])
+                i += 1
+            exchanges.append(group)
+            continue
+        exchanges.append([msg])
+        i += 1
+    return exchanges, system_notes
+
+
+def _trim_tool_content_to_wire_delta(msg: Any, max_wire_delta: int) -> Any:
+    """Trim a single tool message's content so its serialized JSON overhead fits `max_wire_delta`."""
+    content = tool_payload_text(_msg_content(msg))
+    empty_bytes = _utf8_json_bytes(_msg_to_dict(_clone_with_content(msg, '')))
+    receipt_ref = _msg_tool_call_id(msg)
+    if max_wire_delta <= 0:
+        return _clone_with_content(msg, '{}')
+    cap = min(_byte_length(content), max_wire_delta)
+    while cap >= 2:
+        compacted = compact_text_payload(content, max_bytes=cap, receipt_ref=receipt_ref)
+        candidate = _clone_with_content(msg, compacted)
+        delta = _utf8_json_bytes(_msg_to_dict(candidate)) - empty_bytes
+        if delta <= max_wire_delta:
+            return candidate
+        next_cap = cap - max(64, (delta - max_wire_delta)) if cap > 128 else cap // 2
+        cap = min(next_cap, cap - 1)
+    return _clone_with_content(msg, '{}')
+
+
+def _tighten_exchange_tool_results(
+    pinned_head: list[Any],
+    digest_msgs: list[Any],
+    exchange: list[Any],
+    tail_notes: list[Any],
+    effective_budget: int,
+) -> list[Any] | None:
+    """Smoothly trim oversized tool results inside the latest exchange while preserving tool_call_id pairs."""
+    tool_indices = [idx for idx, msg in enumerate(exchange) if _msg_role(msg) == 'tool']
+    if not tool_indices:
+        return None
+    skeleton = list(exchange)
+    for idx in tool_indices:
+        skeleton[idx] = _clone_with_content(exchange[idx], '')
+    base_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *digest_msgs, *skeleton, *tail_notes)])
+    remaining = effective_budget - base_bytes
+    if remaining < len(tool_indices) * 2:
+        return None
+
+    deltas = []
+    for idx in tool_indices:
+        msg = exchange[idx]
+        empty_b = _utf8_json_bytes(_msg_to_dict(skeleton[idx]))
+        full_b = _utf8_json_bytes(_msg_to_dict(msg))
+        deltas.append((full_b - empty_b, idx))
+
+    new_exchange = list(exchange)
+    deltas.sort(key=lambda item: (item[0], item[1]))
+    left = len(deltas)
+    for delta, idx in deltas:
+        share = remaining // left
+        if delta <= share:
+            remaining -= delta
+        else:
+            trimmed = _trim_tool_content_to_wire_delta(exchange[idx], share)
+            trimmed_delta = (
+                _utf8_json_bytes(_msg_to_dict(trimmed))
+                - _utf8_json_bytes(_msg_to_dict(skeleton[idx]))
+            )
+            new_exchange[idx] = trimmed
+            remaining -= trimmed_delta
+        left -= 1
+
+    assembled = [*pinned_head, *digest_msgs, *new_exchange, *tail_notes]
+    if _utf8_json_bytes([_msg_to_dict(m) for m in assembled]) <= effective_budget:
+        return assembled
+    return None
+
+
+def compact_messages_to_budget(
+    messages: Any,
+    max_request_bytes: int,
+    *,
+    keep_recent_exchanges: int = 1,
+    tools: Any = None,
+    max_total_bytes: int | None = None,
+) -> Any:
+    """Bound serialized `messages` JSON to UTF-8 byte budget without mutating caller inputs or orphaning tool pairs."""
+    if max_request_bytes <= 0:
+        raise ValueError(f'max_request_bytes must be positive, got {max_request_bytes}')
+
+    tools_bytes = 0
+    effective_budget = int(max_request_bytes)
+    if max_total_bytes is not None:
+        if tools:
+            tools_bytes = _utf8_json_bytes([_tool_to_dict(t) for t in tools])
+        remaining_for_messages = int(max_total_bytes) - tools_bytes
+        if remaining_for_messages <= 2:
+            raise RequestBudgetExceededError(
+                f'Serialized tools ({tools_bytes}B) leave no room inside {max_total_bytes}B total request budget'
+            )
+        effective_budget = min(effective_budget, remaining_for_messages)
+
+    if isinstance(messages, str):
+        actual = _utf8_json_bytes(messages)
+        if actual <= effective_budget:
+            return messages
+        raise RequestBudgetExceededError(
+            f'Serialized prompt ({actual}B) exceeds {effective_budget}B request budget (tools={tools_bytes}B)'
+        )
+    if not isinstance(messages, list):
+        return messages
+
+    msg_dicts = [_msg_to_dict(m) for m in messages]
+    if _utf8_json_bytes(msg_dicts) <= effective_budget:
+        return list(messages)
+
+    idx = 0
+    while idx < len(messages) and _msg_role(messages[idx]) in ('system', 'developer'):
+        idx += 1
+    pinned_head = list(messages[:idx])
+    if idx < len(messages) and _msg_role(messages[idx]) == 'user':
+        pinned_head.append(messages[idx])
+        idx += 1
+
+    exchanges, tail_notes = _group_exchanges(messages[idx:])
+    sample = messages[0] if messages else {}
+    if not exchanges:
+        pinned_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *tail_notes)])
+        raise RequestBudgetExceededError(
+            f'Pinned system/task messages ({pinned_bytes}B) exceed {effective_budget}B request budget '
+            f'(tools={tools_bytes}B)'
+        )
+
+    # Precompute serialized byte lengths so scanning drop counts stays O(N).
+    pinned_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *tail_notes)])
+    exchange_inner_bytes = [
+        sum(_utf8_json_bytes(d) for d in (_msg_to_dict(m) for m in ex)) + max(0, len(ex) - 1) * 2
+        for ex in exchanges
+    ]
+    suffix_bytes = [0] * (len(exchanges) + 1)
+    for pos in range(len(exchanges) - 1, -1, -1):
+        extra = 2 if pos < len(exchanges) - 1 else 0
+        suffix_bytes[pos] = exchange_inner_bytes[pos] + extra + suffix_bytes[pos + 1]
+
+    min_keep = min(max(1, int(keep_recent_exchanges)), len(exchanges))
+    max_drop = len(exchanges) - 1
+    for drop_count in range(1, max_drop + 1):
+        if len(exchanges) - drop_count < min_keep and drop_count < max_drop:
+            # Prefer honoring keep_recent_exchanges before dropping down to the latest single exchange.
+            continue
+        digest_text = _format_compaction_digest(exchanges[:drop_count], effective_budget, include_refs=True)
+        digest_msg = _make_digest_message(sample, digest_text)
+        est = pinned_bytes + _utf8_json_bytes(_msg_to_dict(digest_msg)) + suffix_bytes[drop_count] + 4
+        if est <= effective_budget + 128:
+            candidate = [*pinned_head, digest_msg, *sum(exchanges[drop_count:], []), *tail_notes]
+            if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
+                return candidate
+
+    # If drop_count with keep_recent_exchanges didn't fit, allow dropping down to the single latest exchange.
+    if min_keep > 1:
+        for drop_count in range(len(exchanges) - min_keep + 1, max_drop + 1):
+            digest_text = _format_compaction_digest(exchanges[:drop_count], effective_budget, include_refs=True)
+            digest_msg = _make_digest_message(sample, digest_text)
+            candidate = [*pinned_head, digest_msg, *sum(exchanges[drop_count:], []), *tail_notes]
+            if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
+                return candidate
+
+    # Still over budget with only the latest exchange kept: drop digest refs, then trim oversized tool results.
+    dropped = exchanges[:-1]
+    latest = exchanges[-1]
+    digest_variants: list[list[Any]] = []
+    if dropped:
+        digest_variants.append([_make_digest_message(sample, _format_compaction_digest(dropped, effective_budget, include_refs=True))])
+        digest_variants.append([_make_digest_message(sample, _format_compaction_digest(dropped, effective_budget, include_refs=False))])
+    else:
+        digest_variants.append([])
+
+    for digest_msgs in digest_variants:
+        candidate = [*pinned_head, *digest_msgs, *latest, *tail_notes]
+        if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
+            return candidate
+        tightened = _tighten_exchange_tool_results(pinned_head, digest_msgs, latest, tail_notes, effective_budget)
+        if tightened is not None:
+            return tightened
+
+    actual_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *digest_variants[-1], *latest, *tail_notes)])
+    latest_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in latest])
+    raise RequestBudgetExceededError(
+        f'Request payload ({actual_bytes}B) exceeds {effective_budget}B budget even after compacting older '
+        f'history and trimming tool results (pinned={pinned_bytes}B, latest_exchange={latest_bytes}B, tools={tools_bytes}B)'
+    )
+
+
 def _append_recovery_message(messages: Any, hint: str) -> Any:
     """Return a copy of messages with a recovery system hint appended (without mutating caller state)."""
     if isinstance(messages, str):
@@ -241,7 +662,55 @@ def _append_recovery_message(messages: Any, hint: str) -> Any:
     return messages
 
 
-class _TransportRetryModel(Model):
+class _RequestBudgetModel(Model):
+    """Compact outbound request messages to a configured UTF-8 byte budget without mutating caller history."""
+
+    def __init__(
+        self,
+        *args,
+        max_request_bytes: int | None = None,
+        max_total_bytes: int | None = None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self._max_request_bytes = max_request_bytes
+        self._max_total_bytes = max_total_bytes
+
+    def _apply_request_budget(
+        self,
+        call_args: list[Any],
+        call_kwargs: dict[str, Any],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        budget = getattr(self, '_max_request_bytes', None)
+        if budget is None:
+            return call_args, call_kwargs
+        total_cap = getattr(self, '_max_total_bytes', None)
+        tools = call_kwargs.get('tools')
+        if call_args:
+            new_args = list(call_args)
+            new_args[0] = compact_messages_to_budget(
+                call_args[0], budget, tools=tools, max_total_bytes=total_cap,
+            )
+            return new_args, call_kwargs
+        if 'messages' in call_kwargs:
+            new_kwargs = dict(call_kwargs)
+            new_kwargs['messages'] = compact_messages_to_budget(
+                call_kwargs['messages'], budget, tools=tools, max_total_bytes=total_cap,
+            )
+            return call_args, new_kwargs
+        return call_args, call_kwargs
+
+    async def invoke(self, *args, **kwargs):
+        call_args, call_kwargs = self._apply_request_budget(list(args), dict(kwargs))
+        return await super().invoke(*call_args, **call_kwargs)
+
+    async def stream(self, *args, **kwargs):
+        call_args, call_kwargs = self._apply_request_budget(list(args), dict(kwargs))
+        async for chunk in super().stream(*call_args, **call_kwargs):
+            yield chunk
+
+
+class _TransportRetryModel(_RequestBudgetModel):
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
         call_args = list(args)
@@ -278,6 +747,7 @@ def build_openai_model(
     max_retries: int | None = None,
     use_shared_http_client: bool = True,
     retry_transport: bool = False,
+    max_request_bytes: int | None = None,
 ) -> Model:
     """Build an openjiuwen Model pointing strictly at an OpenAI-compatible completions endpoint."""
     client_kwargs: dict[str, Any] = dict(
@@ -301,11 +771,22 @@ def build_openai_model(
     req_kwargs: dict[str, Any] = dict(model=model_name)
     if temperature is not None:
         req_kwargs['temperature'] = float(temperature)
-    model_type = _TransportRetryModel if retry_transport else Model
-    return model_type(
+    explicit_env_budget = bool((os.environ.get('FACTORY_AGENT_MAX_REQUEST_BYTES') or '').strip())
+    effective_budget = max_request_bytes if max_request_bytes is not None else resolve_max_request_bytes(model_name)
+    max_total_bytes = (
+        AGY_TOTAL_ENVELOPE_BYTES
+        if (max_request_bytes is None and not explicit_env_budget and effective_budget is not None and _is_agy_route(model_name, os.environ))
+        else None
+    )
+    model_type: type[Model] = _TransportRetryModel if retry_transport else (_RequestBudgetModel if effective_budget is not None else Model)
+    model_kwargs: dict[str, Any] = dict(
         model_client_config=ModelClientConfig(**client_kwargs),
         model_config=ModelRequestConfig(**req_kwargs),
     )
+    if issubclass(model_type, _RequestBudgetModel):
+        model_kwargs['max_request_bytes'] = effective_budget
+        model_kwargs['max_total_bytes'] = max_total_bytes
+    return model_type(**model_kwargs)
 
 
 def build_factory_deep_agent(

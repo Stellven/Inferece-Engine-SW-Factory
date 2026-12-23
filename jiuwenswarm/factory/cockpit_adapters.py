@@ -4387,10 +4387,16 @@ class ContinuousRunController:
     def _capture_model_snapshot() -> dict[str, Any]:
         """Freeze active FACTORY_*_MODEL env, pinned_provider, and routing.json at campaign submit time."""
         allowed_pins = frozenset({'agy', 'codex', 'gemini'})
+        excluded_model_keys = frozenset({'FACTORY_BLUEZONE_MODEL'})
         env_models: dict[str, str] = {
             key: str(val).strip()
             for key, val in os.environ.items()
-            if key.startswith('FACTORY_') and key.endswith('_MODEL') and str(val or '').strip()
+            if (
+                key.startswith('FACTORY_')
+                and key.endswith('_MODEL')
+                and key not in excluded_model_keys
+                and str(val or '').strip()
+            )
         }
         raw_env_pin = str(os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
         if raw_env_pin and raw_env_pin not in allowed_pins:

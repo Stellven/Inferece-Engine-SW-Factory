@@ -219,8 +219,24 @@ async def _jiuwen_turn(role, session_id, payload, timeout):
 
     from .agent_runtime import model_api_settings
     from .deep_agent_runtime import invoke_factory_deep_agent
+    from .gui_wave_executor import PINNABLE_PROVIDERS, _infer_routing_provider
 
-    key, url, model = model_api_settings('actor', os.environ.get('FACTORY_CC_FACTORY_MODEL'))
+    override = (os.environ.get('FACTORY_CC_FACTORY_MODEL') or '').strip() or None
+    pinned = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower() or None
+    if pinned is not None and pinned not in PINNABLE_PROVIDERS:
+        raise ValueError(f'Unsupported FACTORY_PINNED_PROVIDER: {pinned!r}')
+    if pinned is None:
+        for base_key in ('FACTORY_AGENT_MODEL', 'FACTORY_ACTOR_MODEL'):
+            base_val = (os.environ.get(base_key) or '').strip()
+            if base_val and _infer_routing_provider(base_val) == 'agy':
+                pinned = 'agy'
+                break
+    if pinned is not None and override is not None:
+        if _infer_routing_provider(override, pinned_provider=pinned) != pinned:
+            raise ValueError(f'Pinned provider {pinned!r} conflicts with FACTORY_CC_FACTORY_MODEL')
+    key, url, model = model_api_settings('actor', override)
+    if pinned is not None and _infer_routing_provider(model, pinned_provider=pinned) != pinned:
+        raise ValueError(f'Pinned provider {pinned!r} conflicts with resolved CC Factory model')
     system_prompt = (
         f'You are the independent Jiuwen CC Factory {role}. Return exactly one JSON object. '
         'Every authored CC MUST target openjiuwen DeepAgent (roles.json agent_contract.runtime = '

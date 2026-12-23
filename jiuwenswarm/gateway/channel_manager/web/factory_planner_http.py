@@ -31,13 +31,27 @@ MAX_BODY = 64 * 1024
 MAX_TEXT = 256 * 1024
 ROUND_FILES = {'prompt': 'prompt.txt', 'reply': 'reply.txt', 'tla': 'tla/Graph.tla'}
 CODEX_AUTH_HOSTS = frozenset({'auth.openai.com', 'auth0.openai.com', 'auth.chatgpt.com'})
+MAX_AUTH_URL_LENGTH = 2048
+_AUTH_URL_CTRL_OR_SPACE_RE = re.compile(r'[\x00-\x20\x7f]')
 
 
 def _safe_codex_auth_url(url: object) -> str | None:
-    if not isinstance(url, str) or not url:
+    if not isinstance(url, str) or not url or len(url) > MAX_AUTH_URL_LENGTH:
         return None
-    parsed = urlsplit(url)
-    if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in CODEX_AUTH_HOSTS:
+    if _AUTH_URL_CTRL_OR_SPACE_RE.search(url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != 'https'
+        or (parsed.hostname or '').lower() not in CODEX_AUTH_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+    ):
         return None
     return url
 
@@ -59,11 +73,11 @@ def _env_set(var_name: str) -> set[str]:
     return {item.strip().lower().rstrip('/') for item in raw.split(',') if item.strip()}
 
 
-def _is_loopback_host(host: str | None) -> bool:
+def is_loopback_host(host: str | None) -> bool:
     if not host:
         return False
     cleaned = host.strip().strip('[]').lower()
-    if cleaned in {'localhost', 'testclient', 'testserver'}:
+    if cleaned == 'localhost':
         return True
     try:
         addr = ipaddress.ip_address(cleaned)
@@ -72,6 +86,21 @@ def _is_loopback_host(host: str | None) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped.is_loopback
     return addr.is_loopback
+
+
+def _authority_is_non_loopback(candidate: str) -> bool:
+    try:
+        parsed = urlsplit(f'http://{candidate}')
+        _ = parsed.port
+        host = parsed.hostname
+    except ValueError:
+        return True
+    return (
+        parsed.username is not None
+        or parsed.password is not None
+        or bool(parsed.path or parsed.query or parsed.fragment)
+        or not is_loopback_host(host)
+    )
 
 
 def _extract_hostname(netloc: str) -> str:
@@ -83,12 +112,68 @@ def _extract_hostname(netloc: str) -> str:
         return ''
 
 
+def _origin_host_is_non_loopback(request: Request) -> bool:
+    origin = request.headers.get('origin')
+    if not origin:
+        return False
+    try:
+        parsed = urlsplit(origin)
+        _ = parsed.port
+        host = parsed.hostname
+    except ValueError:
+        return True
+    if (
+        parsed.scheme not in {'http', 'https'}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return True
+    return not is_loopback_host(host)
+
+
+def _host_header_is_non_loopback(request: Request) -> bool:
+    url = getattr(request, 'url', None)
+    if url is not None and not is_loopback_host(url.hostname):
+        return True
+    raw_host = request.headers.get('host') or ''
+    for item in raw_host.split(','):
+        candidate = item.strip()
+        if candidate and _authority_is_non_loopback(candidate):
+            return True
+    return False
+
+
+def _forwarded_host_is_non_loopback(request: Request) -> bool:
+    raw_xfh = request.headers.get('x-forwarded-host') or ''
+    for item in raw_xfh.split(','):
+        candidate = item.strip()
+        if candidate and _authority_is_non_loopback(candidate):
+            return True
+    raw_fwd = request.headers.get('forwarded') or ''
+    for entry in raw_fwd.split(','):
+        for pair in entry.split(';'):
+            key, sep, val = pair.partition('=')
+            if not sep or key.strip().lower() != 'host':
+                continue
+            candidate = val.strip().strip('"')
+            if not candidate or _authority_is_non_loopback(candidate):
+                return True
+    return False
+
+
 def check_origin(request: Request):
     """Shared cross-site guard for Stage 1 (Intent), Stage 2 (Planner), and Stage 3 (Scheduler)."""
+    fetch_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
+    if fetch_site == 'cross-site':
+        raise HTTPException(403, 'Cross-site factory requests are rejected')
+
     origin = request.headers.get('origin')
     client_host = (request.client.host if request.client else '') or ''
     trusted_proxies = _env_set('FACTORY_TRUSTED_PROXIES')
-    peer_is_trusted = (not client_host) or _is_loopback_host(client_host) or client_host.strip('[]').lower() in trusted_proxies
+    peer_is_trusted = (not client_host) or is_loopback_host(client_host) or client_host.strip('[]').lower() in trusted_proxies
 
     if not origin:
         if peer_is_trusted:
@@ -102,7 +187,16 @@ def check_origin(request: Request):
     except ValueError:
         raise HTTPException(403, 'Factory action requires a valid same-origin request') from None
 
-    if parsed.scheme not in {'http', 'https'} or not parsed.netloc or not origin_host:
+    if (
+        parsed.scheme not in {'http', 'https'}
+        or not parsed.netloc
+        or not origin_host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
         raise HTTPException(403, 'Factory action requires a valid same-origin request')
 
     raw_host_header = request.headers.get('host') or ''
@@ -121,10 +215,44 @@ def check_origin(request: Request):
     allowed_ports = set(LOCAL_DEV_PROXY_PORTS)
     if configured_dev_port.isdigit():
         allowed_ports.add(int(configured_dev_port))
-    if _is_loopback_host(origin_host) and (not primary_host or _is_loopback_host(server_host)):
+    if is_loopback_host(origin_host) and (not primary_host or is_loopback_host(server_host)):
         if origin_port is None or origin_port in allowed_ports:
             return
     raise HTTPException(403, 'Factory action requires a same-origin request')
+
+
+def require_operator_auth(request: Request, *, action: str = 'This action') -> None:
+    """Enforce operator auth on mutating HTTP routes when non-loopback or auth is configured.
+
+    Never relies solely on spoofable ``Origin`` checks and never trusts ``X-Forwarded-For`` /
+    ``Forwarded`` to downgrade a non-loopback peer into loopback.
+    """
+    fetch_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
+    if fetch_site == 'cross-site':
+        raise HTTPException(403, 'Cross-site factory requests are rejected')
+
+    state = getattr(request, 'state', None)
+    if getattr(state, 'cockpit_operator_authenticated', False):
+        check_origin(request)
+        return
+
+    app_state = getattr(getattr(request, 'app', None), 'state', None)
+    auth_configured = bool(
+        getattr(app_state, 'cockpit_auth_required', False)
+        or getattr(app_state, 'cockpit_non_loopback', False)
+        or (os.environ.get('COCKPIT_OPERATOR_TOKEN') or '').strip()
+        or (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or '').strip()
+    )
+    client_host = (request.client.host if request.client else '') or ''
+    non_loopback_request = (
+        _host_header_is_non_loopback(request)
+        or (bool(client_host) and not is_loopback_host(client_host))
+        or _origin_host_is_non_loopback(request)
+        or _forwarded_host_is_non_loopback(request)
+    )
+    if auth_configured or non_loopback_request:
+        raise HTTPException(403, f'{action} requires an authenticated operator Cockpit.')
+    check_origin(request)
 
 
 async def read_json_body(request: Request, max_bytes: int = MAX_BODY):
@@ -417,7 +545,7 @@ class FactoryPlannerService:
     def start_ablation(self):
         environment = self.environment()
         if not environment['tlc']:
-            raise HTTPException(503, 'TLC is unavailable, so the ablation benchmark cannot run: ' + environment['reason'])
+            raise HTTPException(503, 'TLC is unavailable, so the ablation benchmark cannot run: ' + sanitize(environment['reason'])[:300])
         if self._ablation_task and not self._ablation_task.done():
             raise HTTPException(409, 'An ablation benchmark run is already in progress')
 
@@ -483,7 +611,7 @@ class FactoryPlannerService:
                 raise HTTPException(400, 'cc_root must be a non-empty directory path string')
             cc_root_path = Path(cc_root).expanduser().resolve()
             if not cc_root_path.is_dir():
-                raise HTTPException(422, f'cc_root directory not found: {cc_root}')
+                raise HTTPException(422, sanitize(f'cc_root directory not found: {cc_root}')[:300])
             cc_root = str(cc_root_path)
         if not explicit_content_keys:
             if not intent_run_id:
@@ -501,7 +629,7 @@ class FactoryPlannerService:
             try:
                 document = req.load(con_path)
             except ValueError as exc:
-                raise HTTPException(422, dict(message='Invalid intent.contract/2 YAML', problems=[str(exc)])) from None
+                raise HTTPException(422, dict(message='Invalid intent.contract/2 YAML', problems=[sanitize(str(exc))[:300]])) from None
         elif 'requirements_id' in payload:
             req_id = payload['requirements_id']
             if not isinstance(req_id, str) or not req_id.strip():
@@ -515,7 +643,7 @@ class FactoryPlannerService:
             try:
                 document = req.parse_text(raw_yaml)
             except ValueError as exc:
-                raise HTTPException(422, dict(message='Invalid intent.contract/2 YAML', problems=[str(exc)])) from None
+                raise HTTPException(422, dict(message='Invalid intent.contract/2 YAML', problems=[sanitize(str(exc))[:300]])) from None
         else:
             document = payload['requirements']
         found = req.problems(document)
@@ -525,7 +653,7 @@ class FactoryPlannerService:
             raise HTTPException(409, 'A planning run is already in progress')
         environment = self.environment()
         if not environment['tlc']:
-            raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + environment['reason'])
+            raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + sanitize(environment['reason'])[:300])
         from . import production_studio
         policy = production_studio.settings()
         pin = {}
@@ -575,14 +703,14 @@ class FactoryPlannerService:
             )
         environment = self.environment()
         if not environment['tlc']:
-            raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + environment['reason'])
+            raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + sanitize(environment['reason'])[:300])
         cc_root = payload.get('cc_root') if isinstance(payload, dict) else None
         if cc_root is not None:
             if not isinstance(cc_root, str) or not cc_root.strip():
                 raise HTTPException(400, 'cc_root must be a non-empty directory path string')
             cc_root_path = Path(cc_root).expanduser().resolve()
             if not cc_root_path.is_dir():
-                raise HTTPException(422, f'cc_root directory not found: {cc_root}')
+                raise HTTPException(422, sanitize(f'cc_root directory not found: {cc_root}')[:300])
             cc_root = str(cc_root_path)
         ai_planner.PlanningRun.load(directory).update(state='pending', error=None)
 
@@ -624,7 +752,7 @@ def attach_planner_routes(app: FastAPI, *, service=None):
 
     @app.post(PREFIX + '/codex/login')
     async def codex_login(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Codex login')
         payload = {}
         try:
             raw = await request.body()
@@ -671,7 +799,7 @@ def attach_planner_routes(app: FastAPI, *, service=None):
 
     @app.post(PREFIX + '/codex/cancel')
     async def codex_cancel(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Codex login cancel')
         payload = await read_json_body(request)
         if not isinstance(payload, dict):
             raise HTTPException(400, 'Expected a JSON object')
@@ -686,7 +814,7 @@ def attach_planner_routes(app: FastAPI, *, service=None):
 
     @app.post(PREFIX + '/codex/logout')
     async def codex_logout(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Codex logout')
         from jiuwenswarm.server.runtime.codex_subscription.service import get_service
         from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
         try:
@@ -711,7 +839,7 @@ def attach_planner_routes(app: FastAPI, *, service=None):
 
     @app.post(PREFIX + '/ablation/run', status_code=202)
     async def ablation_run(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Ablation benchmark launch')
         return service.start_ablation()
 
     @app.get(PREFIX + '/runs')
@@ -770,13 +898,13 @@ def attach_planner_routes(app: FastAPI, *, service=None):
 
     @app.post(PREFIX + '/runs', status_code=202)
     async def start(request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Planner run launch')
         payload = await read_json_body(request)
         return service.start(payload)  # on the event loop: the run is an asyncio task
 
     @app.post(PREFIX + '/runs/{plan_id}/resume', status_code=202)
     async def resume(plan_id: str, request: Request):
-        check_origin(request)
+        require_operator_auth(request, action='Planner run resume')
         raw = await request.body()
         if len(raw) > MAX_BODY:
             raise HTTPException(413, 'Request body is too large')

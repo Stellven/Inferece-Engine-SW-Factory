@@ -29,7 +29,7 @@ ONTO_ROOT = compiler.ontology_root()
 EXAMPLES = ONTO_ROOT / 'compiler' / 'examples'
 PRELOAD = EXAMPLES / 'muse-nvfp4-preload'
 RUNS = '/api/factory/intent/runs'
-ORIGIN = {'Origin': 'http://testserver'}
+ORIGIN = {'Origin': 'http://127.0.0.1'}
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +69,7 @@ def _make_client(
     )
     app = FastAPI()
     attach_intent_routes(app, svc)
-    return TestClient(app), svc
+    return TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)), svc
 
 
 def _install_fake_openjiuwen(monkeypatch: pytest.MonkeyPatch, model_cls: type) -> None:

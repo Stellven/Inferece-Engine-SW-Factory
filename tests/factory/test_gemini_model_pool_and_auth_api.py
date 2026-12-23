@@ -332,7 +332,7 @@ print(json.dumps({'response': 'OK', 'stats': {'tools': {'totalCalls': 0}, 'model
     app = FastAPI()
     svc = FactoryCockpitService(model_pool=pool)
     attach_cockpit_routes(app, service=svc)
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     # 1) Initial GET shows both providers
     r0 = client.get('/api/factory/cockpit/model-providers')
@@ -385,7 +385,7 @@ def test_cockpit_tailnet_read_only_allows_get_and_blocks_provider_writes(tmp_pat
 
     monkeypatch.setenv('FACTORY_MODEL_POOL_ROOT', str(tmp_path / 'pool'))
     app = create_cockpit_app(dist_dir=tmp_path, read_only=True)
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     r_get = client.get('/api/factory/cockpit/model-providers')
     assert r_get.status_code == 200

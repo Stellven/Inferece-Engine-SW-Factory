@@ -492,7 +492,7 @@ def test_planner_http_start_with_intent_provenance_resume_preserves_status_and_h
     app = FastAPI()
     svc = factory_planner_http.FactoryPlannerService(tmp_path, ablation_dir=tmp_path / 'no_ablation')
     factory_planner_http.attach_planner_routes(app, service=svc)
-    api = TestClient(app)
+    api = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     # 1. Non-string requirements_id / nonexistent cc_root rejected cleanly
     assert api.post('/api/factory/planner/runs', json={'requirements_id': 123}).status_code == 400

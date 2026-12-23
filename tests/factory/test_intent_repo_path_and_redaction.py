@@ -245,7 +245,7 @@ def test_http_start_rejects_invalid_and_padded_repo_without_creating_run(tmp_pat
     root = tmp_path / 'intent-runs'
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=root, ontology_dir=ONTO))
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         resp = client.post(
             '/api/factory/intent/runs',
             json={'text': 'Improve inference speed.', 'target': MIMO_TARGET, 'repo': bad_repo},
@@ -262,7 +262,7 @@ def test_http_start_treats_blank_repo_as_omitted_and_rejects_input_json_whitespa
     root = tmp_path / 'intent-runs'
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=root, ontology_dir=ONTO))
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         r_bad = client.post('/api/factory/intent/runs', json={'input_json': 'not-an-object'}, headers=ORIGIN)
         assert r_bad.status_code == 400
         # Blank top-level repo strings are treated as omitted (fail only on missing text/preset/input)
@@ -526,7 +526,7 @@ def test_malformed_input_json_cli_and_http_400(tmp_path: Path):
     root = tmp_path / 'http-runs'
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=root, ontology_dir=ONTO))
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         resp = client.post('/api/factory/intent/runs', json={'input_json': sample}, headers=ORIGIN)
         assert resp.status_code == 400
     assert not root.exists() or list(root.iterdir()) == []
@@ -787,7 +787,7 @@ def test_spaced_roots_zero_tail_leakage_across_disk_check_txt_and_all_http_endpo
         spaced_onto.resolve().as_posix(),
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         for route in ('/api/factory/intent/environment', '/api/factory/intent/presets'):
             resp = client.get(route)
             assert resp.status_code == 200, resp.text
@@ -879,7 +879,7 @@ def test_go_compile_uncaught_exception_scrubs_spaced_task_and_code_dir(
     monkeypatch.setattr(compiler, 'compile_intent', boom)
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root=root, ontology_dir=ONTO))
-    with TestClient(app) as client:
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         resp = client.post(
             '/api/factory/intent/runs',
             json={'task_dir': str(task_dir), 'code_dir': str(code_dir)},

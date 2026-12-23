@@ -393,8 +393,8 @@ def test_http_e2e_unified_software_factory_pipeline(tmp_path: Path):
     scheduler_svc.scheduler_runner = stand_in_scheduler  # one scheduler agent turn without a model
     attach_scheduler_routes(app, scheduler_svc)
 
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         # 1A. Stage 1 — Ontology example (`muse-nvfp4-preload`: 16-check check_core.py + sheet_core.py)
         env_r = client.get('/api/factory/intent/environment')
         assert env_r.status_code == 200
@@ -1206,8 +1206,8 @@ def test_e2e_all_four_official_tasks_intent_to_planner_to_live_scheduler_final_o
     scheduler_svc.controller_facade = stub
     attach_scheduler_routes(app, scheduler_svc)
 
-    origin = {'Origin': 'http://testserver'}
-    with TestClient(app) as client:
+    origin = {'Origin': 'http://127.0.0.1'}
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         # Preflight check on Stage 3 environment endpoint
         sched_env = client.get('/api/factory/scheduler/environment')
         assert sched_env.status_code == 200

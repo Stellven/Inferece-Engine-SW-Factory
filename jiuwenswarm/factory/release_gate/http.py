@@ -73,6 +73,8 @@ def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir):
                     raise GateError('failed', 'release_route_forbidden')
             except GateError as exc:
                 return JSONResponse(_typed(exc), status_code=403)
+            # Propagate operator auth only after release credential, route scope, and ownership checks pass.
+            request.state.cockpit_operator_authenticated = True
         elif path.startswith('/api/') and not release_read_path(path, sha):
             return JSONResponse({'state': 'failed', 'reason': 'release_route_forbidden'}, status_code=403)
         response = await call_next(request)

@@ -55,7 +55,7 @@ GRANITE_PROMPT = (
 GRANITE_TARGET = "spec/granite-4.0-h-tiny-on-bluezone-sm89/target"
 MUSE_TARGET = "spec/muse-spark-open-on-dgx-spark/target"
 STOCK_REV = "9048bad8d6e3a0f9f1726e238e451181c7e02613"
-ORIGIN = {"Origin": "http://testserver"}
+ORIGIN = {"Origin": "http://127.0.0.1"}
 PREFIX = "/api/factory/intent"
 
 _CLI_ENV = {
@@ -93,7 +93,7 @@ def _client(tmp_path: Path, invoke=None) -> TestClient:
         app,
         FactoryIntentService(tmp_path, ontology_dir=ONTO_ROOT, invoke=invoke),
     )
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
 
 @pytest.fixture(autouse=True)

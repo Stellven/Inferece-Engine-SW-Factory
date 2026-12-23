@@ -299,7 +299,7 @@ def test_http_submitted_by_headers_and_list_campaigns_fields(tmp_path: Path, mon
     svc.aggregator.continuous = ctrl
     app = FastAPI()
     attach_cockpit_routes(app, service=svc)
-    client = TestClient(app)
+    client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
     # 1. Tailscale-User-Login header populates submitted_by
     r1 = client.post(

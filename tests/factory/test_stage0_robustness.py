@@ -42,7 +42,7 @@ def _reset_catalog_cache_after_module():
     with so_catalog._CATALOG_CACHE_LOCK:
         so_catalog._CATALOG_CACHE.clear()
 
-ORIGIN = {"Origin": "http://testserver"}
+ORIGIN = {"Origin": "http://127.0.0.1"}
 PREFIX = "/api/factory/intent"
 MIMO_EN = "Improve MiMo-V2.6-Flash-MOPD MXFP4 inference on one DGX Spark"
 MIMO_ZH = "我想在 DGX Spark 上跑 MiMo-V2.6-Flash-MOPD MXFP4 推理。"
@@ -72,7 +72,7 @@ def _client(root: Path) -> tuple[TestClient, FactoryIntentService]:
     app = FastAPI()
     svc = FactoryIntentService(root, ontology_dir=ONTO_ROOT)
     attach_intent_routes(app, svc)
-    return TestClient(app), svc
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)), svc
 
 
 def _collect_strings(obj: Any) -> list[str]:
@@ -471,7 +471,7 @@ def test_post_runs_offloads_staging_and_cleans_up(tmp_path: Path, monkeypatch: p
         raise RuntimeError("disk I/O boom")
 
     monkeypatch.setattr(http_mod, "_write_uploads", fail_write_uploads)
-    client = TestClient(FastAPI())
+    client = TestClient(FastAPI(), base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
     attach_intent_routes(client.app, svc)  # type: ignore[arg-type]
     with client:
         r_err = client.post(f"{PREFIX}/runs", json={"text": "fail me"}, headers=ORIGIN)
@@ -505,7 +505,7 @@ def test_post_runs_offloads_staging_and_cleans_up(tmp_path: Path, monkeypatch: p
 
     monkeypatch.setattr(svc, "_prepare_start", spy_prep)
     monkeypatch.setattr(svc, "_launch_start", stub_launch)
-    with TestClient(route_app) as route_client:
+    with TestClient(route_app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as route_client:
         r_ok = route_client.post(f"{PREFIX}/runs", json={"text": "ok run"}, headers=ORIGIN)
         assert r_ok.status_code == 202, r_ok.text
         assert r_ok.json()["id"] == launched_ids[0]

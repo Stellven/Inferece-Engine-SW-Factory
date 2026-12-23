@@ -42,7 +42,11 @@ from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
-from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService
+from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
+    FactoryPlannerService,
+    is_loopback_host,
+    require_operator_auth,
+)
 from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import FactorySchedulerService
 
 _HOP_BY_HOP_HEADERS = {
@@ -146,6 +150,7 @@ def _collect_extra_store_dirs(
 
 def create_cockpit_app(
     *,
+    host: str = '127.0.0.1',
     dist_dir: Path | None = None,
     studio_socket: Path | None = None,
     studio_url: str | None = None,
@@ -179,6 +184,14 @@ def create_cockpit_app(
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
+    bind_is_loopback = is_loopback_host(host)
+    has_operator_auth = bool(expected_auth is not None or session_operator or release_gate)
+    if not read_only and not bind_is_loopback and not has_operator_auth:
+        raise ValueError(
+            f'Refusing writable Cockpit server on non-loopback host {host!r} without operator authentication '
+            '(configure COCKPIT_OPERATOR_TOKEN_FILE / COCKPIT_OPERATOR_TOKEN, enable session_operator, '
+            'or run with --read-only).'
+        )
     thin_remote_proxy = bool(remote_cockpit_proxy and studio)
     wave_executor = None if (read_only or thin_remote_proxy) else WaveExecutor()
 
@@ -206,6 +219,9 @@ def create_cockpit_app(
                 wave_executor.close()
 
     app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit', lifespan=lifespan)
+    app.state.cockpit_bind_host = host
+    app.state.cockpit_non_loopback = not bind_is_loopback
+    app.state.cockpit_auth_required = bool((not bind_is_loopback) or has_operator_auth)
 
     if read_only:
         @app.middleware('http')
@@ -295,6 +311,8 @@ def create_cockpit_app(
 
     @app.api_route('/api/factory/{subpath:path}', methods=proxy_methods)
     async def proxy_factory_read(subpath: str, request: Request) -> Response:
+        if request.method.upper() not in {'GET', 'HEAD', 'OPTIONS'}:
+            require_operator_auth(request, action='Proxied factory mutation')
         path = request.scope.get('raw_path') or request.url.path.encode()
         if _UNSAFE_STUDIO_PATH.search(path):
             raise HTTPException(400, 'Invalid Studio request path')
@@ -431,8 +449,6 @@ def _parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    import uvicorn
-
     args = _parse_args()
     if args.release_gate:
         from jiuwenswarm.factory.release_gate.contract import RELEASE_PORT
@@ -440,17 +456,23 @@ def main() -> None:
         if (args.host, args.port) != ('127.0.0.1', RELEASE_PORT):
             raise SystemExit(f'Release Cockpit requires loopback 127.0.0.1:{RELEASE_PORT}')
     extra_store_list = [Path(p) for p in args.extra_stores.split(os.pathsep) if p.strip()] if args.extra_stores else []
-    app = create_cockpit_app(
-        dist_dir=Path(args.dist) if args.dist else None,
-        studio_socket=Path(args.studio_socket) if args.studio_socket else None,
-        studio_url=args.studio_url or None,
-        lab_url=args.lab_url or None,
-        rsi_url=args.rsi_url or None,
-        rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
-        extra_stores=extra_store_list,
-        read_only=not args.allow_writes,
-        release_gate=args.release_gate,
-    )
+    try:
+        app = create_cockpit_app(
+            host=args.host,
+            dist_dir=Path(args.dist) if args.dist else None,
+            studio_socket=Path(args.studio_socket) if args.studio_socket else None,
+            studio_url=args.studio_url or None,
+            lab_url=args.lab_url or None,
+            rsi_url=args.rsi_url or None,
+            rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
+            extra_stores=extra_store_list,
+            read_only=not args.allow_writes,
+            release_gate=args.release_gate,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    import uvicorn
+
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)
 
 

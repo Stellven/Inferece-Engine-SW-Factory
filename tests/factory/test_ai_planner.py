@@ -956,7 +956,7 @@ def test_http_awaiting_cc_and_resume_endpoint(tmp_path, monkeypatch):
 
     app = FastAPI()
     attach_planner_routes(app, service=FactoryPlannerService(runs_root, invoke=fake_inv))
-    api = TestClient(app)
+    api = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     detail1 = api.get(f'/api/factory/planner/runs/{plan_id}').json()
     assert detail1['status']['state'] == 'awaiting_cc'
     assert detail1['cc_request']['schema'] == 'factory.cc-request/1'
@@ -987,7 +987,7 @@ def test_planner_http_boundaries(tmp_path, monkeypatch):
     from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService, attach_planner_routes
     app = FastAPI()
     attach_planner_routes(app, service=FactoryPlannerService(tmp_path / 'runs'))
-    api = TestClient(app)
+    api = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
     listing = api.get('/api/factory/planner/requirements').json()
     assert [r['id'] for r in listing['requirements']] == [
         '6-compose-ttft-features',

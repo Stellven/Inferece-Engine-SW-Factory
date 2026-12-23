@@ -214,7 +214,7 @@ def test_cockpit_cc_factory_http_routes_read_only_and_operator_gated(tmp_path: P
         rsi_ops_dir=tmp_path / 'rsi',
         read_only=True,
     )
-    with TestClient(ro_app) as client:
+    with TestClient(ro_app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         cat_resp = client.get('/api/factory/cockpit/cc-factory/catalog')
         assert cat_resp.status_code == 200
         assert cat_resp.json()['summary']['total_count'] >= 10
@@ -231,7 +231,7 @@ def test_cockpit_cc_factory_http_routes_read_only_and_operator_gated(tmp_path: P
         rsi_ops_dir=tmp_path / 'rsi',
         read_only=False,
     )
-    with TestClient(rw_app) as client:
+    with TestClient(rw_app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000)) as client:
         unauth = client.post('/api/factory/cockpit/cc-factory/ingest', json=recipe)
         assert unauth.status_code == 401
         ok = client.post(

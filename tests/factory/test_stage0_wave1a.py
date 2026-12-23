@@ -41,7 +41,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import (
     attach_intent_routes,
 )
 
-ORIGIN = {"Origin": "http://testserver"}
+ORIGIN = {"Origin": "http://127.0.0.1"}
 PREFIX = "/api/factory/intent"
 
 CASE0_ZH = "我什么都不懂，连模型编号和权重都不清楚，就想用 mimo 在我们的测试框架下做推理 improve。"
@@ -65,7 +65,7 @@ def _client(tmp_path: Path, invoke=None, advisor_invoke=None, llm_extractor=None
             llm_extractor=llm_extractor,
         ),
     )
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
 
 def _run_compiler(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:

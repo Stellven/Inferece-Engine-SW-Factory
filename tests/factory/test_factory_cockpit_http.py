@@ -498,7 +498,7 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
                 operator_token_file=token_file,
             ),
         )
-        client = TestClient(app)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
         # 1. Unified snapshot
         snap_resp = client.get('/api/factory/cockpit/snapshot')
@@ -777,7 +777,7 @@ def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
             lab_adapter=LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'missing'),
             rsi_adapter=RsiBridgeAdapter(cockpit_url=rsi_server.url, operator_token=rsi_token),
         )
-        client = TestClient(app)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
         slots_resp = client.get('/api/factory/cockpit/slots')
         assert slots_resp.status_code == 200
@@ -1262,8 +1262,8 @@ def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp
         # Proxy approve reply via FastAPI route with valid Origin
         app = FastAPI()
         attach_cockpit_routes(app, rsi_adapter=adapter)
-        client = TestClient(app)
-        ok_origin = {'Origin': 'http://testserver'}
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+        ok_origin = {'Origin': 'http://127.0.0.1'}
         resp = client.post(
             '/api/factory/cockpit/rsi/orchestration',
             json={
@@ -1285,7 +1285,7 @@ def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp
         # Missing operator token returns 403 without reaching upstream
         no_tok_app = FastAPI()
         attach_cockpit_routes(no_tok_app, rsi_adapter=RsiBridgeAdapter(cockpit_url=srv.url, operator_token=''))
-        no_tok_client = TestClient(no_tok_app)
+        no_tok_client = TestClient(no_tok_app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
         resp_403 = no_tok_client.post(
             '/api/factory/cockpit/rsi/orchestration',
             json={'action': 'start', 'expected': None, 'mode': 'Manual', 'modeVersion': 'mv-1', 'tokens': 50000, 'days': 7},
@@ -1670,8 +1670,8 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         )
         service.factory_adapter = _MultiDeliveryFactoryStub()
         service.aggregator.factory_adapter = service.factory_adapter
-        client = TestClient(app)
-        ok_origin = {'Origin': 'http://testserver'}
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+        ok_origin = {'Origin': 'http://127.0.0.1'}
 
         # Confirm default slot registry statuses: Slots 1/2/3/6 LIVE; Slots 4/5 untouched
         slots_resp = client.get('/api/factory/cockpit/slots').json()
@@ -1899,7 +1899,7 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     gw_url = f'http://127.0.0.1:{srv.server_address[1]}'
-    ok_origin = {'Origin': 'http://testserver'}
+    ok_origin = {'Origin': 'http://127.0.0.1'}
 
     try:
         app = FastAPI()
@@ -1909,7 +1909,7 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
             rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
             slot_registry=default_slot_registry(),
         )
-        client = TestClient(app)
+        client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
         st = client.post('/api/factory/cockpit/slots/lab.autonomous_daemon/invoke', json={'action': 'status'}, headers=ok_origin)
         assert st.status_code == 200
@@ -1942,7 +1942,7 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
             rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
             slot_registry=default_slot_registry(),
         )
-        off_client = TestClient(off_app)
+        off_client = TestClient(off_app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
         off_res = off_client.post(
             '/api/factory/cockpit/slots/lab.autonomous_daemon/invoke',
             json={'action': 'submit_experiment', 'experiment': {'wait': False}},

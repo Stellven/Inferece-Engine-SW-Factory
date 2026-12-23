@@ -18,7 +18,7 @@ EXAMPLES = compiler.ontology_root() / 'compiler' / 'examples'
 DEMO = EXAMPLES / 'muse-nvfp4-task-input-demo'
 PRELOAD = EXAMPLES / 'muse-nvfp4-preload'
 RUNS = '/api/factory/intent/runs'
-ORIGIN = {'Origin': 'http://testserver'}
+ORIGIN = {'Origin': 'http://127.0.0.1'}
 QUOTE = 'Keep the startup cache entries evictable.'
 LONG_DOC = '# Policy\n' + (QUOTE + '\n') * 650
 
@@ -30,7 +30,7 @@ def load(path):
 def client_for(root, invoke=None):
     app = FastAPI()
     attach_intent_routes(app, FactoryIntentService(root, invoke=invoke))
-    return TestClient(app)
+    return TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
 
 
 def test_ground_all_cli_resource_specs(tmp_path):

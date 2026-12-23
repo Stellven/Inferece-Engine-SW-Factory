@@ -2218,10 +2218,10 @@ print(json.dumps({{'event': 'result', 'result': {{
         # Turns 2..6 (~60 KB delta each -> ~360 KB cumulative >> 192 KiB cliff!)
         expected_usage = {
             2: {'input_tokens': 64000, 'output_tokens': 18, 'cached_input_tokens': 38000, 'thinking_tokens': 16, 'total_tokens': 64018},
-            3: {'input_tokens': 90000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 90011},
-            4: {'input_tokens': 115000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 115011},
-            5: {'input_tokens': 141000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 141011},
-            6: {'input_tokens': 143000, 'output_tokens': 11, 'thinking_tokens': 11, 'total_tokens': 143011},
+            3: {'input_tokens': 90000, 'output_tokens': 11, 'cached_input_tokens': 64000, 'thinking_tokens': 9, 'total_tokens': 90011},
+            4: {'input_tokens': 115000, 'output_tokens': 11, 'cached_input_tokens': 90000, 'thinking_tokens': 9, 'total_tokens': 115011},
+            5: {'input_tokens': 141000, 'output_tokens': 11, 'cached_input_tokens': 115000, 'thinking_tokens': 9, 'total_tokens': 141011},
+            6: {'input_tokens': 143000, 'output_tokens': 11, 'cached_input_tokens': 141000, 'thinking_tokens': 11, 'total_tokens': 143011},
         }
         for t in range(2, 7):
             cid = f'call_opt4_{t}'
@@ -2520,4 +2520,146 @@ print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'sl-1', 'nu
         assert r410.status_code == 410
     finally:
         relay_sl.stop()
+
+
+def test_opt4_delta_usage_subtracts_cumulative_uncached_and_cached_and_sweeps_orphan_homes(tmp_path: Path):
+    # 1) Cache-miss cumulative input_tokens (matches live task-176: 35117 -> 81135 -> 138019 -> 195189 with cache=0).
+    calls_log = tmp_path / 'u_miss.jsonl'
+    fake_u = _make_fake_agy(
+        tmp_path,
+        f"""
+import hashlib, json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+home = os.environ.get('USERPROFILE', '')
+state_file = Path(home) / 'turn.txt'
+turn_n = (int(state_file.read_text()) if state_file.exists() else 0) + 1
+state_file.write_text(str(turn_n))
+conv = 'u-' + hashlib.sha256(home.encode('utf-8')).hexdigest()[:10]
+for i, a in enumerate(sys.argv[1:]):
+    if a == '--conversation' and i + 1 < len(sys.argv[1:]):
+        conv = sys.argv[1:][i + 1]
+with Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:
+    fh.write(json.dumps({{'home': home, 'turn_n': turn_n}}) + '\\n')
+seq = {{
+    1: (35117, 52, 46, 0),
+    2: (81135, 97, 85, 0),
+    3: (138019, 114, 96, 0),
+    4: (195189, 131, 107, 0),
+    # Simulated non-cumulative drop (raw < prev) must NOT go negative or raise.
+    5: (40000, 20, 10, 0),
+}}
+inp, out_t, think_t, cache_t = seq[turn_n]
+print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-medium'}}}}))
+print(json.dumps({{'event': 'result', 'result': {{
+    'conversation_id': conv,
+    'num_turns': turn_n,
+    'status': 'SUCCESS',
+    'response': f'ok-{{turn_n}}',
+    'usage': {{
+        'input_tokens': inp,
+        'output_tokens': out_t,
+        'thinking_tokens': think_t,
+        'cache_read_tokens': cache_t,
+        'total_tokens': inp + out_t,
+    }},
+}}}}))
+""",
+        name='fake_agy_umiss',
+    )
+    relay1 = _start_relay(tmp_path, fake_u)
+    orphan_home = ''
+    try:
+        sys_txt = 'Usage probe sys.'
+        t_obj = {'tools': [], 'tool_choice': 'none', 'parallel_tool_calls': False}
+        msgs: list[dict[str, Any]] = []
+        got_usages: list[dict[str, int]] = []
+        for idx in range(1, 6):
+            msgs.append({'role': 'user', 'content': f'turn {idx}'})
+            resp = httpx.post(
+                f'{relay1.base_url}/v1/invoke',
+                headers=relay1.headers(),
+                json={
+                    'model': 'gemini-helium-medium',
+                    'system': sys_txt,
+                    'prompt': '',
+                    'timeout_s': 15.0,
+                    'session': _make_session_payload(system=sys_txt, tools_obj=t_obj, messages=msgs, model='gemini-helium-medium'),
+                },
+                timeout=20.0,
+                trust_env=False,
+            )
+            assert resp.status_code == 200, resp.text
+            got_usages.append(resp.json()['usage'])
+            msgs.append({'role': 'assistant', 'content': f'ok-{idx}'})
+
+        assert got_usages == [
+            {'input_tokens': 35117, 'output_tokens': 52, 'cached_input_tokens': 0, 'thinking_tokens': 46, 'total_tokens': 35169},
+            {'input_tokens': 46018, 'output_tokens': 45, 'cached_input_tokens': 0, 'thinking_tokens': 39, 'total_tokens': 46063},
+            {'input_tokens': 56884, 'output_tokens': 17, 'cached_input_tokens': 0, 'thinking_tokens': 11, 'total_tokens': 56901},
+            {'input_tokens': 57170, 'output_tokens': 17, 'cached_input_tokens': 0, 'thinking_tokens': 11, 'total_tokens': 57187},
+            {'input_tokens': 40000, 'output_tokens': 20, 'cached_input_tokens': 0, 'thinking_tokens': 10, 'total_tokens': 40020},
+        ]
+        orphan_home = json.loads(calls_log.read_text(encoding='utf-8').splitlines()[0])['home']
+        assert Path(orphan_home).is_dir()
+        # Owner marker records the live relay1 PID (not zero/empty).
+        owner_file = Path(orphan_home) / '.agy-relay-owner.json'
+        assert owner_file.is_file(), 'delta home dir must carry owner PID marker for safe crash cleanup'
+        owner = json.loads(owner_file.read_text(encoding='utf-8'))
+        # Note: Windows .venv python.exe is a stub launcher whose child is the real relay PID.
+        assert type(owner['pid']) is int and owner['pid'] > 0
+        assert _is_pid_alive(owner['pid'])
+    finally:
+        # Force-kill relay1 tree without graceful shutdown (simulates taskkill /T /F).
+        if relay1.proc.poll() is None:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(relay1.proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                relay1.proc.kill()
+            relay1.proc.wait(timeout=5)
+        dl_owner = time.monotonic() + 3.0
+        while time.monotonic() < dl_owner and _is_pid_alive(owner['pid']):
+            time.sleep(0.05)
+
+    assert not _is_pid_alive(owner['pid'])
+    assert Path(orphan_home).is_dir(), 'expected orphan dir left behind after hard kill'
+
+    # Sentinel dirs in a controlled temp root: live PID & markerless dirs MUST survive sweep.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('agy_relay_sweep_test', RELAY_SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['agy_relay_sweep_test'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop('agy_relay_sweep_test', None)
+    dead_proc = subprocess.Popen([sys.executable, '-c', 'pass'])
+    dead_proc.wait(timeout=5)
+    sweep_root = tmp_path / 'sweep_root'
+    sweep_root.mkdir()
+    d_dead = sweep_root / 'agy-delta-home-dead0001'
+    d_live = sweep_root / 'agy-delta-home-live0001'
+    d_nomark = sweep_root / 'agy-delta-home-nomark01'
+    for d in (d_dead, d_live, d_nomark):
+        d.mkdir()
+    (d_dead / '.agy-relay-owner.json').write_text(json.dumps({'pid': dead_proc.pid}), encoding='utf-8')
+    (d_live / '.agy-relay-owner.json').write_text(json.dumps({'pid': os.getpid()}), encoding='utf-8')
+    removed = mod.sweep_stale_delta_homes(str(sweep_root))
+    assert removed == 1
+    assert not d_dead.exists()
+    assert d_live.exists()
+    assert d_nomark.exists()
+
+    # Real startup boundary: starting relay2 automatically sweeps relay1's dead orphan dir.
+    relay2 = _start_relay(tmp_path, fake_u)
+    try:
+        assert not Path(orphan_home).exists(), 'relay2 startup sweep must remove dead relay1 orphan dir'
+    finally:
+        relay2.stop()
 

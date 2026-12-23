@@ -52,13 +52,14 @@ def test_native_window_compacts_old_parallel_results_without_extra_model_calls(r
             self[:] = messages
 
     messages = [ToolMessage(name='cc_call', tool_call_id=str(i), content=str(i) + 'x' * 8000)
-                for i in range(12)]
-    history = History(messages[:9])
-    _, batch = asyncio.run(window.on_add_messages(history, messages[9:]))
+                for i in range(24)]
+    history = History(messages[:16])
+    _, batch = asyncio.run(window.on_add_messages(history, messages[16:]))
     visible = history + batch
     assert [m.tool_call_id for m in visible] == [m.tool_call_id for m in messages]
-    assert visible[-6:] == messages[-6:]
-    assert all(len(m.content) < 1000 for m in visible[:-6])
+    assert config.keep_last_k >= 16
+    assert visible[-config.keep_last_k:] == messages[-config.keep_last_k:]
+    assert all(len(m.content) < 1000 for m in visible[:-config.keep_last_k])
     assert len(messages[0].content) == 8001
 
 

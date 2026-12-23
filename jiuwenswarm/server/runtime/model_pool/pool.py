@@ -33,10 +33,19 @@ from jiuwenswarm.server.runtime.gemini_subscription import (
     validate_model_id,
     write_private_file_atomic,
 )
+from .agy_tunnel import (
+    AGY_MODEL_IDS,
+    AgyErrorCode,
+    AgyTunnelConfig,
+    AgyTunnelError,
+    AgyTunnelService,
+    is_agy_model,
+)
 
 CODEX_AUTH_HOSTS: frozenset[str] = frozenset({'auth.openai.com', 'auth0.openai.com', 'auth.chatgpt.com'})
 ALLOWED_OAUTH_HOSTS: frozenset[str] = CODEX_AUTH_HOSTS | GEMINI_AUTH_HOSTS
 SUPPORTED_PROVIDERS: tuple[str, ...] = ('codex', 'gemini')
+ALL_SUPPORTED_PROVIDERS: tuple[str, ...] = ('codex', 'gemini', 'agy')
 DEFAULT_CODEX_MODELS: tuple[str, ...] = ('gpt-6.2-sol', 'gpt-5.4', 'gpt-5.3-codex')
 
 DEFAULT_ROUTING: dict[str, Any] = {
@@ -114,28 +123,33 @@ def _probe_codex_version(binary: str | None) -> str | None:
         return None
 
 
-def infer_provider_for_model(model: str, *, default_provider: str = 'codex') -> str:
+def infer_provider_for_model(model: str, *, default_provider: str = 'codex', agy_enabled: bool = False) -> str:
     """Route a requested model ID to its owning CLI provider."""
     low = (model or '').strip().lower()
     if not low or low in {'pool/auto', 'auto'}:
-        return default_provider if default_provider in SUPPORTED_PROVIDERS else 'codex'
+        return default_provider if default_provider in ALL_SUPPORTED_PROVIDERS else 'codex'
+    if low.startswith('agy/'):
+        return 'agy'
+    if agy_enabled and low in AGY_MODEL_IDS:
+        return 'agy'
     if low.startswith(('gemini/', 'gemini-', 'models/gemini', 'auto-gemini')):
         return 'gemini'
     if low.startswith('codex/'):
         return 'codex'
     if low.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex')):
         return 'codex'
-    return default_provider if default_provider in SUPPORTED_PROVIDERS else 'codex'
+    return default_provider if default_provider in ALL_SUPPORTED_PROVIDERS else 'codex'
 
 
 def is_known_pool_model(model: str) -> bool:
-    """Return True only when ``model`` belongs to the Codex/Gemini CLI model pool."""
+    """Return True only when ``model`` belongs to the Codex/Gemini/Agy model pool."""
     low = (model or '').strip().lower()
     if not low:
         return False
     if low in {'pool/auto', 'auto'}:
         return True
     return low.startswith((
+        'agy/',
         'gemini/',
         'gemini-',
         'models/gemini',
@@ -149,16 +163,55 @@ def is_known_pool_model(model: str) -> bool:
     ))
 
 
+def _validate_routing_consistency(
+    default_provider: str,
+    default_model: str,
+    *,
+    agy_enabled: bool,
+) -> str:
+    """Reject contradictory ``default_provider`` vs explicit/family-owned ``default_model`` before prefix stripping."""
+    prov = (default_provider or '').strip().lower()
+    if prov not in ALL_SUPPORTED_PROVIDERS:
+        raise ValueError(f'Unsupported default_provider {default_provider!r}; expected one of {ALL_SUPPORTED_PROVIDERS}.')
+    raw_model = (default_model or '').strip()
+    if not raw_model:
+        raise ValueError('default_model must be a non-empty model identifier.')
+    low = raw_model.lower()
+    if low.startswith('agy/'):
+        inferred = 'agy'
+    elif low.startswith(('gemini/', 'models/gemini', 'auto-gemini')):
+        inferred = 'gemini'
+    elif low.startswith('codex/'):
+        inferred = 'codex'
+    elif low in AGY_MODEL_IDS and (agy_enabled or prov == 'agy'):
+        inferred = 'agy'
+    else:
+        inferred = infer_provider_for_model(raw_model, default_provider=prov, agy_enabled=agy_enabled)
+    if inferred != prov:
+        raise ValueError(
+            f'Contradictory routing configuration: default_provider={prov!r} conflicts with default_model={raw_model!r} (provider {inferred!r}).'
+        )
+    return inferred
+
+
 def strip_provider_prefix(model: str) -> str:
     raw = (model or '').strip()
-    for prefix in ('gemini/', 'codex/', 'models/'):
+    for prefix in ('agy/', 'gemini/', 'codex/', 'models/'):
         if raw.lower().startswith(prefix):
             return raw[len(prefix):]
     return raw
 
 
+def _build_env_agy_service() -> AgyTunnelService | None:
+    relay_url = (os.environ.get('FACTORY_AGY_RELAY_URL') or '').strip()
+    token_file = (os.environ.get('FACTORY_AGY_RELAY_TOKEN_FILE') or '').strip()
+    if not relay_url or not token_file:
+        return None
+    return AgyTunnelService(AgyTunnelConfig(base_url=relay_url, token_file=Path(token_file).expanduser()))
+
+
 class ModelPoolService:
-    """Coordinates Codex CLI and Gemini CLI providers, routing config, and governed turns."""
+    """Coordinates Codex CLI, Gemini CLI, and optional local Agy relay providers."""
 
     def __init__(
         self,
@@ -166,6 +219,7 @@ class ModelPoolService:
         *,
         codex_service: Any = None,
         gemini_service: GeminiSubscriptionService | None = None,
+        agy_service: AgyTunnelService | None = None,
         codex_profile_dir: Path | None = None,
         gemini_profile_dir: Path | None = None,
         bridge_health_url: str | None = None,
@@ -176,13 +230,15 @@ class ModelPoolService:
         self.gemini_profile_dir = (gemini_profile_dir or (self.root / 'gemini-profile')).resolve()
         self._codex_service = codex_service
         self._gemini_service = gemini_service or GeminiSubscriptionService(self.gemini_profile_dir)
+        self._agy_service = agy_service if agy_service is not None else _build_env_agy_service()
+        self._active_providers: tuple[str, ...] = ALL_SUPPORTED_PROVIDERS if self._agy_service is not None else SUPPORTED_PROVIDERS
         self._bridge_health_url = (
             bridge_health_url
             or self._derive_bridge_health_url()
         )
         self._codex_quota_status: str = 'unknown'
         self._codex_last_error: str | None = None
-        self._provider_cooldown_until: dict[str, float] = {'codex': 0.0, 'gemini': 0.0}
+        self._provider_cooldown_until: dict[str, float] = {'codex': 0.0, 'gemini': 0.0, 'agy': 0.0}
 
     @staticmethod
     def _quota_cooldown_s() -> float:
@@ -235,6 +291,13 @@ class ModelPoolService:
         data['gemini_models'] = list(self._gemini_service.models_list())
         data['gemini_models'] = [m['id'] for m in data['gemini_models']]
         data['codex_models'] = list(DEFAULT_CODEX_MODELS)
+        if self._agy_service is not None:
+            data['agy_models'] = [str(m['id']) for m in self._agy_service.models_list()]
+        env_pin = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
+        if env_pin:
+            if env_pin not in ALL_SUPPORTED_PROVIDERS:
+                raise ValueError(f'Unsupported FACTORY_PINNED_PROVIDER: {env_pin!r}')
+            data['pinned_provider'] = env_pin
         env_model = (
             os.environ.get('FACTORY_AGENT_MODEL')
             or os.environ.get('FACTORY_PLANNER_MODEL')
@@ -243,51 +306,76 @@ class ModelPoolService:
         ).strip()
         if env_model and is_known_pool_model(env_model):
             data['default_model'] = env_model
-            data['default_provider'] = infer_provider_for_model(env_model, default_provider='codex')
+            data['default_provider'] = infer_provider_for_model(
+                env_model,
+                default_provider='codex',
+                agy_enabled=(self._agy_service is not None),
+            )
             if data['default_provider'] == 'codex' and env_model not in data['codex_models']:
                 data['codex_models'].insert(0, env_model)
             elif data['default_provider'] == 'gemini' and env_model not in data['gemini_models']:
                 data['gemini_models'].insert(0, env_model)
+            elif data['default_provider'] == 'agy' and 'agy_models' in data and env_model not in data['agy_models']:
+                data['agy_models'].insert(0, env_model)
 
+        saved: dict[str, Any] | None = None
         if self.routing_path.is_file() and not self.routing_path.is_symlink():
             try:
-                saved = json.loads(self.routing_path.read_text(encoding='utf-8'))
+                loaded = json.loads(self.routing_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    saved = loaded
             except (OSError, ValueError):
                 saved = None
-            if isinstance(saved, dict):
-                if saved.get('default_provider') in SUPPORTED_PROVIDERS:
-                    data['default_provider'] = saved['default_provider']
-                raw_default = saved.get('default_model')
-                if isinstance(raw_default, str):
+        if isinstance(saved, dict):
+            if 'default_provider' in saved and saved.get('default_provider') is not None:
+                raw_prov = str(saved.get('default_provider') or '').strip().lower()
+                if raw_prov not in ALL_SUPPORTED_PROVIDERS:
+                    raise ValueError(f'Unsupported default_provider in routing.json: {raw_prov!r}')
+                data['default_provider'] = raw_prov
+            if 'pinned_provider' in saved and saved.get('pinned_provider') is not None:
+                raw_pin = str(saved.get('pinned_provider') or '').strip().lower()
+                if raw_pin:
+                    if raw_pin not in ALL_SUPPORTED_PROVIDERS:
+                        raise ValueError(f'Unsupported pinned_provider in routing.json: {raw_pin!r}')
+                    if env_pin and raw_pin != env_pin:
+                        raise ValueError('Conflicting pinned_provider between environment and routing.json')
+                    data['pinned_provider'] = raw_pin
+            raw_default = saved.get('default_model')
+            if isinstance(raw_default, str):
+                try:
+                    data['default_model'] = validate_model_id(raw_default)
+                except ValueError:
+                    pass
+            if isinstance(saved.get('failover_enabled'), bool):
+                data['failover_enabled'] = saved['failover_enabled']
+            if isinstance(saved.get('role_models'), dict):
+                valid_roles: dict[str, str] = {}
+                for k, v in saved['role_models'].items():
+                    if str(k) not in _ROLE_KEYS or not isinstance(v, str):
+                        continue
                     try:
-                        data['default_model'] = validate_model_id(raw_default)
+                        valid_roles[str(k)] = validate_model_id(v)
                     except ValueError:
-                        pass
-                if isinstance(saved.get('failover_enabled'), bool):
-                    data['failover_enabled'] = saved['failover_enabled']
-                if isinstance(saved.get('role_models'), dict):
-                    valid_roles: dict[str, str] = {}
-                    for k, v in saved['role_models'].items():
-                        if str(k) not in _ROLE_KEYS or not isinstance(v, str):
+                        continue
+                data['role_models'] = valid_roles
+            for key in ('gemini_models', 'codex_models', 'agy_models'):
+                raw_list = saved.get(key)
+                if isinstance(raw_list, list):
+                    cleaned: list[str] = []
+                    for x in raw_list:
+                        if not isinstance(x, str):
                             continue
                         try:
-                            valid_roles[str(k)] = validate_model_id(v)
+                            cleaned.append(validate_model_id(x))
                         except ValueError:
                             continue
-                    data['role_models'] = valid_roles
-                for key in ('gemini_models', 'codex_models'):
-                    raw_list = saved.get(key)
-                    if isinstance(raw_list, list):
-                        cleaned: list[str] = []
-                        for x in raw_list:
-                            if not isinstance(x, str):
-                                continue
-                            try:
-                                cleaned.append(validate_model_id(x))
-                            except ValueError:
-                                continue
-                        if cleaned:
-                            data[key] = list(dict.fromkeys(cleaned))
+                    if cleaned:
+                        data[key] = list(dict.fromkeys(cleaned))
+        _validate_routing_consistency(
+            data['default_provider'],
+            data['default_model'],
+            agy_enabled=(self._agy_service is not None),
+        )
         return data
 
     def save_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -296,9 +384,18 @@ class ModelPoolService:
             raise ValueError('Routing payload must be a JSON object.')
         if 'default_provider' in payload:
             prov = str(payload.get('default_provider') or '').strip().lower()
-            if prov not in SUPPORTED_PROVIDERS:
-                raise ValueError(f'Unsupported default_provider {prov!r}; expected one of {SUPPORTED_PROVIDERS}.')
+            if prov not in ALL_SUPPORTED_PROVIDERS:
+                raise ValueError(f'Unsupported default_provider {prov!r}; expected one of {ALL_SUPPORTED_PROVIDERS}.')
             current['default_provider'] = prov
+        if 'pinned_provider' in payload:
+            raw_pin = payload.get('pinned_provider')
+            if raw_pin is None or (isinstance(raw_pin, str) and not raw_pin.strip()):
+                current.pop('pinned_provider', None)
+            else:
+                pin = str(raw_pin).strip().lower()
+                if pin not in ALL_SUPPORTED_PROVIDERS:
+                    raise ValueError(f'Unsupported pinned_provider {pin!r}; expected one of {ALL_SUPPORTED_PROVIDERS}.')
+                current['pinned_provider'] = pin
         if 'default_model' in payload:
             raw_model = payload.get('default_model')
             if not isinstance(raw_model, str):
@@ -306,7 +403,11 @@ class ModelPoolService:
             model = validate_model_id(raw_model)
             current['default_model'] = model
             if 'default_provider' not in payload:
-                current['default_provider'] = infer_provider_for_model(model, default_provider=current['default_provider'])
+                current['default_provider'] = infer_provider_for_model(
+                    model,
+                    default_provider=current['default_provider'],
+                    agy_enabled=(self._agy_service is not None),
+                )
         if 'failover_enabled' in payload:
             current['failover_enabled'] = bool(payload.get('failover_enabled'))
         if 'role_models' in payload:
@@ -328,7 +429,7 @@ class ModelPoolService:
                     raise ValueError(f'Invalid model identifier for role {rkey}.') from exc
                 cleaned_roles[rkey] = mval
             current['role_models'] = cleaned_roles
-        for key in ('gemini_models', 'codex_models'):
+        for key in ('gemini_models', 'codex_models', 'agy_models'):
             if key in payload:
                 raw_list = payload.get(key)
                 if not isinstance(raw_list, list) or not raw_list:
@@ -340,6 +441,11 @@ class ModelPoolService:
                     raise ValueError(f'{key} must contain at least one valid model identifier.')
                 current[key] = list(dict.fromkeys(cleaned))
 
+        _validate_routing_consistency(
+            current['default_provider'],
+            current['default_model'],
+            agy_enabled=(self._agy_service is not None),
+        )
         if self.root.is_symlink() or self.routing_path.is_symlink():
             raise ValueError('Unsafe routing path.')
         existing_saved: dict[str, Any] = {}
@@ -356,9 +462,15 @@ class ModelPoolService:
             'failover_enabled': current['failover_enabled'],
             'role_models': current['role_models'],
         }
-        for key in ('gemini_models', 'codex_models'):
+        if 'pinned_provider' in payload:
+            if 'pinned_provider' in current:
+                to_persist['pinned_provider'] = current['pinned_provider']
+        elif existing_saved.get('pinned_provider') in ALL_SUPPORTED_PROVIDERS:
+            to_persist['pinned_provider'] = existing_saved['pinned_provider']
+        for key in ('gemini_models', 'codex_models', 'agy_models'):
             if key in payload or key in existing_saved:
-                to_persist[key] = current[key]
+                if key in current:
+                    to_persist[key] = current[key]
         write_private_file_atomic(
             self.routing_path,
             json.dumps(to_persist, indent=2),
@@ -476,17 +588,32 @@ class ModelPoolService:
 
     async def snapshot(self) -> dict[str, Any]:
         routing = self.load_routing()
-        codex_st, gemini_st = await asyncio.gather(
-            self._codex_status(routing),
-            self._gemini_service.status(),
-        )
+        if self._agy_service is not None:
+            codex_st, gemini_st, agy_st = await asyncio.gather(
+                self._codex_status(routing),
+                self._gemini_service.status(),
+                self._agy_service.status(),
+            )
+            agy_models = list(routing.get('agy_models') or agy_st.get('models') or sorted(AGY_MODEL_IDS))
+            agy_st['models'] = agy_models
+            agy_st['cooldown_remaining_s'] = self._cooldown_remaining_s('agy')
+        else:
+            codex_st, gemini_st = await asyncio.gather(
+                self._codex_status(routing),
+                self._gemini_service.status(),
+            )
+            agy_st = None
         gemini_models = list(routing.get('gemini_models') or gemini_st.get('models') or DEFAULT_GEMINI_MODELS)
         gemini_st['models'] = gemini_models
         gemini_st['cooldown_remaining_s'] = self._cooldown_remaining_s('gemini')
 
+        provider_rows: list[tuple[str, dict[str, Any]]] = [('codex', codex_st), ('gemini', gemini_st)]
+        if agy_st is not None:
+            provider_rows.append(('agy', agy_st))
+
         merged_models: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for provider_id, st in (('codex', codex_st), ('gemini', gemini_st)):
+        for provider_id, st in provider_rows:
             for mid in st.get('models') or []:
                 if mid in seen:
                     continue
@@ -498,18 +625,15 @@ class ModelPoolService:
                     'state': st['state'],
                 })
 
-        ready_count = sum(1 for st in (codex_st, gemini_st) if st['state'] == 'ready')
+        ready_count = sum(1 for _, st in provider_rows if st['state'] == 'ready')
         return {
             'schema': 'factory.model-pool/1',
-            'providers': {
-                'codex': codex_st,
-                'gemini': gemini_st,
-            },
+            'providers': dict(provider_rows),
             'models': merged_models,
             'routing': routing,
             'summary': {
                 'ready_count': ready_count,
-                'total_count': 2,
+                'total_count': len(provider_rows),
                 'active_default_provider': routing['default_provider'],
                 'active_default_model': routing['default_model'],
                 'failover_enabled': bool(routing['failover_enabled']),
@@ -518,12 +642,14 @@ class ModelPoolService:
 
     def _validate_provider(self, provider: str) -> str:
         key = (provider or '').strip().lower()
-        if key not in SUPPORTED_PROVIDERS:
-            raise ValueError(f'Unknown model provider {provider!r}; expected one of {SUPPORTED_PROVIDERS}.')
+        if key not in self._active_providers:
+            raise ValueError(f'Unknown model provider {provider!r}; expected one of {self._active_providers}.')
         return key
 
     async def login(self, provider: str) -> dict[str, Any]:
         key = self._validate_provider(provider)
+        if key == 'agy':
+            raise ValueError('Local agy authentication is managed on Windows via agy.exe login; never store Google OAuth credentials on Bluezone.')
         if key == 'gemini':
             st = await self._gemini_service.login()
             return {'ok': True, 'provider': 'gemini', 'status': st}
@@ -551,6 +677,8 @@ class ModelPoolService:
 
     async def cancel_login(self, provider: str, login_attempt_id: str | None = None) -> dict[str, Any]:
         key = self._validate_provider(provider)
+        if key == 'agy':
+            raise ValueError('Local agy authentication is managed on Windows via agy.exe login; never store Google OAuth credentials on Bluezone.')
         if key == 'gemini':
             st = await self._gemini_service.cancel_login(login_attempt_id=login_attempt_id)
             return {'ok': True, 'provider': 'gemini', 'status': st}
@@ -560,6 +688,8 @@ class ModelPoolService:
 
     async def logout(self, provider: str) -> dict[str, Any]:
         key = self._validate_provider(provider)
+        if key == 'agy':
+            raise ValueError('Local agy authentication is managed on Windows via agy.exe login; never store Google OAuth credentials on Bluezone.')
         if key == 'gemini':
             st = await self._gemini_service.logout()
             return {'ok': True, 'provider': 'gemini', 'status': st}
@@ -570,13 +700,21 @@ class ModelPoolService:
     async def set_api_key(self, provider: str, api_key: str) -> dict[str, Any]:
         key = self._validate_provider(provider)
         if key != 'gemini':
-            raise ValueError('API key authentication is supported for the Gemini CLI provider; Codex uses OAuth sign-in.')
+            raise ValueError('API key authentication is supported for the Gemini CLI provider; Codex and local agy use OAuth sign-in.')
         st = await self._gemini_service.set_api_key(api_key)
         return {'ok': True, 'provider': 'gemini', 'status': st}
 
     async def test_provider(self, provider: str, model: str | None = None) -> dict[str, Any]:
         key = self._validate_provider(provider)
         routing = self.load_routing()
+        if key == 'agy':
+            assert self._agy_service is not None
+            raw_chosen = (routing.get('agy_models') or sorted(AGY_MODEL_IDS))[0] if model is None else model
+            chosen = validate_model_id(raw_chosen)
+            res = await self._agy_service.test_connection(model=chosen)
+            if res.get('ok'):
+                self._clear_cooldown('agy')
+            return res
         if key == 'gemini':
             raw_chosen = (routing.get('gemini_models') or list(DEFAULT_GEMINI_MODELS))[0] if model is None else model
             chosen = validate_model_id(raw_chosen)
@@ -656,13 +794,23 @@ class ModelPoolService:
                 'remediation': 'Re-authenticate Codex CLI or switch default model to Gemini CLI.',
             }
 
-    def resolve_route(self, requested_model: str) -> tuple[str, str]:
-        """Resolve ``(provider, effective_model)`` for a completion request."""
-        routing = self.load_routing()
+    def resolve_route(self, requested_model: str, *, routing: dict[str, Any] | None = None) -> tuple[str, str]:
+        """Resolve ``(provider, effective_model)``, enforcing provider compatibility before prefix stripping."""
+        active = self.load_routing() if routing is None else routing
         raw = (requested_model or '').strip()
         if not raw or raw.lower() in {'pool/auto', 'auto'}:
-            return routing['default_provider'], routing['default_model']
-        provider = infer_provider_for_model(raw, default_provider=routing['default_provider'])
+            raw_target = str(active.get('default_model') or '').strip()
+            provider = _validate_routing_consistency(
+                str(active.get('default_provider') or ''),
+                raw_target,
+                agy_enabled=(self._agy_service is not None),
+            )
+            return provider, strip_provider_prefix(raw_target)
+        provider = infer_provider_for_model(
+            raw,
+            default_provider=active['default_provider'],
+            agy_enabled=(self._agy_service is not None),
+        )
         return provider, strip_provider_prefix(raw)
 
     def accepted_models(self) -> list[str]:
@@ -670,6 +818,7 @@ class ModelPoolService:
         models = [
             *routing.get('codex_models', []),
             *routing.get('gemini_models', []),
+            *routing.get('agy_models', []),
             routing.get('default_model', ''),
             'pool/auto',
         ]
@@ -691,13 +840,60 @@ class ModelPoolService:
         system: str = '',
         timeout_s: float = 180.0,
         deny_native_tools: bool = True,
+        wire_id: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke the routed provider, with optional quota/auth failover to the backup provider."""
+        """Invoke the routed provider, failing closed when pinned or targeting local ``agy``."""
         routing = self.load_routing()
-        provider, effective_model = self.resolve_route(model)
-        failover = bool(routing.get('failover_enabled'))
+        raw_model = (model or '').strip()
+        raw_effective = str(routing.get('default_model') or '').strip() if (not raw_model or raw_model.lower() in {'pool/auto', 'auto'}) else raw_model
+        provider, effective_model = self.resolve_route(model, routing=routing)
+        pinned_provider = routing.get('pinned_provider')
+        explicit_agy_prefix = raw_effective.lower().startswith('agy/')
+        effective_pin = pinned_provider or ('agy' if explicit_agy_prefix else None)
+
+        if effective_pin is not None and provider != effective_pin:
+            raise AgyTunnelError(
+                AgyErrorCode.MODEL_UNAVAILABLE,
+                diagnostic_class='route_pin_mismatch',
+                http_status=502,
+            )
+        if provider == 'agy' and self._agy_service is None:
+            raise AgyTunnelError(
+                AgyErrorCode.PROVIDER_UNAVAILABLE,
+                diagnostic_class='agy_not_configured',
+                http_status=503,
+            )
+
+        is_pinned = effective_pin is not None or provider == 'agy'
+        failover = bool(routing.get('failover_enabled')) and not is_pinned
 
         async def _call(target_provider: str, target_model: str) -> dict[str, Any]:
+            if target_provider == 'agy':
+                assert self._agy_service is not None
+                options: dict[str, Any] = {
+                    'model': target_model,
+                    'system': system,
+                    'timeout_s': timeout_s,
+                    'deny_native_tools': deny_native_tools,
+                }
+                if wire_id is not None and 'wire_id' in inspect.signature(self._agy_service.invoke_governed).parameters:
+                    options['wire_id'] = wire_id
+                try:
+                    reply = await self._agy_service.invoke_governed(prompt, **options)
+                    identity = dict(reply.get('identity') or {})
+                    cli_confirmed = identity.get('cli_confirmed_model')
+                    if cli_confirmed is not None and cli_confirmed != target_model:
+                        raise AgyTunnelError(
+                            AgyErrorCode.INVALID_OUTPUT,
+                            diagnostic_class='model_identity_mismatch',
+                            http_status=502,
+                        )
+                    self._clear_cooldown('agy')
+                    return reply
+                except AgyTunnelError as exc:
+                    if exc.code == AgyErrorCode.QUOTA_DEPLETED.value:
+                        self._mark_cooldown('agy')
+                    raise
             if target_provider == 'gemini':
                 try:
                     reply = await self._gemini_service.invoke_governed(
@@ -733,13 +929,17 @@ class ModelPoolService:
                     self._mark_cooldown('codex')
                 raise
 
-        backup_provider = 'gemini' if provider == 'codex' else 'codex'
-        backup_models = routing.get('gemini_models') if backup_provider == 'gemini' else routing.get('codex_models')
+        backup_provider: str | None = None
+        backup_models: Any = None
+        if not is_pinned and provider in {'codex', 'gemini'}:
+            backup_provider = 'gemini' if provider == 'codex' else 'codex'
+            backup_models = routing.get('gemini_models') if backup_provider == 'gemini' else routing.get('codex_models')
 
         # If failover is enabled and primary is currently in quota cooldown, bypass hammering
         # the depleted backend when the backup provider is healthy and ready.
         if (
             failover
+            and backup_provider is not None
             and backup_models
             and self._cooldown_remaining_s(provider) > 0
             and self._cooldown_remaining_s(backup_provider) == 0
@@ -765,7 +965,7 @@ class ModelPoolService:
             identity['requested'] = model
             return {**reply, 'identity': identity}
         except (CodexError, GeminiCliError) as primary_exc:
-            if not failover or not backup_models:
+            if not failover or backup_provider is None or not backup_models:
                 raise
             backup_model = backup_models[0]
             try:

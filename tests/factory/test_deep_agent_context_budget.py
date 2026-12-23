@@ -351,7 +351,8 @@ def test_resolve_max_request_bytes_env_and_agy_defaults():
     assert dar.resolve_max_request_bytes('gemini-helium-medium', env={'FACTORY_PINNED_PROVIDER': 'codex'}) is None
     assert dar.resolve_max_request_bytes('gemini-helium-medium', env={'FACTORY_PINNED_PROVIDER': 'agy'}) == 135_000
     assert dar.resolve_max_request_bytes('agy/gemini-helium-medium', env={}) == 135_000
-    assert dar.resolve_max_request_bytes('gpt-6.2-sol', env={'FACTORY_AGENT_MODEL': 'agy/gemini-helium-medium'}) == 135_000
+    assert dar.resolve_max_request_bytes(None, env={'FACTORY_AGENT_MODEL': 'agy/gemini-helium-medium'}) == 135_000
+    assert dar.resolve_max_request_bytes('gpt-6.2-sol', env={'FACTORY_AGENT_MODEL': 'agy/gemini-helium-medium'}) is None
     assert dar.resolve_max_request_bytes('agy/gemini-helium-medium', env={'FACTORY_AGENT_MAX_REQUEST_BYTES': '90000'}) == 90_000
     assert dar.resolve_max_request_bytes('gpt-6.2-sol', env={'FACTORY_AGENT_MAX_REQUEST_BYTES': '64000'}) == 64_000
     for bad in ('0', '-100', 'abc'):

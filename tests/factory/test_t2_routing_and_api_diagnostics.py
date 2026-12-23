@@ -1411,6 +1411,10 @@ def _setup_managed_execute_wave(
 
     fake_dispatch.dispatch_wave = _fake_dispatch_wave
     monkeypatch.setitem(sys.modules, 'jiuwenswarm.factory.bluezone_wave_dispatch', fake_dispatch)
+    # `gui_wave_executor.execute_wave` uses `from . import bluezone_wave_dispatch`, which reads the
+    # package attribute before `sys.modules` if an earlier test already imported the real module.
+    import jiuwenswarm.factory as factory_pkg
+    monkeypatch.setattr(factory_pkg, 'bluezone_wave_dispatch', fake_dispatch, raising=False)
 
     fake_controller_mod = types.ModuleType('jiuwenswarm.factory.controller')
 

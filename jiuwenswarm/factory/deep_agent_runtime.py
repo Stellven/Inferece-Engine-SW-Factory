@@ -45,6 +45,24 @@ _REF_FIELD_NAMES = ('receipt_id', 'receipt_path', 'artifact_id', 'evidence_id', 
 _CALL_PATH_KEYS = ('path', 'file', 'rel_path', 'filename')
 _CALL_LINE_KEYS = ('start_line', 'line', 'offset')
 _CALL_QUERY_KEYS = ('literal', 'query', 'pattern', 'symbol', 'key')
+_DEDUP_POINTER = '[deduped: identical earlier call — see newer result]'
+_PINNED_TOOL_KEYS = frozenset({
+    'cc_material', 'cc_describe', 'cc_list',
+    'node_query', 'cc_node_query', 'brief',
+    'locate_hooks', 'cc_write', 'write', 'edit', 'apply_patch', 'patch',
+    'node_check', 'verify', 'verify_change', 'local_patch_check', 'engine_map',
+})
+_PINNED_CAPABILITY_SUFFIXES = (
+    '.node_query', '.brief', '.locate_hooks', '.write', '.edit', '.apply_patch', '.patch',
+    '.node_check', '.verify', '.verify_change', '.local_patch_check', '.engine_map',
+)
+_EVICT_FIRST_TOOL_KEYS = frozenset({
+    'cc_source_find', 'cc_source_read', 'cc_source_recheck_ranges',
+    'cc_read_receipt', 'source_read', 'search', 'grep', 'find',
+    'factory.source_workbench.inspect', 'source_workbench.inspect', 'inspect',
+})
+_EVICT_FIRST_SUFFIXES = ('.inspect', '.source_find', '.source_read', '.read_receipt')
+_TIER_RANK = {'evict_first': 0, 'normal': 1, 'pinned': 2}
 
 
 class RequestBudgetExceededError(ValueError):
@@ -422,11 +440,50 @@ def _format_call_ref(tool_name: str, obj: Any) -> str | None:
     return label
 
 
+def _effective_tool_key(tool_name: str, parsed_args: Any) -> str:
+    base = tool_name.rsplit('.', 1)[-1].strip().lower()
+    if base == 'cc_call' and isinstance(parsed_args, dict):
+        cc = str(parsed_args.get('cc') or '').strip().lower()
+        cap = str(
+            parsed_args.get('capability')
+            or parsed_args.get('call')
+            or parsed_args.get('action')
+            or parsed_args.get('operation')
+            or ''
+        ).strip().lower()
+        if cc and cap:
+            return f'{cc}.{cap}'
+        if cap:
+            return cap
+    return base
+
+
+def _classify_tool_priority(tool_name: str, parsed_args: Any) -> str:
+    eff = _effective_tool_key(tool_name, parsed_args)
+    if eff in _EVICT_FIRST_TOOL_KEYS or eff.endswith(_EVICT_FIRST_SUFFIXES):
+        return 'evict_first'
+    if eff in _PINNED_TOOL_KEYS or eff.endswith(_PINNED_CAPABILITY_SUFFIXES):
+        return 'pinned'
+    # Bare `cc_call` with no capability and search-oriented args behaves like an ephemeral query.
+    if eff == 'cc_call' and isinstance(parsed_args, dict) and any(
+        isinstance(parsed_args.get(k), str) and parsed_args[k].strip()
+        for k in ('query', 'literal', 'pattern')
+    ):
+        return 'evict_first'
+    return 'normal'
+
+
+def _call_signature(tool_name: str, parsed_args: Any) -> tuple[str, str]:
+    canonical = json.dumps(parsed_args, sort_keys=True, ensure_ascii=False, default=str, separators=(',', ':'))
+    return (tool_name.strip().lower(), canonical)
+
+
 def _format_compaction_digest(
     dropped_exchanges: list[list[Any]],
     budget_bytes: int,
     *,
     include_refs: bool = True,
+    evicted_calls: list[tuple[str, Any, Any]] | None = None,
 ) -> str:
     tool_counts: Counter[str] = Counter()
     call_ref_counts: Counter[str] = Counter()
@@ -435,27 +492,38 @@ def _format_compaction_digest(
     seen_result_refs: set[str] = set()
     omitted_msgs = 0
 
+    def _record_call(name: str, parsed_args: Any) -> None:
+        tool_counts[name] += 1
+        if include_refs:
+            call_ref = _format_call_ref(name, parsed_args)
+            if call_ref is not None:
+                if call_ref not in call_ref_counts:
+                    call_ref_order.append(call_ref)
+                call_ref_counts[call_ref] += 1
+            elif len(result_refs) < _MAX_DIGEST_REFS:
+                _extract_refs_from_obj(parsed_args, result_refs, seen_result_refs)
+
     for exchange in dropped_exchanges:
         omitted_msgs += len(exchange)
         for msg in exchange:
             for tc in _msg_tool_calls(msg):
                 fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
                 name = str(fn.get('name') or tc.get('name') or 'unknown')
-                tool_counts[name] += 1
-                if include_refs:
-                    raw_args = fn.get('arguments')
-                    parsed_args = _parse_json(raw_args) if isinstance(raw_args, str) else raw_args
-                    call_ref = _format_call_ref(name, parsed_args)
-                    if call_ref is not None:
-                        if call_ref not in call_ref_counts:
-                            call_ref_order.append(call_ref)
-                        call_ref_counts[call_ref] += 1
-                    elif len(result_refs) < _MAX_DIGEST_REFS:
-                        _extract_refs_from_obj(parsed_args, result_refs, seen_result_refs)
+                raw_args = fn.get('arguments')
+                parsed_args = _parse_json(raw_args) if isinstance(raw_args, str) else raw_args
+                _record_call(name, parsed_args)
             if include_refs and len(result_refs) < _MAX_DIGEST_REFS and _msg_role(msg) == 'tool':
                 content = _msg_content(msg)
                 parsed = _parse_json(content) if isinstance(content, str) else content
                 _extract_refs_from_obj(parsed, result_refs, seen_result_refs)
+
+    for name, parsed_args, tool_msg in (evicted_calls or ()):
+        omitted_msgs += 1
+        _record_call(name, parsed_args)
+        if include_refs and len(result_refs) < _MAX_DIGEST_REFS and tool_msg is not None:
+            content = _msg_content(tool_msg)
+            parsed = _parse_json(content) if isinstance(content, str) else content
+            _extract_refs_from_obj(parsed, result_refs, seen_result_refs)
 
     combined_refs: list[str] = []
     if include_refs:
@@ -535,53 +603,116 @@ def _trim_tool_content_to_wire_delta(msg: Any, max_wire_delta: int) -> Any:
     return _clone_with_content(msg, '{}')
 
 
-def _tighten_exchange_tool_results(
+def _assemble_compacted(
     pinned_head: list[Any],
-    digest_msgs: list[Any],
-    exchange: list[Any],
+    sample: Any,
+    working: list[list[Any]],
+    dropped_mask: list[bool],
+    evicted_calls: list[tuple[str, Any, Any]],
     tail_notes: list[Any],
     effective_budget: int,
+    *,
+    include_refs: bool = True,
+) -> tuple[list[Any], list[Any]]:
+    dropped_exchanges = [working[i] for i, is_dropped in enumerate(dropped_mask) if is_dropped]
+    digest_msgs: list[Any] = []
+    if dropped_exchanges or evicted_calls:
+        digest_text = _format_compaction_digest(
+            dropped_exchanges, effective_budget, include_refs=include_refs, evicted_calls=evicted_calls,
+        )
+        digest_msgs = [_make_digest_message(sample, digest_text)]
+    kept: list[Any] = []
+    for i, ex in enumerate(working):
+        if not dropped_mask[i]:
+            kept.extend(ex)
+    return digest_msgs, [*pinned_head, *digest_msgs, *kept, *tail_notes]
+
+
+def _tighten_subset_tool_results(
+    pinned_head: list[Any],
+    digest_msgs: list[Any],
+    working: list[list[Any]],
+    dropped_mask: list[bool],
+    tail_notes: list[Any],
+    effective_budget: int,
+    *,
+    target_indices: list[tuple[int, int]],
 ) -> list[Any] | None:
-    """Smoothly trim oversized tool results inside the latest exchange while preserving tool_call_id pairs."""
-    tool_indices = [idx for idx, msg in enumerate(exchange) if _msg_role(msg) == 'tool']
-    if not tool_indices:
+    """Trim only the specified `(ex_idx, pos)` tool results while leaving all other messages intact."""
+    if not target_indices:
         return None
-    skeleton = list(exchange)
-    for idx in tool_indices:
-        skeleton[idx] = _clone_with_content(exchange[idx], '')
-    base_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *digest_msgs, *skeleton, *tail_notes)])
-    remaining = effective_budget - base_bytes
-    if remaining < len(tool_indices) * 2:
+    skeleton_working = [list(ex) for ex in working]
+    for ex_idx, pos in target_indices:
+        skeleton_working[ex_idx][pos] = _clone_with_content(working[ex_idx][pos], '')
+    base_msgs = [*pinned_head, *digest_msgs]
+    for i, ex in enumerate(skeleton_working):
+        if not dropped_mask[i]:
+            base_msgs.extend(ex)
+    base_msgs.extend(tail_notes)
+    remaining = effective_budget - _utf8_json_bytes([_msg_to_dict(m) for m in base_msgs])
+    if remaining < len(target_indices) * 2:
         return None
 
     deltas = []
-    for idx in tool_indices:
-        msg = exchange[idx]
-        empty_b = _utf8_json_bytes(_msg_to_dict(skeleton[idx]))
-        full_b = _utf8_json_bytes(_msg_to_dict(msg))
-        deltas.append((full_b - empty_b, idx))
+    for ex_idx, pos in target_indices:
+        empty_b = _utf8_json_bytes(_msg_to_dict(skeleton_working[ex_idx][pos]))
+        full_b = _utf8_json_bytes(_msg_to_dict(working[ex_idx][pos]))
+        deltas.append((full_b - empty_b, ex_idx, pos))
+    deltas.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    new_exchange = list(exchange)
-    deltas.sort(key=lambda item: (item[0], item[1]))
+    new_working = [list(ex) for ex in working]
     left = len(deltas)
-    for delta, idx in deltas:
+    for delta, ex_idx, pos in deltas:
         share = remaining // left
         if delta <= share:
             remaining -= delta
         else:
-            trimmed = _trim_tool_content_to_wire_delta(exchange[idx], share)
+            trimmed = _trim_tool_content_to_wire_delta(working[ex_idx][pos], share)
             trimmed_delta = (
                 _utf8_json_bytes(_msg_to_dict(trimmed))
-                - _utf8_json_bytes(_msg_to_dict(skeleton[idx]))
+                - _utf8_json_bytes(_msg_to_dict(skeleton_working[ex_idx][pos]))
             )
-            new_exchange[idx] = trimmed
+            new_working[ex_idx][pos] = trimmed
             remaining -= trimmed_delta
         left -= 1
 
-    assembled = [*pinned_head, *digest_msgs, *new_exchange, *tail_notes]
+    assembled = [*pinned_head, *digest_msgs]
+    for i, ex in enumerate(new_working):
+        if not dropped_mask[i]:
+            assembled.extend(ex)
+    assembled.extend(tail_notes)
     if _utf8_json_bytes([_msg_to_dict(m) for m in assembled]) <= effective_budget:
         return assembled
     return None
+
+
+def _analyze_exchange_tools(exchanges: list[list[Any]]) -> tuple[
+    list[dict[int, tuple[str, Any, str, tuple[str, str]]]],
+    dict[tuple[str, str], tuple[int, int]],
+]:
+    meta_per_ex: list[dict[int, tuple[str, Any, str, tuple[str, str]]]] = []
+    last_occurrence: dict[tuple[str, str], tuple[int, int]] = {}
+    for ex_idx, ex in enumerate(exchanges):
+        call_info: dict[str, tuple[str, Any, str, tuple[str, str]]] = {}
+        for msg in ex:
+            for tc in _msg_tool_calls(msg):
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                name = str(fn.get('name') or tc.get('name') or 'unknown')
+                raw_args = fn.get('arguments')
+                parsed_args = _parse_json(raw_args) if isinstance(raw_args, str) else raw_args
+                cid = str(tc.get('id') or '')
+                if cid:
+                    call_info[cid] = (name, parsed_args, _classify_tool_priority(name, parsed_args), _call_signature(name, parsed_args))
+        ex_meta: dict[int, tuple[str, Any, str, tuple[str, str]]] = {}
+        for pos, msg in enumerate(ex):
+            if _msg_role(msg) == 'tool':
+                cid = _msg_tool_call_id(msg) or ''
+                info = call_info.get(cid)
+                if info is not None:
+                    ex_meta[pos] = info
+                    last_occurrence[info[3]] = (ex_idx, pos)
+        meta_per_ex.append(ex_meta)
+    return meta_per_ex, last_occurrence
 
 
 def compact_messages_to_budget(
@@ -592,7 +723,7 @@ def compact_messages_to_budget(
     tools: Any = None,
     max_total_bytes: int | None = None,
 ) -> Any:
-    """Bound serialized `messages` JSON to UTF-8 byte budget without mutating caller inputs or orphaning tool pairs."""
+    """Bound serialized `messages` JSON via duplicate dedup + priority-aware compaction without orphaning tool pairs."""
     if max_request_bytes <= 0:
         raise ValueError(f'max_request_bytes must be positive, got {max_request_bytes}')
 
@@ -639,60 +770,131 @@ def compact_messages_to_budget(
             f'(tools={tools_bytes}B)'
         )
 
-    # Precompute serialized byte lengths so scanning drop counts stays O(N).
+    # (a) Duplicate-call dedup: collapse earlier identical `(tool, canonical_args)` replies, keeping latest.
+    meta_per_ex, last_occurrence = _analyze_exchange_tools(exchanges)
+    working = [list(ex) for ex in exchanges]
+    deduped_positions: set[tuple[int, int]] = set()
+    for ex_idx, ex_meta in enumerate(meta_per_ex):
+        for pos, (_name, _args, _tier, sig) in ex_meta.items():
+            if last_occurrence.get(sig) != (ex_idx, pos):
+                orig_content = tool_payload_text(_msg_content(working[ex_idx][pos]))
+                if _byte_length(orig_content) > _byte_length(_DEDUP_POINTER):
+                    working[ex_idx][pos] = _clone_with_content(working[ex_idx][pos], _DEDUP_POINTER)
+                    deduped_positions.add((ex_idx, pos))
+
+    flat_deduped = [*pinned_head, *sum(working, []), *tail_notes]
+    if _utf8_json_bytes([_msg_to_dict(m) for m in flat_deduped]) <= effective_budget:
+        return flat_deduped
+
+    # Precompute serialized sizes for O(N) scanning during tiered eviction.
     pinned_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *tail_notes)])
-    exchange_inner_bytes = [
-        sum(_utf8_json_bytes(d) for d in (_msg_to_dict(m) for m in ex)) + max(0, len(ex) - 1) * 2
-        for ex in exchanges
-    ]
-    suffix_bytes = [0] * (len(exchanges) + 1)
-    for pos in range(len(exchanges) - 1, -1, -1):
-        extra = 2 if pos < len(exchanges) - 1 else 0
-        suffix_bytes[pos] = exchange_inner_bytes[pos] + extra + suffix_bytes[pos + 1]
+    msg_sizes = [[_utf8_json_bytes(_msg_to_dict(m)) for m in ex] for ex in working]
+    approx_total = pinned_bytes + sum(sum(s) + 2 * len(s) for s in msg_sizes)
+    dropped_mask = [False] * len(working)
+    evicted_positions: set[tuple[int, int]] = set()
+    evicted_calls: list[tuple[str, Any, Any]] = []
+    min_keep = min(max(1, int(keep_recent_exchanges)), len(working))
+    latest_idx = len(working) - 1
 
-    min_keep = min(max(1, int(keep_recent_exchanges)), len(exchanges))
-    max_drop = len(exchanges) - 1
-    for drop_count in range(1, max_drop + 1):
-        if len(exchanges) - drop_count < min_keep and drop_count < max_drop:
-            # Prefer honoring keep_recent_exchanges before dropping down to the latest single exchange.
-            continue
-        digest_text = _format_compaction_digest(exchanges[:drop_count], effective_budget, include_refs=True)
-        digest_msg = _make_digest_message(sample, digest_text)
-        est = pinned_bytes + _utf8_json_bytes(_msg_to_dict(digest_msg)) + suffix_bytes[drop_count] + 4
-        if est <= effective_budget + 128:
-            candidate = [*pinned_head, digest_msg, *sum(exchanges[drop_count:], []), *tail_notes]
-            if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
-                return candidate
-
-    # If drop_count with keep_recent_exchanges didn't fit, allow dropping down to the single latest exchange.
-    if min_keep > 1:
-        for drop_count in range(len(exchanges) - min_keep + 1, max_drop + 1):
-            digest_text = _format_compaction_digest(exchanges[:drop_count], effective_budget, include_refs=True)
-            digest_msg = _make_digest_message(sample, digest_text)
-            candidate = [*pinned_head, digest_msg, *sum(exchanges[drop_count:], []), *tail_notes]
-            if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
-                return candidate
-
-    # Still over budget with only the latest exchange kept: drop digest refs, then trim oversized tool results.
-    dropped = exchanges[:-1]
-    latest = exchanges[-1]
-    digest_variants: list[list[Any]] = []
-    if dropped:
-        digest_variants.append([_make_digest_message(sample, _format_compaction_digest(dropped, effective_budget, include_refs=True))])
-        digest_variants.append([_make_digest_message(sample, _format_compaction_digest(dropped, effective_budget, include_refs=False))])
-    else:
-        digest_variants.append([])
-
-    for digest_msgs in digest_variants:
-        candidate = [*pinned_head, *digest_msgs, *latest, *tail_notes]
+    def _try_return(include_refs: bool = True) -> list[Any] | None:
+        _, candidate = _assemble_compacted(
+            pinned_head, sample, working, dropped_mask, evicted_calls, tail_notes,
+            effective_budget, include_refs=include_refs,
+        )
         if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
             return candidate
-        tightened = _tighten_exchange_tool_results(pinned_head, digest_msgs, latest, tail_notes, effective_budget)
+        return None
+
+    # (b) Evict bulky `evict_first` exchanges/items oldest-first, then `normal`, keeping `pinned` & latest turn.
+    for tier in ('evict_first', 'normal', 'pinned'):
+        # Before touching any `pinned` items, try trimming oversized `evict_first` results in the latest turn.
+        if tier == 'pinned':
+            latest_evict_targets = [
+                (latest_idx, pos)
+                for pos, (_n, _a, p, _s) in meta_per_ex[latest_idx].items()
+                if p == 'evict_first'
+            ]
+            if latest_evict_targets:
+                digest_msgs, _ = _assemble_compacted(
+                    pinned_head, sample, working, dropped_mask, evicted_calls, tail_notes,
+                    effective_budget, include_refs=True,
+                )
+                trimmed = _tighten_subset_tool_results(
+                    pinned_head, digest_msgs, working, dropped_mask, tail_notes,
+                    effective_budget, target_indices=latest_evict_targets,
+                )
+                if trimmed is not None:
+                    return trimmed
+
+        tier_rank = _TIER_RANK[tier]
+        for ex_idx in range(latest_idx):
+            if dropped_mask[ex_idx]:
+                continue
+            # Keep `keep_recent_exchanges` intact unless only pinned eviction remains.
+            if tier != 'pinned' and ex_idx >= len(working) - min_keep:
+                continue
+            ex_meta = meta_per_ex[ex_idx]
+            if not ex_meta:
+                # Plain user/assistant text exchanges fall into the `normal` tier.
+                if tier != 'normal':
+                    continue
+                dropped_mask[ex_idx] = True
+                approx_total -= sum(msg_sizes[ex_idx]) + 2 * len(msg_sizes[ex_idx])
+            else:
+                highest_remaining = max(
+                    (_TIER_RANK[info[2]] for pos, info in ex_meta.items() if (ex_idx, pos) not in evicted_positions),
+                    default=0,
+                )
+                if highest_remaining <= tier_rank:
+                    dropped_mask[ex_idx] = True
+                    approx_total -= sum(msg_sizes[ex_idx]) + 2 * len(msg_sizes[ex_idx])
+                else:
+                    # Mixed parallel batch: stub only `tier` tool replies in-place so higher-priority specs survive.
+                    changed = False
+                    for pos, (name, parsed_args, prio, _sig) in ex_meta.items():
+                        if prio != tier or (ex_idx, pos) in evicted_positions or (ex_idx, pos) in deduped_positions:
+                            continue
+                        label = _format_call_ref(name, parsed_args) or name
+                        stub = f'[evicted: {label} omitted to fit budget]'
+                        orig_msg = working[ex_idx][pos]
+                        stub_msg = _clone_with_content(orig_msg, stub)
+                        stub_bytes = _utf8_json_bytes(_msg_to_dict(stub_msg))
+                        if stub_bytes < msg_sizes[ex_idx][pos]:
+                            approx_total -= msg_sizes[ex_idx][pos] - stub_bytes
+                            msg_sizes[ex_idx][pos] = stub_bytes
+                            working[ex_idx][pos] = stub_msg
+                            evicted_positions.add((ex_idx, pos))
+                            evicted_calls.append((name, parsed_args, orig_msg))
+                            changed = True
+                    if not changed:
+                        continue
+            if approx_total <= effective_budget + 512 or ex_idx == latest_idx - 1:
+                fit = _try_return(include_refs=True)
+                if fit is not None:
+                    return fit
+
+    # (d) Still over budget with only the latest exchange kept: drop digest refs, then trim latest tool results.
+    for include_refs in (True, False):
+        digest_msgs, candidate = _assemble_compacted(
+            pinned_head, sample, working, dropped_mask, evicted_calls, tail_notes,
+            effective_budget, include_refs=include_refs,
+        )
+        if _utf8_json_bytes([_msg_to_dict(m) for m in candidate]) <= effective_budget:
+            return candidate
+        latest_targets = [(latest_idx, pos) for pos in sorted(meta_per_ex[latest_idx])]
+        tightened = _tighten_subset_tool_results(
+            pinned_head, digest_msgs, working, dropped_mask, tail_notes,
+            effective_budget, target_indices=latest_targets,
+        )
         if tightened is not None:
             return tightened
 
-    actual_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in (*pinned_head, *digest_variants[-1], *latest, *tail_notes)])
-    latest_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in latest])
+    _, final_candidate = _assemble_compacted(
+        pinned_head, sample, working, dropped_mask, evicted_calls, tail_notes,
+        effective_budget, include_refs=False,
+    )
+    actual_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in final_candidate])
+    latest_bytes = _utf8_json_bytes([_msg_to_dict(m) for m in working[latest_idx]])
     raise RequestBudgetExceededError(
         f'Request payload ({actual_bytes}B) exceeds {effective_budget}B budget even after compacting older '
         f'history and trimming tool results (pinned={pinned_bytes}B, latest_exchange={latest_bytes}B, tools={tools_bytes}B)'

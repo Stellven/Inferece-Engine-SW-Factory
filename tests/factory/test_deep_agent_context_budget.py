@@ -383,7 +383,7 @@ def test_compact_preserves_trailing_system_nudges_and_base_message_objects():
     ]
     for i in range(90):
         cid = f'm_{i}'
-        msgs.append(_FakeMsg(role='assistant', content='', tool_calls=[_FakeToolCall(id=cid, name='cc_source_find', arguments='{"q":"a"}')]))
+        msgs.append(_FakeMsg(role='assistant', content='', tool_calls=[_FakeToolCall(id=cid, name='cc_source_find', arguments=json.dumps({'q': f'a_{i}'}))]))
         msgs.append(_FakeMsg(role='tool', tool_call_id=cid, content='y' * 1500))
     msgs.append(_FakeMsg(role='system', content='[FactoryDecisionWrapUpRail] stop exploring and finish.'))
 
@@ -572,3 +572,209 @@ def test_compact_digest_retains_deduplicated_tool_path_line_refs():
     assert digest.count('cc_source_find(ggml/src/ggml-cuda/mmvq.cu:1613)') == 1
     assert 'cc_source_find(ggml/src/ggml-cuda/mmvq.cu:1613) x4' in digest
     assert 'cc_source_find(src/llama-context.cpp:185)' in digest
+
+
+def _assert_complete_tool_call_bijection(messages: list[Any]) -> None:
+    """Assert zero orphans AND zero dangling assistant tool_calls without matching tool replies."""
+    i = 0
+    while i < len(messages):
+        msg = _msg_to_dict(messages[i])
+        if msg['role'] == 'assistant' and msg.get('tool_calls'):
+            expected = {tc['id'] for tc in msg['tool_calls']}
+            seen: set[str] = set()
+            i += 1
+            while i < len(messages) and _msg_to_dict(messages[i])['role'] == 'tool':
+                cid = _msg_to_dict(messages[i])['tool_call_id']
+                assert cid in expected, f'Orphaned tool reply {cid!r} not in {expected!r}'
+                seen.add(cid)
+                i += 1
+            assert seen == expected, f'Missing tool replies for {expected - seen!r}'
+        else:
+            assert msg['role'] != 'tool', f'Orphaned tool message {msg.get("tool_call_id")!r}'
+            i += 1
+
+
+def test_wave_a_replay_preserves_pinned_specs_while_evicting_bulk_source_finds():
+    dar, _ = _load_deep_agent_runtime()
+    msgs: list[dict[str, Any]] = [
+        {'role': 'system', 'content': 'actor sys'},
+        {'role': 'user', 'content': 'ORIGINAL_TASK: integrate CUDA decode optimization'},
+    ]
+    # Turn 0: node_query (~13 KB, pinned via cc_call capability).
+    node_query_body = json.dumps({'ok': True, 'node_id': 'integrate_cuda_decode', 'spec': 'N' * 12_800})
+    msgs.append({
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [{
+            'id': 'nq_1',
+            'type': 'function',
+            'function': {
+                'name': 'cc_call',
+                'arguments': json.dumps({'cc': 'factory.scheduler', 'capability': 'node_query'}),
+            },
+        }],
+    })
+    msgs.append({'role': 'tool', 'tool_call_id': 'nq_1', 'content': node_query_body})
+
+    # Turn 1: 5x cc_material (~7.7 KB total, pinned).
+    materials = {
+        'component': 'C' * 1750,
+        'method': 'M' * 2140,
+        'runner': 'R' * 1270,
+        'skill': 'S' * 600,
+        'source_map': 'P' * 1500,
+    }
+    mat_bodies: dict[str, str] = {}
+    msgs.append({
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [
+            {
+                'id': f'mat_{k}',
+                'type': 'function',
+                'function': {'name': 'cc_material', 'arguments': json.dumps({'kind': k})},
+            }
+            for k in materials
+        ],
+    })
+    for k, blob in materials.items():
+        body = json.dumps({'ok': True, 'kind': k, 'content': blob})
+        mat_bodies[k] = body
+        msgs.append({'role': 'tool', 'tool_call_id': f'mat_{k}', 'content': body})
+
+    # Turn 2: locate_hooks (~3 KB, pinned via cc_call capability).
+    hooks_body = json.dumps({'ok': True, 'hooks': 'H' * 2900})
+    msgs.append({
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [{
+            'id': 'hooks_1',
+            'type': 'function',
+            'function': {
+                'name': 'cc_call',
+                'arguments': json.dumps({'cc': 'backend.build_cuda_decode_optimizer', 'capability': 'locate_hooks'}),
+            },
+        }],
+    })
+    msgs.append({'role': 'tool', 'tool_call_id': 'hooks_1', 'content': hooks_body})
+
+    # Turns 3..8: 6 turns x 8 parallel cc_source_find (~5.5 KB each = ~264 KB total, evict-first).
+    for turn in range(6):
+        tcs = [
+            {
+                'id': f'sf_{turn}_{j}',
+                'type': 'function',
+                'function': {
+                    'name': 'cc_source_find',
+                    'arguments': json.dumps({'path': f'ggml/src/ggml-cuda/f_{turn}.cu', 'start_line': j * 200}),
+                },
+            }
+            for j in range(8)
+        ]
+        msgs.append({'role': 'assistant', 'content': '', 'tool_calls': tcs})
+        for j in range(8):
+            msgs.append({
+                'role': 'tool',
+                'tool_call_id': f'sf_{turn}_{j}',
+                'content': json.dumps({'ok': True, 'lines': f'L_{turn}_{j}_' + ('x' * 5400)}),
+            })
+
+    assert _wire_bytes(msgs) > 280_000
+    compacted = dar.compact_messages_to_budget(msgs, 135_000)
+    assert _wire_bytes(compacted) <= 135_000
+    _assert_complete_tool_call_bijection(compacted)
+
+    by_id = {m['tool_call_id']: m['content'] for m in compacted if m['role'] == 'tool'}
+    # ALL 5 cc_material, node_query, and locate_hooks survive 100% verbatim!
+    assert by_id.get('nq_1') == node_query_body
+    assert by_id.get('hooks_1') == hooks_body
+    for k, expected in mat_bodies.items():
+        assert by_id.get(f'mat_{k}') == expected
+    # Latest 8 cc_source_find results survive intact.
+    for j in range(8):
+        assert f'sf_5_{j}' in by_id and 'L_5_' in by_id[f'sf_5_{j}']
+    # Older cc_source_find calls were compacted with deduplicated refs.
+    digest = next(m['content'] for m in compacted if '[context_compacted:' in str(m.get('content', '')))
+    assert 'cc_source_find(ggml/src/ggml-cuda/f_0.cu:0)' in digest
+
+
+def test_duplicate_identical_tool_calls_collapse_earlier_copy_keeping_latest():
+    dar, _ = _load_deep_agent_runtime()
+    mat_v1 = json.dumps({'ok': True, 'kind': 'method', 'body': 'A' * 6000})
+    mat_v2 = json.dumps({'ok': True, 'kind': 'method', 'body': 'B' * 6000})
+    sf_v1 = json.dumps({'ok': True, 'lines': 'OLD_' + ('x' * 6000)})
+    sf_v2 = json.dumps({'ok': True, 'lines': 'NEW_' + ('y' * 6000)})
+    msgs = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'task'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'm1', 'type': 'function', 'function': {'name': 'cc_material', 'arguments': '{"kind":"method"}'}}]},
+        {'role': 'tool', 'tool_call_id': 'm1', 'content': mat_v1},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 's1', 'type': 'function', 'function': {'name': 'cc_source_find', 'arguments': '{"path":"mmvq.cu","start_line":1613}'}}]},
+        {'role': 'tool', 'tool_call_id': 's1', 'content': sf_v1},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'm2', 'type': 'function', 'function': {'name': 'cc_material', 'arguments': '{"kind": "method"}'}}]},
+        {'role': 'tool', 'tool_call_id': 'm2', 'content': mat_v2},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 's2', 'type': 'function', 'function': {'name': 'cc_source_find', 'arguments': '{"start_line":1613,"path":"mmvq.cu"}'}}]},
+        {'role': 'tool', 'tool_call_id': 's2', 'content': sf_v2},
+    ]
+    # Budget fits both latest results + tiny dedup pointers, not all four 6 KB results.
+    compacted = dar.compact_messages_to_budget(msgs, 18_000)
+    assert _wire_bytes(compacted) <= 18_000
+    _assert_complete_tool_call_bijection(compacted)
+    by_id = {m['tool_call_id']: m['content'] for m in compacted if m['role'] == 'tool'}
+    assert by_id['m2'] == mat_v2
+    assert by_id['s2'] == sf_v2
+    assert '[deduped:' in by_id['m1']
+    assert '[deduped:' in by_id['s1']
+
+
+def test_mixed_parallel_batch_evicts_search_calls_before_pinned_materials():
+    dar, _ = _load_deep_agent_runtime()
+    mat_body = json.dumps({'ok': True, 'content': 'M' * 1500})
+    msgs = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'task'},
+        {
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [
+                {'id': 'mix_mat', 'type': 'function', 'function': {'name': 'cc_material', 'arguments': '{"kind":"method"}'}},
+                {'id': 'mix_sf', 'type': 'function', 'function': {'name': 'cc_source_find', 'arguments': '{"path":"a.cu","start_line":10}'}},
+            ],
+        },
+        {'role': 'tool', 'tool_call_id': 'mix_mat', 'content': mat_body},
+        {'role': 'tool', 'tool_call_id': 'mix_sf', 'content': json.dumps({'ok': True, 'data': 'X' * 12_000})},
+        {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'last_1', 'type': 'function', 'function': {'name': 'cc_source_find', 'arguments': '{"path":"b.cu","start_line":20}'}}]},
+        {'role': 'tool', 'tool_call_id': 'last_1', 'content': json.dumps({'ok': True, 'data': 'Y' * 4_000})},
+    ]
+    compacted = dar.compact_messages_to_budget(msgs, 10_000)
+    assert _wire_bytes(compacted) <= 10_000
+    _assert_complete_tool_call_bijection(compacted)
+    by_id = {m['tool_call_id']: m['content'] for m in compacted if m['role'] == 'tool'}
+    assert by_id['mix_mat'] == mat_body
+    assert 'Y' * 4_000 in by_id['last_1']
+    assert 'X' * 12_000 not in by_id['mix_sf']
+
+
+def test_pinned_items_fallback_evict_cleanly_when_pinned_alone_exceeds_budget():
+    dar, _ = _load_deep_agent_runtime()
+    msgs: list[dict[str, Any]] = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'original task'},
+    ]
+    for i in range(12):
+        cid = f'pin_{i}'
+        msgs.append({
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': 'cc_material', 'arguments': json.dumps({'kind': f'k_{i}'})}}],
+        })
+        msgs.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps({'ok': True, 'body': 'P' * 4_000})})
+
+    assert _wire_bytes(msgs) > 50_000
+    compacted = dar.compact_messages_to_budget(msgs, 15_000)
+    assert _wire_bytes(compacted) <= 15_000
+    _assert_complete_tool_call_bijection(compacted)
+    assert compacted[0] == msgs[0]
+    assert compacted[1] == msgs[1]
+    assert compacted[-2:] == msgs[-2:]
+    assert any('[context_compacted:' in str(m.get('content', '')) for m in compacted)

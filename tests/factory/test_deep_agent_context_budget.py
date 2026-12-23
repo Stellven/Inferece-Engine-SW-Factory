@@ -95,7 +95,7 @@ def _load_deep_agent_runtime():
         DeepAgentRail=_StubRail,
     )
 
-    class _StubContextProcessorRail(_StubRail):
+    class ContextProcessorRail(_StubRail):
         def __init__(self, *, preset=False, processors=()):
             self.preset = preset
             self.processors = processors
@@ -106,7 +106,7 @@ def _load_deep_agent_runtime():
     )
     _make_mod(
         'openjiuwen.harness.rails.context_engineer',
-        ContextProcessorRail=_StubContextProcessorRail,
+        ContextProcessorRail=ContextProcessorRail,
     )
 
     saved: dict[str, Any] = {}

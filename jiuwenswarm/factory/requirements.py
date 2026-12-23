@@ -234,6 +234,13 @@ def delivery_problems(document) -> list[dict]:
     desired_d = raw.get('desired_deliveries')
     has_legacy = 'min_deliveries' in raw or 'max_deliveries' in raw
     has_budget = 'attempt_budget' in raw or 'desired_deliveries' in raw
+    if has_budget and 'attempt_budget' not in raw:
+        _err(
+            f'{src_field}.attempt_budget',
+            'explicit finite attempt budget',
+            None,
+            'desired_deliveries requires attempt_budget; no attempt bound is inferred from a success goal',
+        )
     if has_legacy and has_budget:
         _err(
             src_field,
@@ -300,21 +307,22 @@ def delivery_info(document) -> dict:
         mode_source = 'default'
         defaults_applied.append({'field': 'delivery.mode', 'value': 'built', 'source': 'planner_default'})
 
+    if {'attempt_budget', 'desired_deliveries'} & block.keys():
+        errors = delivery_problems(document)
+        if errors:
+            raise ValueError('; '.join(row['reason'] for row in errors))
     raw_min = block.get('min_deliveries')
     raw_max = block.get('max_deliveries')
-    raw_budget = block.get('attempt_budget')
-    raw_desired = block.get('desired_deliveries')
     uses_attempt_budget = ('attempt_budget' in block or 'desired_deliveries' in block) and not (
         'min_deliveries' in block or 'max_deliveries' in block
     )
     if uses_attempt_budget:
-        desired_d = raw_desired if (_is_strict_int(raw_desired) and raw_desired >= 1) else 1
+        desired_d = block.get('desired_deliveries', 1)
         if declared and 'desired_deliveries' not in block:
             defaults_applied.append({'field': 'delivery.desired_deliveries', 'value': desired_d, 'source': 'planner_default'})
-        attempt_b = raw_budget if (_is_strict_int(raw_budget) and raw_budget >= 1) else desired_d
-        if declared and 'attempt_budget' not in block:
-            defaults_applied.append({'field': 'delivery.attempt_budget', 'value': attempt_b, 'source': 'planner_default'})
-        min_d = 1
+        attempt_b = block['attempt_budget']
+        # Compatibility counts describe guaranteed winners, not planned work-order sinks.
+        min_d = 0
         max_d = attempt_b
         budget_mode = 'attempt_budget'
     else:
@@ -347,6 +355,7 @@ def delivery_info(document) -> dict:
         'mode': mode,
         'source_only': mode == 'source_only',
         'budget_mode': budget_mode,
+        'explicit_legacy_bounds': bool('min_deliveries' in block or 'max_deliveries' in block),
         'min_deliveries': min_d,
         'max_deliveries': max_d,
         'distinct': distinct,
@@ -365,7 +374,7 @@ def delivery_info(document) -> dict:
             return info
         # This only relaxes the static minimum. A smaller grid cannot invalidate a static plan.
         if spec.is_auto:
-            if 1 <= min_d <= MAX_DELIVERIES and max_d <= MAX_DELIVERIES:
+            if (uses_attempt_budget or 1 <= min_d <= MAX_DELIVERIES) and max_d <= MAX_DELIVERIES:
                 info['matrix_wave'] = True
         elif uses_attempt_budget or spec.total >= min_d:
             info['matrix_wave'] = True
@@ -1799,7 +1808,11 @@ def grounding_problems(
                     )
 
     # 5. Delivery block validation (#115 / #133)
-    found.extend(delivery_problems(document))
+    delivery_errors = delivery_problems(document)
+    found.extend(delivery_errors)
+    if (delivery_errors and isinstance(document.get('delivery'), dict)
+            and ({'attempt_budget', 'desired_deliveries'} & document['delivery'].keys())):
+        return found
     dinfo = delivery_info(document)
     prov = provenance_info(document)
     if dinfo['declared']:
@@ -2457,6 +2470,8 @@ def to_contract(document):
             'max_deliveries': dinfo['max_deliveries'],
             'distinct': dinfo['distinct'],
             'declared': dinfo['declared'],
+            **({key: dinfo[key] for key in ('attempt_budget', 'desired_deliveries', 'budget_mode')}
+               if 'attempt_budget' in dinfo else {}),
             'model_pack': pinfo,
             'features': prov_meta['features'],
         }),

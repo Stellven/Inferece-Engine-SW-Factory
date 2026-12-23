@@ -52,6 +52,7 @@ STEP_FIELDS = {
     'id', 'kind', 'objective', 'depends_on', 'capsules', 'cc_hints',
     'parts', 'needs', 'feature', 'branch', 'arm', 'pack', 'candidate_id',
     'limits', 'criteria', 'outputs', 'workspace', 'relation', 'optional',
+    'review', 'verifier', 'evidence_obligations',
 }
 STEP_RELATIONS = frozenset({'independent_alternative', 'composed'})
 ROUTE_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$')
@@ -741,6 +742,19 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
             found.append(f'steps/{sid}/relation: must be one of {sorted(STEP_RELATIONS)}')
         if 'optional' in step and not isinstance(step['optional'], bool):
             found.append(f'steps/{sid}/optional: must be a boolean')
+        if 'review' in step and not isinstance(step['review'], bool):
+            found.append(f'steps/{sid}/review: must be a boolean')
+        if 'verifier' in step:
+            ver = step['verifier']
+            if not isinstance(ver, dict) or ('review' in ver and not isinstance(ver['review'], bool)):
+                found.append(f'steps/{sid}/verifier: must be an object with optional boolean review')
+        if 'evidence_obligations' in step:
+            ev = step['evidence_obligations']
+            if not isinstance(ev, list) or not all(
+                x in {'captured_input_and_output', 'invocation_observation', 'mandatory_checks', 'semantic_assessment'}
+                for x in ev
+            ):
+                found.append(f'steps/{sid}/evidence_obligations: must be a list of valid evidence obligation names')
         if 'needs' in step:
             nds = step['needs']
             if not isinstance(nds, list) or not all(_text(n) for n in nds):
@@ -763,6 +777,8 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
                     okind = (o or {}).get('kind') if isinstance(o, dict) else None
                     if not isinstance(oname, str) or not ID.fullmatch(oname) or okind not in OUTPUT_KINDS:
                         found.append(f'steps/{sid}/outputs: invalid output spec {o!r}')
+                    elif isinstance(o, dict) and 'review' in o and not isinstance(o['review'], bool):
+                        found.append(f'steps/{sid}/outputs/{oname}/review: must be a boolean')
         if 'workspace' in step and step['workspace'] not in {'none', 'read', 'write'}:
             found.append(f'steps/{sid}/workspace: must be none, read, or write')
         if 'branch' in step:

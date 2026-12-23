@@ -2401,6 +2401,7 @@ def revise_work_order_plan(
     *,
     task_input: dict,
     drop_optional_nodes: list[str] | tuple[str, ...] = (),
+    rewire_inputs: dict[str, list[dict]] | None = None,
     capability_hints: dict[str, list[str]] | None = None,
     reorder: list[str] | tuple[str, ...] | None = None,
     override_model_id: str | None = None,
@@ -2409,11 +2410,15 @@ def revise_work_order_plan(
 ) -> dict:
     """Apply a Scheduler work-order revision while enforcing immutable task constraints (#578).
 
-    Scheduler may adjust decomposition (dropping optional work), node ordering, and
-    capability hints within genuine task constraints. Mutations to model identity,
-    target profile, or final Lab correctness requirements are strictly rejected.
+    Scheduler may adjust decomposition (dropping optional work), explicitly rewire artifact
+    inputs, adjust node ordering, and add capability hints within genuine task constraints.
+    Mutations to model identity, target profile, or final Lab correctness requirements, as well
+    as dropping an optional producer without dropping or explicitly rewiring its consumers, are
+    strictly rejected. ``hands_to`` and all dependency/artifact routes are recomputed and
+    validated before returning.
     """
     import copy
+    from collections import deque
 
     subject = (task_input.get('subject') or {}) if isinstance(task_input, dict) else {}
     orig_model = str((subject.get('model') or {}).get('id') or (subject.get('model') or {}).get('name') or '')
@@ -2446,28 +2451,121 @@ def revise_work_order_plan(
         if 'optional_work=true' not in facts:
             raise ValueError(f'Cannot drop non-optional node {nid!r} during work-order revision')
     nodes = [n for n in nodes if n['node_id'] not in drop_set]
-    remaining_ids = {n['node_id'] for n in nodes}
+    remaining_by_id = {n['node_id']: n for n in nodes}
+    remaining_ids = set(remaining_by_id)
+
+    rewired_ids: set[str] = set()
+    if rewire_inputs:
+        for nid, new_inputs in rewire_inputs.items():
+            target_node = remaining_by_id.get(nid)
+            if target_node is None:
+                raise ValueError(f'Unknown or dropped node in rewire_inputs: {nid!r}')
+            if not isinstance(new_inputs, list) or not new_inputs or not all(
+                isinstance(inp, dict) and isinstance(inp.get('name'), str) and isinstance(inp.get('from'), str)
+                for inp in new_inputs
+            ):
+                raise ValueError(f'rewire_inputs[{nid!r}] must be a non-empty list of {{name, from}} input bindings')
+            target_node['inputs'] = copy.deepcopy(new_inputs)
+            rewired_preds: list[str] = []
+            for p in target_node.get('predecessors') or ():
+                if p not in drop_set and p not in rewired_preds:
+                    rewired_preds.append(p)
+            for inp in new_inputs:
+                ref = str(inp.get('from') or '')
+                if '.' in ref and not ref.startswith(('task:', 'contract:')):
+                    src_id = ref.partition('.')[0]
+                    if src_id not in rewired_preds:
+                        rewired_preds.append(src_id)
+            if rewired_preds:
+                target_node['predecessors'] = rewired_preds
+            else:
+                target_node.pop('predecessors', None)
+            rewired_ids.add(nid)
+
+    # Reject dangling dependencies or artifact inputs to dropped optional producers.
     for n in nodes:
-        if 'predecessors' in n:
-            n['predecessors'] = [p for p in n['predecessors'] if p in remaining_ids]
-            if not n['predecessors']:
-                n.pop('predecessors', None)
-        if 'inputs' in n:
-            n['inputs'] = [
-                inp for inp in n['inputs']
-                if '.' not in str(inp.get('from') or '')
-                or str(inp['from']).startswith(('task:', 'contract:'))
-                or str(inp['from']).partition('.')[0] in remaining_ids
-            ]
+        nid = n['node_id']
+        for inp in n.get('inputs') or ():
+            ref = str(inp.get('from') or '')
+            if '.' in ref and not ref.startswith(('task:', 'contract:')):
+                src_id = ref.partition('.')[0]
+                if src_id in drop_set:
+                    raise ValueError(
+                        f'Dropping optional producer {src_id!r} leaves {nid!r} with dangling artifact input {ref!r}; '
+                        f'drop {nid!r} as well or explicitly rewire it via rewire_inputs'
+                    )
+        dangling_preds = [p for p in (n.get('predecessors') or ()) if p in drop_set]
+        if dangling_preds:
+            raise ValueError(
+                f'Dropping optional producer(s) {dangling_preds} leaves {nid!r} with dangling predecessor(s); '
+                f'drop {nid!r} as well or explicitly rewire it via rewire_inputs'
+            )
 
     if capability_hints:
         for nid, hints in capability_hints.items():
-            target_node = next((n for n in nodes if n['node_id'] == nid), None)
+            target_node = remaining_by_id.get(nid)
             if target_node is None:
                 raise ValueError(f'Unknown node in capability_hints: {nid!r}')
             work = target_node.setdefault('work', {})
             merged = list(dict.fromkeys([*(work.get('helpful_ccs') or []), *hints]))[:12]
             work['helpful_ccs'] = merged
+
+    # Validate every dependency and artifact route across the revised DAG.
+    outputs_by_node = {
+        nid: {o['name']: o for o in (node.get('outputs') or ())}
+        for nid, node in remaining_by_id.items()
+    }
+    in_degree = {nid: 0 for nid in remaining_ids}
+    children: dict[str, list[str]] = {nid: [] for nid in remaining_ids}
+    for n in nodes:
+        nid = n['node_id']
+        nkind = n.get('kind', '')
+        accepted_kinds = plan_checks.ACCEPTS.get(nkind, set())
+        preds = list(n.get('predecessors') or ())
+        for pred in preds:
+            if pred == nid:
+                raise ValueError(f'Node {nid!r} cannot depend on itself')
+            if pred not in remaining_by_id:
+                raise ValueError(f'Node {nid!r} references unknown predecessor {pred!r}')
+            in_degree[nid] += 1
+            children[pred].append(nid)
+        upstream_artifact_inputs = 0
+        for inp in n.get('inputs') or ():
+            ref = str(inp.get('from') or '')
+            if ref.startswith(('task:', 'contract:')):
+                continue
+            src_id, sep, port = ref.partition('.')
+            if not sep or src_id not in remaining_by_id:
+                raise ValueError(f'Node {nid!r} input {ref!r} references missing producer {src_id!r}')
+            if src_id not in preds:
+                raise ValueError(f'Node {nid!r} input {ref!r} producer {src_id!r} is not in predecessors {preds}')
+            out_spec = outputs_by_node[src_id].get(port)
+            if out_spec is None:
+                raise ValueError(f'Node {nid!r} input {ref!r} references unknown output port {port!r} on {src_id!r}')
+            if accepted_kinds and out_spec.get('kind') not in accepted_kinds:
+                raise ValueError(
+                    f'Node {nid!r} ({nkind}) cannot accept output kind {out_spec.get("kind")!r} from {ref!r}'
+                )
+            if out_spec.get('kind') in {'diff', 'source_bundle', 'image', 'evidence'}:
+                upstream_artifact_inputs += 1
+        if nkind == 'deliver' and upstream_artifact_inputs == 0:
+            raise ValueError(
+                f'Delivery node {nid!r} has no upstream artifact input after revision; '
+                f'drop {nid!r} or rewire it to a remaining producer output'
+            )
+
+    # Reject cycles in the revised dependency graph.
+    queue = deque(nid for nid, deg in in_degree.items() if deg == 0)
+    visited = 0
+    while queue:
+        cur = queue.popleft()
+        visited += 1
+        for nxt in children[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(nodes):
+        raise ValueError('Revised work-order plan contains a dependency cycle')
 
     if reorder is not None:
         order_list = list(reorder)
@@ -2479,6 +2577,19 @@ def revise_work_order_plan(
                 if pos[pred] >= pos[n['node_id']]:
                     raise ValueError(f'reorder violates dependency {pred!r} -> {n["node_id"]!r}')
         nodes.sort(key=lambda n: pos[n['node_id']])
+
+    # Recompute hands_to on all remaining nodes and reject dead-end non-deliver producers.
+    for n in nodes:
+        nid = n['node_id']
+        if n.get('kind') == 'deliver':
+            n['hands_to'] = 'lab_manager'
+        else:
+            downstream = next((m['node_id'] for m in nodes if nid in (m.get('predecessors') or ())), '')
+            if not downstream:
+                raise ValueError(
+                    f'Non-deliver node {nid!r} has no downstream consumer after revision (dead-end producer)'
+                )
+            n['hands_to'] = downstream
 
     # Verify at least one deliver node survives and retains immutable Lab correctness obligations.
     delivers = [n for n in nodes if n.get('kind') == 'deliver']

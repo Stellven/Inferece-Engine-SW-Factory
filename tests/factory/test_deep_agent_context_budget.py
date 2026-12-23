@@ -778,3 +778,63 @@ def test_pinned_items_fallback_evict_cleanly_when_pinned_alone_exceeds_budget():
     assert compacted[1] == msgs[1]
     assert compacted[-2:] == msgs[-2:]
     assert any('[context_compacted:' in str(m.get('content', '')) for m in compacted)
+
+
+def test_agy_delta_sessions_disables_auto_cap_and_omits_tool_window(monkeypatch):
+    dar, is_stub = _load_deep_agent_runtime()
+    if is_stub:
+        for name, mod in dar._test_openjiuwen_stubs.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+
+    # Truthy FACTORY_AGY_DELTA_SESSIONS leaves agy messages append-only (no 135 KB auto-cap).
+    for truthy in ('1', 'true', 'YES', 'on'):
+        assert dar.resolve_max_request_bytes(
+            'gemini-helium-medium',
+            env={'FACTORY_PINNED_PROVIDER': 'agy', 'FACTORY_AGY_DELTA_SESSIONS': truthy},
+        ) is None
+        assert dar.resolve_max_request_bytes(
+            'agy/gemini-helium-medium',
+            env={'FACTORY_AGY_DELTA_SESSIONS': truthy},
+        ) is None
+
+    # Unset / falsy / invalid values fail closed to the stateless 135,000 B cap.
+    for falsy in ('', '0', 'false', 'no', 'off', 'maybe'):
+        assert dar.resolve_max_request_bytes(
+            'gemini-helium-medium',
+            env={'FACTORY_PINNED_PROVIDER': 'agy', 'FACTORY_AGY_DELTA_SESSIONS': falsy},
+        ) == 135_000
+    assert dar.resolve_max_request_bytes(
+        'gemini-helium-medium',
+        env={'FACTORY_PINNED_PROVIDER': 'agy'},
+    ) == 135_000
+
+    # Explicit FACTORY_AGENT_MAX_REQUEST_BYTES still overrides even when delta sessions are enabled.
+    assert dar.resolve_max_request_bytes(
+        'gemini-helium-medium',
+        env={
+            'FACTORY_PINNED_PROVIDER': 'agy',
+            'FACTORY_AGY_DELTA_SESSIONS': '1',
+            'FACTORY_AGENT_MAX_REQUEST_BYTES': '80000',
+        },
+    ) == 80_000
+
+    # Full actor build with delta sessions enabled: NO ContextProcessorRail (no prefix mutation / no 480-char trim)
+    # and NO auto 135 KB compaction model wrapper.
+    monkeypatch.setenv('FACTORY_PINNED_PROVIDER', 'agy')
+    monkeypatch.setenv('FACTORY_AGY_DELTA_SESSIONS', '1')
+    monkeypatch.delenv('FACTORY_AGENT_MAX_REQUEST_BYTES', raising=False)
+    _agent, rails = dar.build_factory_deep_agent(
+        role='actor',
+        api_key='k',
+        base_url='http://127.0.0.1:18868/v1',
+        model_name='gemini-helium-medium',
+        system_prompt='actor sys',
+    )
+    assert not any(type(r).__name__ == 'ContextProcessorRail' for r in rails)
+    model = dar.build_openai_model('k', 'http://127.0.0.1:18868/v1', 'gemini-helium-medium', retry_transport=False)
+    assert getattr(model, '_max_request_bytes', None) is None
+
+    # Disabling delta sessions reverts cleanly to the stateless 135,000 B cap.
+    monkeypatch.setenv('FACTORY_AGY_DELTA_SESSIONS', '0')
+    stateless_model = dar.build_openai_model('k', 'http://127.0.0.1:18868/v1', 'gemini-helium-medium', retry_transport=False)
+    assert getattr(stateless_model, '_max_request_bytes', None) == 135_000

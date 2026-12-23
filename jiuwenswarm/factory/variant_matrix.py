@@ -1380,13 +1380,16 @@ def plan_dimensional_wave(
         anchor, candidates = None, []
         for combo, pack_id in admissible_combos:
             if combo.choices == anchor_choices:
-                anchor = combo
+                if anchor_choices == stock_choices and not include_stock_control:
+                    stock_control = combo
+                else:
+                    anchor = combo
             elif combo.choices == stock_choices and anchor_choices != stock_choices:
                 stock_control = combo
             else:
                 candidates.append((combo, pack_id))
         anchors = [anchor] if anchor is not None else []
-        if stock_control is not None and (include_stock_control or not anchors):
+        if stock_control is not None and include_stock_control:
             anchors.append(stock_control)
 
         scored = []
@@ -1407,7 +1410,10 @@ def plan_dimensional_wave(
         scored.sort(key=lambda item: (
             -item[0],
             -item[1] if math.isfinite(item[1]) else math.inf,
-            sum(option is not baseline[slot.name] for slot, option in item[2].selections) if priority else 0,
+            # On equal scores, test single-lane ablations before multi-lane mixes
+            # while keeping matrix_prediction's frozen native tie-break untouched.
+            sum(option is not baseline[slot.name] for slot, option in item[2].selections)
+            if (priority or (matrix_prediction is None and not include_stock_control)) else 0,
             tuple(item[2].choices.items()),
         ))
 
@@ -1442,6 +1448,13 @@ def plan_dimensional_wave(
         else:
             acquisition = None
         selected.extend(choose(acquisition))
+        if (
+            not include_stock_control
+            and stock_control is not None
+            and len(selected) < limit
+            and matrix_prediction is None
+        ):
+            selected.append(stock_control)
         if accept_combo is not None:
             if matrix_prediction is not None:
                 raise ValueError('Composition backfill cannot change a frozen prediction decision')
@@ -1459,6 +1472,13 @@ def plan_dimensional_wave(
                 anchor_count = len(selected)
                 budget = limit - anchor_count
                 selected.extend(choose(None))
+                if (
+                    not include_stock_control
+                    and stock_control is not None
+                    and len(selected) < limit
+                    and accepted.get(tuple(stock_control.choices.items()), True)
+                ):
+                    selected.append(stock_control)
 
         if telemetry_out is not None:
             score_by_choices = {

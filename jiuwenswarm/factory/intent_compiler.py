@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 import contextlib
 import contextvars
+import copy
 import functools
 import hashlib
 import importlib.util
@@ -38,8 +39,6 @@ from .redact import sanitize
 from . import ai_planner, footage, intent_prompt, model_catalog, requirements as req
 from .variant_matrix import parse_dimension_shape, parse_dimension_spec
 
-build_delta_prompt = intent_prompt.build_delta_prompt
-
 ROUNDS = 3
 
 
@@ -56,6 +55,10 @@ MAX_DELIVERIES = 4096
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
 INSPECT_TYPES_BATCH_SIZE = 64
+MAX_AUTO_SCOPE_TYPES = 4
+MAX_AUTO_INSPECTED_TOTAL = 20
+MAX_FEEDBACK_ERRORS_CHARS = 32000
+MAX_FEEDBACK_YAML_CHARS = 16000
 DEFAULT_TRANSIENT_RETRIES = 2
 DEFAULT_RETRY_BACKOFF_S = 0.5
 RESOURCE_ID = re.compile(r'[a-z0-9][a-z0-9-]*')
@@ -69,100 +72,32 @@ INTENT_ID = re.compile(r'^intent-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$')
 DEFAULT_TARGET = 'spec/muse-spark-open-on-dgx-spark/target'
 
 SYSTEM = """You are the Intent Compiler semantic decision author for an inference software factory.
-Read the pinned System Ontology Skill instructions, reference rules, ground.yaml packet, and
-verbatim node-type definitions, then author ONE valid `intent.decision/1` YAML document (`decision.yaml`).
+Read the pinned System Ontology Skill instructions, reference rules, ground.yaml packet,
+Active Ground Constraints, and verbatim node-type definitions, then author ONE valid
+`intent.decision/1` YAML document (`decision.yaml`).
 Follow every rule strictly:
 - Copy `change.form_added`, `change.takes`, `change.gives`, `change.owns_state`, `stays.forms`,
-  and `stays.choices` VERBATIM from the `intent_compile.py type` definitions provided.
-- Only quote standalone YAML scalar values `"off"` and `"on"` (e.g. `default: "off"`); NEVER put double quotes around the English word on/off inside an already-quoted sentence.
-- Use pure block-style YAML with 2-space indentation; NEVER use inline flow mappings (`{...}`).
-- Keep `scope.parts` minimal (only the 1-3 parts directly changed or explicitly relied on — do NOT list unused parts).
-- For `objective.kind: improve`, NEVER put `role: changed` in `scope.parts` (use ONLY `role: relied_on`), and ALWAYS include `form: provide` obligations for `DECLARE`, `IMPLEMENT`, `BUILD`, `EVIDENCE` (`from: {origin: kind, item: ...}`) plus at least one `output_level` obligation (`from: {origin: output_level}`). Do not lock `memory-planning` as `relied_on`.
-- For numeric quantities (throughput, memory, latency, quality scores), use numeric `bound.relation` (`above_ref`, `below_ref`, `at_least`, `at_most`) — NEVER boolean `holds`. Never write `--flags` inside `arms.settings`.
-- Every `because_quote` MUST be an exact verbatim substring of the user request text, and every `form_added`/`takes`/`gives`/`owns_state`/`stays.forms`/`stays.choices` MUST be copied word-for-word from the provided type definitions.
-- Follow this minimal valid `intent.decision/1` skeleton (note: `relied_on` parts only need `node_type`, `role`, `why` — omit `stays` and `change` on `relied_on` parts):
-```yaml
-schema: intent.decision/1
-request_id: <request-id>
-objective:
-  kind: improve
-  in_target_terms:
-    requirements: [<req-id>]
-    relation: above_ref
-    optional: true
-    aims_at: <goal>
-    observed_by: <how measured>
-  features:
-    - id: <feature-id>
-      default_on: false
-      opt_in: <capability opt-in description>
-      optional: true
-      description: <description>
-scope:
-  parts:
-    - node_type: <type-from-menu>
-      role: relied_on
-      why: <why>
-arms:
-  list:
-    - id: stock
-      role: stock
-      is: <baseline engine description without filenames>
-      settings: <stock settings>
-    - id: candidate-1
-      role: candidate
-      from: stock
-      is: <candidate description>
-      settings: <candidate settings>
-  held_equal: [<invariant>]
-  recorded_settings: [<recorded>]
-not_observed:
-  - requirement: <unobserved-target-req>
-    because: <reason>
-obligations:
-  - id: O1
-    form: provide
-    statement: <statement>
-    from:
-      origin: agent
-      item: STOCK-INVENTORY
-    deliverable:
-      kind: description
-    judged_by: inspection
-    verdict:
-      rule: <rule>
-      instrument: <instrument>
-  - id: O2
-    form: bound
-    statement: <statement>
-    from:
-      origin: target_requirement
-      requirement: <req-id>
-      as: guard
-    observe: <what is observed>
-    arms: [stock, candidate-1]
-    bound:
-      relation: holds
-      basis: absolute
-    judged_by: comparison
-    verdict:
-      rule: <rule>
-      instrument: <plain instrument name without N-* IDs>
-  - id: O3
-    form: invariant
-    statement: Preserve output-level exact accuracy across stock and candidate arms.
-    from:
-      origin: output_level
-    observe: output-level greedy token parity
-    arms: [stock, candidate-1]
-    judged_by: comparison
-    verdict:
-      rule: Exact token-for-token parity holds across all prompts.
-      instrument: deterministic greedy parity harness
-```
-- NEVER write invented `N-*` or `U-*` IDs inside `verdict.instrument` or `depends_on`; use plain descriptive instrument names.
-- Copy request quotes verbatim. Translate flags and filenames into capability terms in authored fields.
-  Use logical resource IDs for local inputs. Host paths are forbidden throughout the contract.
+  `stays.choices`, and every `because_quote` / `from.quote` / `from.doc.quote` VERBATIM from the provided type
+  definitions or cited source text (never empty or paraphrased).
+- For obligations grounded in an attached document (`workspace_resources.documents`), use
+  `from: {origin: document, doc: {doc_id, chunk_id, quote}}` (`quote` 8-300 chars copied verbatim from that chunk;
+  omit `sha256` because the assembler pins it from `request.json` and rejects mismatches; never use `from.quote`
+  for attached documents). `OPT-ON`, `ACTS`, and `stays.because_quote` remain strictly `request.description` quotes.
+- Quote standalone YAML scalar values `"off"` and `"on"` and string values containing colons,
+  key-value phrases, or special characters; NEVER put unescaped double quotes inside an
+  already-quoted sentence. Prefer pure block-style YAML with 2-space indentation.
+- Keep `scope.parts` minimal (only the 1-3 parts directly changed or explicitly relied on —
+  do NOT list unused parts). Omit `stays` and `change` on `role: relied_on` parts.
+- Match `objective.kind`, arms, and owed obligations to `references/checks.yaml` and the Active
+  Ground Constraints section (which reflects the current target, inventory freshness, local
+  workspace, delivery mode, and requirement policies). Omit `bound.basis` (the assembler derives it).
+- NEVER write invented `N-*` or `U-*` IDs inside `verdict.instrument` or `depends_on`; use only
+  IDs declared in `ground.yaml` or `extra_needs`/`extra_undecided`.
+- Use logical resource IDs for local inputs. Host paths are forbidden throughout the contract.
+  NEVER mention engine repository names, source filenames, extensions (e.g. `.c`, `.cpp`, `.cu`,
+  `.py`), URLs, or CLI `--flag` tokens in authored prose such as `deliverable.named`,
+  `arms.settings`, `recorded_settings`, or `observed.definition`; translate to capability terms
+  (structured `objective.features[].opt_in`/`opt_out`/`flag` fields are exempt).
 - Use a parent comparison arm only when the grounding packet pins parent provenance
   with a commit, tree, source digest, or engine identity. Take that identity from
   grounding even when the request mentions a champion or previous winner. If the
@@ -173,7 +108,7 @@ obligations:
   out of every authored field, including `statement`, `verdict.rule`, `deliverable.named`, `arms.settings`,
   `recorded_settings`, `observed.definition`, `scope.parts.why` and `open.needs.says`. Use descriptions
   such as "the pinned inference engine", "the baseline build" or "the target model". Preserve required verbatim quotes.
-- When `verify` reports `[SOURCE]` or `[COVER]` findings, copy the exact verbatim strings from the `intent_compile.py type` definitions and ensure every target requirement (including `opt_in_default_off`) is either observed or listed in `not_observed`.
+- When `verify` reports findings, fix every reported `[TAG]` line directly (targeted hints are supplied with retry feedback).
 - Reply with the decision in a YAML fence, or one JSON/YAML tool request per turn:
   {"inspect_types": ["id1", "id2"]} for verbatim node type definitions.
   {"read_doc": "doc-id"} for a table of contents, or {"read_doc": {"doc_id": "doc-id", "chunk": "C1,C2"}}.
@@ -308,8 +243,8 @@ def _ontology_fingerprint(onto: Path) -> str:
     return hasher.hexdigest()
 
 
-def _repo_policy(ontology_dir: str | Path | None = None):
-    rel = Path('compiler') / 'scripts' / 'repo_policy.py'
+def _ontology_script(filename: str, ontology_dir: str | Path | None = None):
+    rel = Path('compiler') / 'scripts' / filename
     candidates = (
         *((ontology_root(ontology_dir) / rel,) if ontology_dir else ()),
         ontology_root() / rel,
@@ -318,6 +253,14 @@ def _repo_policy(ontology_dir: str | Path | None = None):
     )
     path = next((cand.resolve() for cand in candidates if cand.is_file()), (_bundled_ontology_root() / rel).resolve())
     return _load_script(path)
+
+
+def _repo_policy(ontology_dir: str | Path | None = None):
+    return _ontology_script('repo_policy.py', ontology_dir)
+
+
+def _is_none_sentinel(value: Any, ontology_dir: str | Path | None = None) -> bool:
+    return bool(_ontology_script('grounding_checks.py', ontology_dir).is_none_sentinel(value))
 
 
 def _load_script(path: Path):
@@ -477,14 +420,17 @@ def _call_run_cli(
     timeout: int = 120,
     cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Invoke ``_run_cli`` passing ``cancel_event`` when supported (preserving monkeypatched test stubs)."""
-    if cancel_event is not None:
-        if cancel_event.is_set():
-            raise RunCancelledError('Intent compilation cancelled')
-        params = inspect.signature(_run_cli).parameters
-        if 'cancel_event' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return _run_cli(args, onto=onto, timeout=timeout, cancel_event=cancel_event)
-    return _run_cli(args, onto=onto, timeout=timeout)
+    """Invoke ``_run_cli`` passing ``cancel_event``/``timeout`` when supported (preserving monkeypatched test stubs)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelledError('Intent compilation cancelled')
+    params = inspect.signature(_run_cli).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {'onto': onto}
+    if 'timeout' in params or has_var_kw:
+        kwargs['timeout'] = timeout
+    if cancel_event is not None and ('cancel_event' in params or has_var_kw):
+        kwargs['cancel_event'] = cancel_event
+    return _run_cli(args, **kwargs)
 
 
 def doctor(
@@ -492,6 +438,7 @@ def doctor(
     ontology_dir: str | Path | None = None,
     target: str = DEFAULT_TARGET,
     use_cache: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run ``intent_compile.py doctor`` and return structured readiness (cached by ontology fingerprint)."""
     onto = ontology_root(ontology_dir)
@@ -512,7 +459,12 @@ def doctor(
             'output': '',
         }
     else:
-        proc = _run_cli(['doctor', '--ontology', str(onto), '--target', target], onto=onto, timeout=60)
+        proc = _call_run_cli(
+            ['doctor', '--ontology', str(onto), '--target', target],
+            onto=onto,
+            timeout=60,
+            cancel_event=cancel_event,
+        )
         out = (proc.stdout or '').strip()
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
         ready = proc.returncode == 0 and bool(lines) and lines[-1] == 'READY'
@@ -708,6 +660,58 @@ def _inspect_type_batch(
     return [*left_chunks, *right_chunks], [*left_failed, *right_failed]
 
 
+def _merge_type_yaml_chunks(chunks: list[str], extra_missing: Iterable[str] = ()) -> str:
+    """Merge one or more ``intent_compile.py type`` YAML outputs into a single deduplicated document."""
+    extra_sorted = sorted(dict.fromkeys(m for m in extra_missing if isinstance(m, str) and m))
+    if not chunks:
+        if extra_sorted:
+            return yaml.safe_dump({'missing': extra_sorted, 'types': []}, sort_keys=False, allow_unicode=True).strip()
+        return ''
+
+    parsed_docs: list[dict[str, Any]] = []
+    can_merge = True
+    for chunk in chunks:
+        try:
+            loaded = yaml.safe_load(chunk)
+        except (yaml.YAMLError, ValueError):
+            can_merge = False
+            break
+        if isinstance(loaded, dict) and isinstance(loaded.get('types'), list):
+            parsed_docs.append(loaded)
+        else:
+            can_merge = False
+            break
+
+    if can_merge and parsed_docs:
+        if len(parsed_docs) == 1 and not extra_sorted:
+            return chunks[0]
+        merged_types: list[Any] = []
+        seen_type_ids: set[str] = set()
+        merged_missing: set[str] = set(extra_sorted)
+        effect_levels: Any = None
+        for doc in parsed_docs:
+            if effect_levels is None and 'effect_levels' in doc:
+                effect_levels = doc['effect_levels']
+            for miss in doc.get('missing') or []:
+                if isinstance(miss, str) and miss:
+                    merged_missing.add(miss)
+            for item in doc.get('types') or []:
+                tid = item.get('id') if isinstance(item, dict) else None
+                if isinstance(tid, str):
+                    if tid in seen_type_ids:
+                        continue
+                    seen_type_ids.add(tid)
+                merged_types.append(item)
+        merged: dict[str, Any] = {}
+        if effect_levels is not None:
+            merged['effect_levels'] = effect_levels
+        merged['missing'] = sorted(merged_missing)
+        merged['types'] = merged_types
+        return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).strip()
+
+    return '\n---\n'.join(chunks)
+
+
 def inspect_node_types(
     type_ids: list[str],
     *,
@@ -740,54 +744,7 @@ def inspect_node_types(
         chunks.extend(batch_chunks)
         failed_ids.extend(batch_failed)
 
-    extra_missing = sorted(dict.fromkeys([*invalid_ids, *failed_ids]))
-    if not chunks:
-        if extra_missing:
-            return yaml.safe_dump({'missing': extra_missing, 'types': []}, sort_keys=False, allow_unicode=True).strip()
-        return ''
-
-    parsed_docs: list[dict[str, Any]] = []
-    can_merge = True
-    for chunk in chunks:
-        try:
-            loaded = yaml.safe_load(chunk)
-        except yaml.YAMLError:
-            can_merge = False
-            break
-        if isinstance(loaded, dict) and isinstance(loaded.get('types'), list):
-            parsed_docs.append(loaded)
-        else:
-            can_merge = False
-            break
-
-    if can_merge and parsed_docs:
-        if len(parsed_docs) == 1 and not extra_missing:
-            return chunks[0]
-        merged_types: list[Any] = []
-        seen_type_ids: set[str] = set()
-        merged_missing: set[str] = set(extra_missing)
-        effect_levels: Any = None
-        for doc in parsed_docs:
-            if effect_levels is None and 'effect_levels' in doc:
-                effect_levels = doc['effect_levels']
-            for miss in doc.get('missing') or []:
-                if isinstance(miss, str) and miss:
-                    merged_missing.add(miss)
-            for item in doc.get('types') or []:
-                tid = item.get('id') if isinstance(item, dict) else None
-                if isinstance(tid, str):
-                    if tid in seen_type_ids:
-                        continue
-                    seen_type_ids.add(tid)
-                merged_types.append(item)
-        merged: dict[str, Any] = {}
-        if effect_levels is not None:
-            merged['effect_levels'] = effect_levels
-        merged['missing'] = sorted(merged_missing)
-        merged['types'] = merged_types
-        return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).strip()
-
-    return '\n---\n'.join(chunks)
+    return _merge_type_yaml_chunks(chunks, [*invalid_ids, *failed_ids])
 
 
 def _json_or_str_arg(value: Any) -> str | None:
@@ -828,8 +785,9 @@ def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
     schema_path = ontology_root(ontology_dir) / 'compiler' / 'references' / 'task-input.schema.json'
     if not schema_path.is_file():
         schema_path = _bundled_ontology_root() / 'compiler' / 'references' / 'task-input.schema.json'
-    definitions = json.loads(schema_path.read_text(encoding='utf-8'))['$defs']
-    base_schema = definitions['compile_options']
+    raw_schema = json.loads(schema_path.read_text(encoding='utf-8'))
+    definitions = raw_schema['$defs']
+    base_schema = raw_schema['properties']['compile_options']
     props = dict(base_schema['properties'])
     for key in ('delivery_count', 'min_deliveries', 'max_deliveries'):
         props[key] = {'type': 'integer', 'minimum': 1, 'maximum': MAX_DELIVERIES}
@@ -1044,6 +1002,1132 @@ def build_system_prompt(onto: Path | str | None = None, *, use_cache: bool = Tru
     return rendered
 
 
+_TAG_REPAIR_HINTS: dict[str, str] = {
+    'USED': 'Remove unused `relied_on` entries from `scope.parts` (or reference them verbatim by hyphenated `node_type` in `obligations`, `arms.recorded_settings`, or `objective.in_target_terms.changes`), and drop unused arms/needs/undecided items.',
+    'FORBIDDEN': 'Repair hint for [FORBIDDEN] — remove engine repository names, source filenames/extensions, URLs, host paths, and CLI `--flag` tokens from every authored field, including `statement`, `verdict.rule`, `observed.definition`, `arms.settings`, `scope.parts.why`, and `open.needs.says`; use capability terms such as "the pinned inference engine" or "the target model" (CLI switches belong only in `objective.features[].opt_in`/`opt_out`/`flag`).',
+    'SOURCE': 'Copy verbatim strings from `ground.yaml` and the provided node-type definitions; make every `because_quote` / `from.quote` an exact non-empty substring of its cited source. For attached documents, use `from: {origin: document, doc: {doc_id, chunk_id, quote}}` (8-300 chars anchored verbatim in that exact single chunk; omit `sha256` or match `request.json`).',
+    'COVER': 'Ensure every target requirement is both covered by an obligation or explicitly listed in `not_observed` with a reason.',
+    'DIRECTION': 'Match `bound.relation` to the requirement `_polarity` (`lower_is_better` vs `higher_is_better`); use `holds` only for `behavior` requirements, never numeric quantities.',
+    'BINDING': 'Follow Active Ground Constraints for `output_level` and target-requirement verdicts: withhold only items marked undecided in `ground.yaml`, and emit decisive `verdict.rule` where policy is already set.',
+    'LEVEL': 'Omit `can_reach`/`through` on `output_level` under open means, stale inventory, or unverified local workspace.',
+    'DEPENDENCY': 'Ensure `build` depends on `source_change`, `evidence` depends on `build` (or `source_change` in `source_only`), no cycles, no self-settling, and only declared `N-*`/`O*` IDs.',
+    'MUST': 'Include verbatim `must`-rule obligations (`form: report`, `judged_by: review`, `verdict.opinion`) or `MUST-DECLARED` under open means.',
+    'SCOPE_HONESTY': 'Remove duplicate `node_type` entries in `scope.parts`, do not name `changed` parts under open means, and do not pre-lock primary change candidates as `relied_on`.',
+    'COMPARABLE': 'When no comparable stored evidence exists, include the baseline need from `ground.yaml` in `depends_on` for baseline-comparing obligations.',
+    'INSTRUMENT': 'Use `form: report` + `verdict.opinion` for `judged_by: review`, and list every `N-inst-*` cited in `verdict.instrument` inside `depends_on`.',
+    'KIND': 'Satisfy every owed obligation item and required arm pairing for the chosen `objective.kind`.',
+    'SHAPE': 'Match `references/decision.schema.json` (required fields, value types, no unknown keys).',
+}
+_TAG_ALIASES: dict[str, str] = {
+    'DECISION-SHAPE': 'SHAPE',
+}
+_FINDING_LINE_RE = re.compile(r'^\s*\[([A-Z][A-Z0-9_-]*)\]\s*(.*)$')
+_FINDING_PATH_MSG_RE = re.compile(r'^(/(?:\S*)|[A-Za-z0-9_.-]+#/\S*):\s+(.*)$')
+_ADDITIONAL_PROPS_RE = re.compile(r'Additional properties are not allowed \(([^)]*)\)', re.I)
+_UNEXPECTED_PROP_NAME_RE = re.compile(r"'([^']+)'")
+# Matches check_core.py's canonical ASCII identifier boundary (P2-01).
+PART_ID_BOUNDARY_FMT = r'(?<![A-Za-z0-9_-]){}(?![A-Za-z0-9_-])'
+_MAX_INVENTORY_ITEMS = 24
+_MAX_INVENTORY_FINDINGS = 16
+
+
+def _normalize_finding_tag(raw_tag: str) -> str:
+    tag = (raw_tag or '').strip().upper()
+    return _TAG_ALIASES.get(tag, tag)
+
+
+def _split_finding_body(body: str) -> tuple[str, str]:
+    text = (body or '').strip()
+    if m := _FINDING_PATH_MSG_RE.match(text):
+        return m.group(1), m.group(2).strip()
+    return '', text
+
+
+def _parse_findings(
+    errors_text: str,
+    check_findings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Return canonical structured findings merged from structured check.json and text lines."""
+    results: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for rec in check_findings or ():
+        if not isinstance(rec, dict):
+            continue
+        raw_tag = str(rec.get('raw_tag') or rec.get('tag') or '').strip().upper()
+        if not raw_tag:
+            continue
+        tag = _normalize_finding_tag(raw_tag)
+        path = str(rec.get('path') or '').strip()
+        message = str(rec.get('message') or '').strip()
+        key = (tag, path, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {k: v for k, v in rec.items() if k not in ('tag', 'raw_tag', 'path', 'message')}
+        entry.update({'raw_tag': raw_tag, 'tag': tag, 'path': path, 'message': message})
+        results.append(entry)
+    for line in (errors_text or '').splitlines():
+        m = _FINDING_LINE_RE.match(line)
+        if not m:
+            continue
+        raw_tag = m.group(1).strip().upper()
+        tag = _normalize_finding_tag(raw_tag)
+        path, message = _split_finding_body(m.group(2))
+        key = (tag, path, message)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append({'raw_tag': raw_tag, 'tag': tag, 'path': path, 'message': message})
+    return results
+
+
+def _load_decision_schema(onto: Path | str | None = None) -> dict[str, Any] | None:
+    rel = Path('compiler') / 'references' / 'decision.schema.json'
+    candidates = (
+        *((ontology_root(onto) / rel,) if onto else ()),
+        ontology_root() / rel,
+        _bundled_ontology_root() / rel,
+    )
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            loaded = json.loads(cand.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(loaded, dict):
+            return loaded
+    return None
+
+
+def _resolve_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    seen_refs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    if not isinstance(node, dict):
+        return {}
+    ref = node.get('$ref')
+    if isinstance(ref, str) and ref.startswith('#/$defs/') and ref not in seen_refs:
+        target = defs.get(ref.removeprefix('#/$defs/'))
+        if isinstance(target, dict):
+            resolved = _resolve_schema_node(target, defs, seen_refs | {ref})
+            if len(node) == 1:
+                return resolved
+            merged = dict(resolved)
+            for k, v in node.items():
+                if k != '$ref':
+                    merged[k] = v
+            return merged
+    return node
+
+
+def _not_forbids_prop(not_node: Any, prop_name: str) -> bool:
+    if not isinstance(not_node, dict):
+        return False
+    req_list = not_node.get('required')
+    if isinstance(req_list, list) and prop_name in req_list:
+        return True
+    for branch_key in ('anyOf', 'oneOf'):
+        branches = not_node.get(branch_key)
+        if isinstance(branches, list) and any(_not_forbids_prop(b, prop_name) for b in branches):
+            return True
+    return False
+
+
+def _forbidden_conditions_for_prop(obj_schema: dict[str, Any], prop_name: str) -> list[str]:
+    conds: list[str] = []
+    candidates = [obj_schema]
+    all_of = obj_schema.get('allOf')
+    if isinstance(all_of, list):
+        candidates.extend(item for item in all_of if isinstance(item, dict))
+    for cand in candidates:
+        if_node = cand.get('if')
+        then_node = cand.get('then')
+        if not isinstance(if_node, dict) or not isinstance(then_node, dict):
+            continue
+        if not _not_forbids_prop(then_node.get('not'), prop_name):
+            continue
+        if_props = if_node.get('properties')
+        if not isinstance(if_props, dict):
+            continue
+        parts = [
+            f'{k}: {v["const"]}'
+            for k, v in if_props.items()
+            if isinstance(v, dict) and 'const' in v
+        ]
+        if parts:
+            label = ', '.join(parts)
+            if label not in conds:
+                conds.append(label)
+    return conds
+
+
+def _schema_property_placements(schema: dict[str, Any], prop_name: str) -> list[tuple[str, list[str]]]:
+    defs = schema.get('$defs') if isinstance(schema.get('$defs'), dict) else {}
+    found: list[tuple[str, list[str]]] = []
+    seen_paths: set[str] = set()
+
+    def _walk(node: Any, path: str, active_refs: frozenset[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        ref = node.get('$ref')
+        if isinstance(ref, str) and ref.startswith('#/$defs/'):
+            if ref in active_refs:
+                return
+            next_refs = active_refs | {ref}
+            resolved = _resolve_schema_node(node, defs, active_refs)
+        else:
+            next_refs = active_refs
+            resolved = node
+        props = resolved.get('properties')
+        if isinstance(props, dict):
+            if prop_name in props:
+                display = path or '/'
+                if display not in seen_paths:
+                    seen_paths.add(display)
+                    found.append((display, _forbidden_conditions_for_prop(resolved, prop_name)))
+            for key, child in props.items():
+                child_path = f'{path}.{key}' if path else key
+                _walk(child, child_path, next_refs)
+        items = resolved.get('items')
+        if isinstance(items, dict):
+            _walk(items, f'{path}[]' if path else '[]', next_refs)
+        for comb in ('anyOf', 'oneOf', 'allOf'):
+            branches = resolved.get(comb)
+            if isinstance(branches, list):
+                for branch in branches:
+                    _walk(branch, path, next_refs)
+
+    _walk(schema, '', frozenset())
+    return found
+
+
+def _schema_allowed_keys_at_path(schema: dict[str, Any], pointer_path: str) -> list[str]:
+    defs = schema.get('$defs') if isinstance(schema.get('$defs'), dict) else {}
+    cur = _resolve_schema_node(schema, defs)
+    segments = [seg for seg in (pointer_path or '/').split('/') if seg]
+    for seg in segments:
+        cur = _resolve_schema_node(cur, defs)
+        if isinstance(cur.get('properties'), dict) and seg in cur['properties']:
+            cur = _resolve_schema_node(cur['properties'][seg], defs)
+        elif seg.isdigit() and isinstance(cur.get('items'), dict):
+            cur = _resolve_schema_node(cur['items'], defs)
+        else:
+            return []
+    props = cur.get('properties')
+    return list(props.keys()) if isinstance(props, dict) else []
+
+
+def _format_shape_guidance(
+    shape_findings: list[dict[str, Any]],
+    *,
+    onto: Path | str | None = None,
+) -> list[str]:
+    schema = _load_decision_schema(onto)
+    lines: list[str] = []
+    saw_generic = False
+    for finding in shape_findings:
+        raw_tag = finding.get('raw_tag') or 'SHAPE'
+        err_path = finding.get('path') or '/'
+        msg = finding.get('message') or ''
+        ap_match = _ADDITIONAL_PROPS_RE.search(msg)
+        bad_props = _UNEXPECTED_PROP_NAME_RE.findall(ap_match.group(1)) if ap_match else []
+        if not bad_props or schema is None:
+            if not saw_generic:
+                prefix = f'[{raw_tag}] '
+                base = _TAG_REPAIR_HINTS['SHAPE']
+                loc = f' (at `{err_path}`)' if finding.get('path') else ''
+                lines.append(f'- {prefix}{base}{loc}')
+                saw_generic = True
+            continue
+        for prop in dict.fromkeys(bad_props):
+            placements = _schema_property_placements(schema, prop)
+            if placements:
+                place_parts = []
+                for place_path, forbidden in placements:
+                    if forbidden:
+                        place_parts.append(f'`{place_path}` (forbidden when {", ".join(f"`{c}`" for c in forbidden)})')
+                    else:
+                        place_parts.append(f'`{place_path}`')
+                note = (
+                    f'Key `{prop}` is not allowed at `{err_path}` — valid schema placement: '
+                    f'{"; ".join(place_parts)}. Do NOT guess which scope part owns `{prop}`; '
+                    f'place it explicitly on the intended entry or remove it.'
+                )
+            else:
+                allowed = _schema_allowed_keys_at_path(schema, err_path)
+                allowed_text = ', '.join(f'`{k}`' for k in allowed) if allowed else 'see `references/decision.schema.json`'
+                note = (
+                    f'Key `{prop}` is not allowed at `{err_path}` — remove it or move it to a valid key. '
+                    f'Allowed keys at `{err_path}`: {allowed_text}.'
+                )
+            bullet = f'- [{raw_tag}] {note}'
+            if bullet not in lines:
+                lines.append(bullet)
+    return lines
+
+
+def _classify_obligations(decision_doc: dict[str, Any] | None) -> dict[str, list[str]]:
+    classes: dict[str, list[str]] = {'source_change': [], 'build': [], 'evidence': []}
+    obs = decision_doc.get('obligations') if isinstance(decision_doc, dict) else None
+    if not isinstance(obs, list):
+        return classes
+    for ob in obs:
+        if not isinstance(ob, dict) or not isinstance(ob.get('id'), str) or not ob['id'].strip():
+            continue
+        oid = ob['id'].strip()
+        deliv = ob.get('deliverable') if isinstance(ob.get('deliverable'), dict) else {}
+        dk = deliv.get('kind')
+        if dk == 'source_change':
+            classes['source_change'].append(oid)
+        elif dk == 'build' and deliv.get('named') != 'clean_rebuild':
+            classes['build'].append(oid)
+        elif dk == 'evidence':
+            classes['evidence'].append(oid)
+    for k in classes:
+        classes[k] = sorted(dict.fromkeys(classes[k]))
+    return classes
+
+
+def _effective_delivery_mode(
+    decision_doc: dict[str, Any] | None,
+    ground_doc: dict[str, Any] | None,
+    errors_text: str,
+) -> str:
+    if isinstance(decision_doc, dict) and isinstance(decision_doc.get('delivery'), dict):
+        mode = decision_doc['delivery'].get('mode')
+        if mode in ('source_only', 'built'):
+            return str(mode)
+    if isinstance(ground_doc, dict):
+        req_obj = ground_doc.get('request') if isinstance(ground_doc.get('request'), dict) else {}
+        grd = req_obj.get('grounding') if isinstance(req_obj.get('grounding'), dict) else {}
+        deliv = grd.get('delivery') if isinstance(grd.get('delivery'), dict) else {}
+        mode = deliv.get('mode')
+        if mode in ('source_only', 'built'):
+            return str(mode)
+    if 'source_only mode' in (errors_text or ''):
+        return 'source_only'
+    return 'built'
+
+
+def _format_dependency_guidance(
+    dep_findings: list[dict[str, Any]],
+    *,
+    decision_doc: dict[str, Any] | None = None,
+    ground_doc: dict[str, Any] | None = None,
+    errors_text: str = '',
+) -> list[str]:
+    inferred_avail = _classify_obligations(decision_doc)
+    has_any_inferred = any(inferred_avail.values())
+    has_structured = any(
+        isinstance(f.get('available_obligations'), dict) or f.get('missing_ancestor_class')
+        for f in dep_findings
+    )
+    if not has_structured and not has_any_inferred:
+        return [f'- [DEPENDENCY] {_TAG_REPAIR_HINTS["DEPENDENCY"]}']
+
+    lines: list[str] = []
+    for f in dep_findings:
+        raw_tag = f.get('raw_tag') or 'DEPENDENCY'
+        msg = str(f.get('message') or '')
+        mode = str(f.get('delivery_mode') or _effective_delivery_mode(decision_doc, ground_doc, errors_text))
+        avail_raw = f.get('available_obligations')
+        avail = {
+            k: list(avail_raw.get(k) or []) if isinstance(avail_raw, dict) else list(inferred_avail[k])
+            for k in ('source_change', 'build', 'evidence')
+        }
+        existing_builds = list(f['existing_build_ids']) if isinstance(f.get('existing_build_ids'), list) else list(avail['build'])
+        missing_cls = f.get('missing_ancestor_class')
+        if not missing_cls:
+            if 'must depend on build' in msg:
+                missing_cls = 'build'
+            elif 'must depend on source_change' in msg:
+                missing_cls = 'source_change'
+        oid = f.get('obligation_id')
+        if not oid and (m := re.match(r'^/obligations/([^/]+)/', str(f.get('path') or ''))):
+            oid = m.group(1)
+        if not missing_cls:
+            bullet = f'- [{raw_tag}] {_TAG_REPAIR_HINTS["DEPENDENCY"]}'
+            if bullet not in lines:
+                lines.append(bullet)
+            continue
+        target_ids = avail.get(missing_cls) or []
+        action = (
+            f'add an existing `{missing_cls}` obligation ID ({target_ids}) to `{oid or "the flagged obligation"}` `depends_on`'
+            if target_ids
+            else f'add a `{missing_cls}` obligation and wire `depends_on`'
+        )
+        chain_note = (
+            'When a `build` obligation exists, `evidence` must reach `build` (even in `source_only` mode), and `build` must reach `source_change`.'
+            if existing_builds
+            else ('In `source_only` mode with no `build` obligation, `evidence` must reach `source_change`.' if mode == 'source_only' else 'Ensure `build` depends on `source_change` and `evidence` depends on `build`.')
+        )
+        bullet = (
+            f'- [{raw_tag}] delivery_mode=`{mode}`, missing_ancestor_class=`{missing_cls}`, '
+            f'existing_build_ids={existing_builds}, '
+            f'available_obligations={{source_change: {avail["source_change"]}, build: {avail["build"]}, evidence: {avail["evidence"]}}}: '
+            f'{action}. {chain_note}'
+        )
+        if bullet not in lines:
+            lines.append(bullet)
+    return lines or [f'- [DEPENDENCY] {_TAG_REPAIR_HINTS["DEPENDENCY"]}']
+
+
+def _compact_list(items: list[str], limit: int = _MAX_INVENTORY_ITEMS) -> str:
+    if len(items) <= limit:
+        return ', '.join(items)
+    kept = items[:limit]
+    return f'{", ".join(kept)}, (+{len(items) - limit} more)'
+
+
+def _safe_load_decision_doc(previous_yaml: str | None, decision_doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(decision_doc, dict):
+        return decision_doc
+    if not previous_yaml or not previous_yaml.strip():
+        return None
+    try:
+        loaded = _load_decision_yaml(_quote_yaml11_arms(_reply_body(previous_yaml)))
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError, IndexError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _build_retry_preservation_inventory(
+    *,
+    decision_doc: dict[str, Any] | None,
+    ground_doc: dict[str, Any] | None,
+    checks_doc: dict[str, Any] | None,
+    findings: list[dict[str, Any]],
+    onto: Path | str | None = None,
+    errors_text: str = '',
+) -> str:
+    """Build a compact, deterministic inventory of required items, target requirements, existing bindings, and findings."""
+    sections: list[str] = []
+    obj = decision_doc.get('objective') if isinstance(decision_doc, dict) and isinstance(decision_doc.get('objective'), dict) else {}
+    raw_kind = obj.get('kind')
+    kind = str(raw_kind).strip() if isinstance(raw_kind, str) else ''
+    terms = obj.get('in_target_terms') if isinstance(obj.get('in_target_terms'), dict) else {}
+    optional = bool(terms.get('optional'))
+    delivery_mode = _effective_delivery_mode(decision_doc, ground_doc, errors_text)
+    raw_obs = decision_doc.get('obligations') if isinstance(decision_doc, dict) else None
+    obs = [o for o in raw_obs if isinstance(o, dict)] if isinstance(raw_obs, list) else []
+
+    raw_kinds = checks_doc.get('kinds') if isinstance(checks_doc, dict) else None
+    raw_kind_cfg = raw_kinds.get(kind) if kind and isinstance(raw_kinds, dict) else None
+    if isinstance(raw_kind_cfg, dict):
+        raw_owes = raw_kind_cfg.get('owes')
+        owes = raw_owes if isinstance(raw_owes, list) else []
+        raw_reqs_terms = terms.get('requirements')
+        if isinstance(raw_reqs_terms, list) and raw_reqs_terms:
+            aimed_ids = [r.strip() for r in raw_reqs_terms if isinstance(r, str) and r.strip()]
+        elif isinstance(terms.get('aims_at'), str) and terms['aims_at'].strip():
+            aimed_ids = [terms['aims_at'].strip()]
+        else:
+            aimed_ids = []
+        by_item: dict[str, list[dict[str, Any]]] = {}
+        for o in obs:
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            item = src.get('item')
+            if isinstance(item, str) and item:
+                by_item.setdefault(item, []).append(o)
+        required_labels: list[str] = []
+        optional_labels: list[str] = []
+        missing_labels: list[str] = []
+        for entry in owes:
+            if not isinstance(entry, dict) or not entry.get('item'):
+                continue
+            when = entry.get('when')
+            if (when == 'optional' and not optional) or (when == 'not_optional' and optional):
+                continue
+            item = str(entry['item'])
+            if when == 'not_source_only' and delivery_mode == 'source_only':
+                optional_labels.append(f'{item} (optional in source_only)')
+                continue
+            required_labels.append(item)
+            met_by = by_item.get(item, [])
+            if entry.get('per') == 'aimed_requirement' and aimed_ids:
+                for rid in aimed_ids:
+                    if not any(
+                        (isinstance(o.get('from'), dict) and o['from'].get('requirement') == rid)
+                        or (isinstance(o.get('deliverable'), dict) and o['deliverable'].get('named') == rid)
+                        for o in met_by
+                    ):
+                        missing_labels.append(f'{item} for {rid}')
+            elif not met_by:
+                missing_labels.append(item)
+        req_text = _compact_list(required_labels) if required_labels else 'none'
+        if optional_labels:
+            req_text += f' ({"; ".join(optional_labels)})'
+        sections.append(f'- Required obligation items (`objective.kind={kind}`, `delivery={delivery_mode}`): {req_text}')
+        sections.append(f'- Missing required obligation items: {_compact_list(missing_labels) if missing_labels else "none"}')
+
+    target = ground_doc.get('target') if isinstance(ground_doc, dict) and isinstance(ground_doc.get('target'), dict) else {}
+    raw_reqs = target.get('requirements') if isinstance(target.get('requirements'), list) else []
+    reqs_by_id = {
+        str(r['id']): r
+        for r in raw_reqs
+        if isinstance(r, dict) and isinstance(r.get('id'), str) and r['id'].strip()
+    }
+    if reqs_by_id:
+        ref_fn = None
+        try:
+            ref_fn = _ontology_script('grounding_checks.py', onto).obligation_referenced_reqs
+        except Exception:
+            ref_fn = None
+        cov_by_req: dict[str, list[str]] = {rid: [] for rid in reqs_by_id}
+        for o in obs:
+            oid = str(o.get('id') or '').strip() if isinstance(o.get('id'), str) else ''
+            if not oid:
+                continue
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+            raw_verifies = deliv.get('verifies')
+            verifies = [v for v in raw_verifies if isinstance(v, str)] if isinstance(raw_verifies, list) else []
+            matched: set[str] | None = None
+            if ref_fn is not None and (o.get('from') is None or isinstance(o.get('from'), dict)) and (
+                o.get('deliverable') is None or isinstance(o.get('deliverable'), dict)
+            ) and (raw_verifies is None or isinstance(raw_verifies, list)):
+                try:
+                    raw_matched = ref_fn(o, reqs_by_id)
+                    if isinstance(raw_matched, (set, list, tuple)):
+                        matched = {rid for rid in raw_matched if isinstance(rid, str) and rid in reqs_by_id}
+                except (TypeError, ValueError, AttributeError, KeyError):
+                    matched = None
+            if matched is None:
+                req_val = src.get('requirement')
+                matched = {
+                    rid for rid in [req_val, *verifies]
+                    if isinstance(rid, str) and rid in reqs_by_id
+                }
+            for rid in matched:
+                cov_by_req[rid].append(oid)
+        raw_not_obs = decision_doc.get('not_observed') if isinstance(decision_doc, dict) else None
+        not_obs = {
+            x['requirement']
+            for x in (raw_not_obs if isinstance(raw_not_obs, list) else [])
+            if isinstance(x, dict) and isinstance(x.get('requirement'), str)
+        }
+        flagged_uncovered = {
+            m.group(1)
+            for f in findings
+            if f.get('tag') == 'COVER' and (m := re.search(r'target requirement (\S+) is neither observed', f.get('message') or ''))
+        }
+        covered_labels: list[str] = []
+        uncovered_labels: list[str] = []
+        for rid in sorted(reqs_by_id):
+            rkind = str(reqs_by_id[rid].get('kind') or 'unknown')
+            if rid in not_obs and rid not in flagged_uncovered:
+                covered_labels.append(f'{rid}(not_observed)')
+            elif cov_by_req[rid] and rid not in flagged_uncovered:
+                covered_labels.append(f'{rid}({",".join(sorted(dict.fromkeys(cov_by_req[rid])))})')
+            else:
+                uncovered_labels.append(f'{rid} ({rkind})')
+        sections.append(f'- Mandatory target requirements: {_compact_list(sorted(reqs_by_id))}')
+        sections.append(f'- Uncovered target requirements: {_compact_list(uncovered_labels) if uncovered_labels else "none"}')
+        if covered_labels:
+            sections.append(f'- Covered target requirements to preserve: {_compact_list(covered_labels)}')
+
+    if obs:
+        ob_summaries: list[str] = []
+        for o in obs:
+            oid = str(o.get('id') or '').strip()
+            if not oid:
+                continue
+            tags: list[str] = []
+            src = o.get('from') if isinstance(o.get('from'), dict) else {}
+            if src.get('item'):
+                tags.append(str(src['item']))
+            if src.get('requirement'):
+                tags.append(f'req:{src["requirement"]}')
+            deliv = o.get('deliverable') if isinstance(o.get('deliverable'), dict) else {}
+            if deliv.get('kind'):
+                tags.append(str(deliv['kind']))
+            deps = [str(d) for d in (o.get('depends_on') or []) if isinstance(d, str)] if isinstance(o.get('depends_on'), list) else []
+            if deps:
+                tags.append(f'deps=[{",".join(deps)}]')
+            ob_summaries.append(f'{oid}({",".join(tags)})' if tags else oid)
+        if ob_summaries:
+            sections.append(f'- Existing obligations to preserve: {_compact_list(ob_summaries)}')
+
+    if isinstance(decision_doc, dict):
+        scope = decision_doc.get('scope') if isinstance(decision_doc.get('scope'), dict) else {}
+        parts = scope.get('parts') if isinstance(scope.get('parts'), list) else []
+        part_labels = [
+            f'{p["node_type"]}({p.get("role", "?")})'
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get('node_type'), str) and p['node_type'].strip()
+        ]
+        if part_labels:
+            sections.append(f'- Existing scope.parts to preserve: {_compact_list(part_labels)}')
+        arms = decision_doc.get('arms') if isinstance(decision_doc.get('arms'), dict) else {}
+        arm_list = arms.get('list') if isinstance(arms.get('list'), list) else []
+        arm_labels = [
+            f'{a["id"]}({a["role"]})' if a.get('role') else str(a['id'])
+            for a in arm_list
+            if isinstance(a, dict) and isinstance(a.get('id'), str) and a['id'].strip()
+        ]
+        if arm_labels:
+            sections.append(f'- Existing arms to preserve: {_compact_list(arm_labels)}')
+
+    if findings:
+        f_labels: list[str] = []
+        for f in findings[:_MAX_INVENTORY_FINDINGS]:
+            raw_tag = f.get('raw_tag') or f.get('tag') or 'FINDING'
+            path = f.get('path') or ''
+            msg = _clip_line(str(f.get('message') or ''), 120)
+            f_labels.append(f'[{raw_tag}] {path}: {msg}' if path else f'[{raw_tag}] {msg}')
+        if len(findings) > _MAX_INVENTORY_FINDINGS:
+            f_labels.append(f'(+{len(findings) - _MAX_INVENTORY_FINDINGS} more)')
+        sections.append('- Unresolved findings: ' + '; '.join(f_labels))
+
+    if not sections:
+        return ''
+    return '### Retry Preservation Inventory\n' + '\n'.join(sections)
+
+
+def _find_allowed_transformations_undecided(ground_doc: dict[str, Any] | None) -> str | None:
+    target = ground_doc.get('target') if isinstance(ground_doc, dict) else None
+    canon_u = target.get('canonical_target_undecided') if isinstance(target, dict) else None
+    for item in (canon_u if isinstance(canon_u, list) else []):
+        if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id'].strip():
+            about = item.get('about')
+            if isinstance(about, list) and 'contract.allowed_transformations' in about:
+                return item['id'].strip()
+    return None
+
+
+def _format_open_means_candidates(checks_doc: dict[str, Any] | None) -> str:
+    raw = checks_doc.get('open_means_primary_candidates') if isinstance(checks_doc, dict) else None
+    if not isinstance(raw, dict) or not raw:
+        return ''
+    parts = [
+        f'{qty}: {", ".join(str(p) for p in cands)}'
+        for qty, cands in raw.items()
+        if isinstance(cands, list) and cands
+    ]
+    return '; '.join(parts)
+
+
+def render_ground_constraints(
+    ground_doc: dict[str, Any],
+    checks_doc: dict[str, Any] | None = None,
+    *,
+    compact: bool = False,
+) -> str:
+    """Render target-specific decision constraints strictly from ``ground.yaml`` and ``checks.yaml``."""
+    if not isinstance(ground_doc, dict) or not ground_doc:
+        return ''
+    lines: list[str] = []
+    subj = ground_doc.get('subject') if isinstance(ground_doc.get('subject'), dict) else {}
+    eng = subj.get('engine') if isinstance(subj.get('engine'), dict) else {}
+    if eng:
+        inv_match = eng.get('inventory_matches_pinned')
+        stale_id = eng.get('canonical_stale_need_id')
+        dirty_id = eng.get('canonical_dirty_need_id')
+        if inv_match is False and isinstance(stale_id, str) and stale_id.strip():
+            lines.append(f'- Inventory stale: attach `{stale_id.strip()}` to declaration/source (omit `in_engine`/`acted_through`/`can_reach`/`through`).')
+        elif inv_match is True:
+            lines.append('- Inventory fresh: matches pin (no stale need).')
+        if isinstance(dirty_id, str) and dirty_id.strip():
+            lines.append(f'- Local workspace unverified: `{dirty_id.strip()}` (omit `acted_through`/`can_reach`/`through`).')
+
+    target = ground_doc.get('target') if isinstance(ground_doc.get('target'), dict) else {}
+    if target:
+        floor = target.get('equivalence_floor')
+        u_allowed = _find_allowed_transformations_undecided(ground_doc)
+        if 'equivalence_floor' in target or u_allowed:
+            if floor is None and u_allowed:
+                lines.append(f'- Output-level (`equivalence_floor: None`): `verdict.withheld: {u_allowed}` (`until_then: report`, `rule_once_decided`, `instrument`); no `verdict.rule`.')
+            elif floor is not None:
+                lines.append(f'- Output-level (`equivalence_floor: {floor}`): emit `verdict.rule` + `instrument`; do not withhold on `allowed_transformations`.')
+            else:
+                lines.append('- Output-level: `equivalence_floor` unset; follow `checks.yaml`.')
+
+    req_obj = ground_doc.get('request') if isinstance(ground_doc.get('request'), dict) else {}
+    req_grounding = req_obj.get('grounding') if isinstance(req_obj.get('grounding'), dict) else {}
+    g_delivery = req_grounding.get('delivery') if isinstance(req_grounding.get('delivery'), dict) else None
+    if g_delivery:
+        parts_d = [f'{k}={g_delivery[k]}' for k in ('min_deliveries', 'max_deliveries', 'mode', 'distinct') if k in g_delivery]
+        extra_src = ' (`source_only`: `BUILD` optional).' if g_delivery.get('mode') == 'source_only' else ''
+        lines.append(f'- Delivery ({", ".join(parts_d)}): role-tagged arms only (`stock`/optional `parent`/`cross_quant_reference`/`candidate`); no legacy `reference`/`"off"`/`"on"`/solo `on-*`{extra_src}')
+
+    ev = ground_doc.get('evidence_screening') if isinstance(ground_doc.get('evidence_screening'), dict) else {}
+    req_meas = req_grounding.get('measurement') if isinstance(req_grounding.get('measurement'), dict) else {}
+    stock_ref = req_meas.get('stock_report_ref')
+    has_stock_ref = (
+        isinstance(stock_ref, dict) and bool(stock_ref)
+    ) or (
+        isinstance(stock_ref, str) and bool(stock_ref.strip()) and not _is_none_sentinel(stock_ref)
+    )
+    comp_count = ev.get('comparable_count')
+    base_id = ev.get('canonical_baseline_need_id')
+    if comp_count == 0:
+        if has_stock_ref:
+            lines.append('- Baseline: 0 comparable; `stock_report_ref` supplied.')
+        elif isinstance(base_id, str) and base_id.strip():
+            lines.append(f'- Baseline: 0 comparable; require `{base_id.strip()}`.')
+    elif type(comp_count) is int and comp_count > 0:
+        lines.append(f'- Baseline: {comp_count} comparable.')
+
+    if not compact:
+        reqs = target.get('requirements') if isinstance(target.get('requirements'), list) else []
+        req_items: list[str] = []
+        for r in reqs:
+            if not isinstance(r, dict) or not r.get('id'):
+                continue
+            rid = str(r['id'])
+            rkind = str(r.get('kind') or 'unknown')
+            qty = str(r.get('quantity') or 'behavior')
+            pol = str(r.get('_polarity') or 'none')
+            abs_rel = str(r.get('_absolute_relation') or 'holds')
+            uid = r.get('_canonical_undecided_id')
+            u_tag = f',{uid}' if isinstance(uid, str) and uid.strip() else ''
+            req_items.append(f'{rid}({rkind},{qty},{pol}/{abs_rel}{u_tag})')
+        if req_items:
+            lines.append('- Reqs (observe or `not_observed`; `pass_fail`->`bound`, numeric!=`holds`, `behavior`=`holds`): ' + '; '.join(req_items))
+
+    omc = _format_open_means_candidates(checks_doc)
+    if omc:
+        lines.append(f'- Open-means candidates (no `relied_on`): {omc}.')
+
+    if not compact:
+        canon_u = target.get('canonical_target_undecided') if isinstance(target.get('canonical_target_undecided'), list) else []
+        u_ids = [
+            f'`{u["id"]}`'
+            for u in canon_u
+            if isinstance(u, dict) and isinstance(u.get('id'), str) and u['id'].strip()
+        ]
+        if u_ids:
+            lines.append('- Undecided: ' + ', '.join(u_ids) + '.')
+
+    if not lines:
+        return ''
+    return '## Active Ground Constraints (derived from ground.yaml)\n' + '\n'.join(lines)
+
+
+def _part_id_matches(node_type: str, text: str) -> bool:
+    return bool(node_type and re.search(PART_ID_BOUNDARY_FMT.format(re.escape(node_type)), text or ''))
+
+
+def _clip_line(line: str, max_chars: int) -> str:
+    if len(line) <= max_chars:
+        return line
+    marker = ' [... line truncated ...] '
+    if max_chars <= len(marker):
+        return line[:max_chars]
+    head = (max_chars - len(marker)) * 2 // 3
+    tail = max_chars - len(marker) - head
+    return line[:head] + marker + (line[-tail:] if tail > 0 else '')
+
+
+def _clip_lines_head_tail(text: str, limit: int, marker: str = '# [... lines omitted to fit prompt limit ...]') -> str:
+    if len(text) <= limit:
+        return text
+    raw_lines = text.splitlines()
+    if len(raw_lines) == 1:
+        return _clip_line(raw_lines[0], limit)
+    budget = max(0, limit - len(marker) - 2)
+    per_line_cap = max(120, budget // 2)
+    lines = [_clip_line(ln, per_line_cap) for ln in raw_lines]
+    head_lines: list[str] = []
+    tail_lines: list[str] = []
+    used = 0
+    lo, hi = 0, len(lines) - 1
+    while lo <= hi:
+        pick_head = len(head_lines) <= len(tail_lines)
+        cand = lines[lo] if pick_head else lines[hi]
+        if used + len(cand) + 1 > budget and (head_lines or tail_lines):
+            break
+        if pick_head:
+            head_lines.append(cand)
+            lo += 1
+        else:
+            tail_lines.append(cand)
+            hi -= 1
+        used += len(cand) + 1
+    if lo <= hi:
+        out = '\n'.join([*head_lines, marker, *reversed(tail_lines)])
+    else:
+        out = '\n'.join([*head_lines, *reversed(tail_lines)])
+    return out if len(out) <= limit else _clip_line(out, limit)
+
+
+def _repair_hints(
+    errors_text: str,
+    *,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
+    decision_doc: dict[str, Any] | None = None,
+    check_findings: list[dict[str, Any]] | None = None,
+    onto: Path | str | None = None,
+) -> str:
+    parsed = _parse_findings(errors_text, check_findings)
+    by_tag: dict[str, list[dict[str, Any]]] = {}
+    for entry in parsed:
+        by_tag.setdefault(entry['tag'], []).append(entry)
+    target = ground_doc.get('target') if isinstance(ground_doc, dict) else None
+    ev = ground_doc.get('evidence_screening') if isinstance(ground_doc, dict) else None
+    hints: list[str] = []
+    for tag, tag_findings in by_tag.items():
+        if tag == 'SHAPE':
+            hints.extend(_format_shape_guidance(tag_findings, onto=onto))
+            continue
+        if tag == 'DEPENDENCY':
+            hints.extend(
+                _format_dependency_guidance(
+                    tag_findings,
+                    decision_doc=decision_doc,
+                    ground_doc=ground_doc,
+                    errors_text=errors_text,
+                )
+            )
+            continue
+        text = _TAG_REPAIR_HINTS.get(tag)
+        if not text:
+            continue
+        if tag == 'BINDING' and isinstance(target, dict) and 'equivalence_floor' in target:
+            floor = target.get('equivalence_floor')
+            u_allowed = _find_allowed_transformations_undecided(ground_doc)
+            if floor is not None:
+                text = (
+                    f'Output-level `equivalence_floor: {floor}` is set — use a decisive `verdict.rule` on `output_level` '
+                    '(do NOT withhold on `allowed_transformations`). Still withhold any target requirement marked undecided in Active Ground Constraints.'
+                )
+            elif u_allowed:
+                text = (
+                    f'Withhold `output_level` using `verdict.withheld: {u_allowed}` (`until_then: report`, `rule_once_decided`, `instrument`), '
+                    'and withhold any undecided target requirement on its declared `U-*` ID.'
+                )
+        elif tag == 'COMPARABLE' and isinstance(ev, dict):
+            base_id = ev.get('canonical_baseline_need_id')
+            if ev.get('comparable_count') == 0 and isinstance(base_id, str) and base_id.strip():
+                text = f'Add `{base_id.strip()}` to `depends_on` for obligations comparing against baseline without comparable `reference_evidence`.'
+        elif tag == 'SCOPE_HONESTY':
+            omc = _format_open_means_candidates(checks_doc)
+            if omc:
+                text = f'{text} Open-means primary candidates ({omc}).'
+        raw_tag = tag_findings[0].get('raw_tag') or tag
+        hints.append(f'- [{raw_tag}] {text}')
+    return ('\n\nTargeted repair guidance:\n' + '\n'.join(hints)) if hints else ''
+
+
+def _format_retry_feedback(
+    feedback: dict[str, Any],
+    *,
+    include_previous_yaml: bool,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
+    onto: Path | str | None = None,
+) -> str:
+    """Format retry feedback consistently across full and delta prompt paths."""
+    round_no = feedback.get('round')
+    round_label = f'retry attempt {round_no}' if round_no else 'retry'
+    raw_errors = str(feedback.get('errors') or '').strip()
+    err_block = _format_verifier_errors(raw_errors)
+    eff_checks = checks_doc
+    if eff_checks is None:
+        checks_path = ontology_root(onto) / 'compiler' / 'references' / 'checks.yaml'
+        if checks_path.is_file():
+            try:
+                loaded_checks = yaml.safe_load(checks_path.read_text(encoding='utf-8'))
+            except (OSError, yaml.YAMLError, ValueError):
+                loaded_checks = None
+            if isinstance(loaded_checks, dict):
+                eff_checks = loaded_checks
+    check_findings = feedback.get('check_findings') if isinstance(feedback.get('check_findings'), list) else None
+    dec_doc = _safe_load_decision_doc(
+        str(feedback['previous_yaml']) if feedback.get('previous_yaml') else None,
+        feedback.get('decision_doc') if isinstance(feedback.get('decision_doc'), dict) else None,
+    )
+    findings = _parse_findings(raw_errors, check_findings)
+    stalled_note = (
+        '\nWARNING: Your previous reply was identical to the round before it. Make concrete edits fixing every finding below.\n'
+        if feedback.get('stalled') else ''
+    )
+    hints_block = _repair_hints(
+        raw_errors,
+        ground_doc=ground_doc,
+        checks_doc=eff_checks,
+        decision_doc=dec_doc,
+        check_findings=check_findings,
+        onto=onto,
+    )
+    inventory_text = _build_retry_preservation_inventory(
+        decision_doc=dec_doc,
+        ground_doc=ground_doc,
+        checks_doc=eff_checks,
+        findings=findings,
+        onto=onto,
+        errors_text=raw_errors,
+    )
+    inventory_block = f'\n\n{inventory_text}' if inventory_text else ''
+    prev_block = (
+        '\n\nYour previous decision.yaml:\n```yaml\n'
+        + _format_previous_yaml(str(feedback['previous_yaml']), raw_errors)
+        + '\n```'
+        if include_previous_yaml and feedback.get('previous_yaml') else ''
+    )
+    return (
+        f'## Previous `decision.yaml` ({round_label}) failed independent 16-check verification — DO NOT repeat the same YAML; directly fix every error listed below\n'
+        'Fix every finding below and reply with the complete corrected `intent.decision/1` YAML.'
+        + stalled_note
+        + hints_block
+        + inventory_block
+        + '\n\nVerifier output:\n```\n' + err_block + '\n```'
+        + prev_block
+    )
+
+
+def _format_verifier_errors(errors_text: str, limit: int = MAX_FEEDBACK_ERRORS_CHARS) -> str:
+    """Keep actionable `[TAG]` finding lines strictly bounded within `limit` chars (even for single huge lines)."""
+    cleaned = '\n'.join(line.rstrip() for line in (errors_text or '').strip().splitlines() if line.strip())
+    if len(cleaned) <= limit:
+        return cleaned
+    lines = cleaned.splitlines()
+    finding_lines: list[tuple[str, str]] = []
+    other_lines: list[str] = []
+    for line in lines:
+        if m := _FINDING_LINE_RE.match(line):
+            finding_lines.append((m.group(1), line))
+        else:
+            other_lines.append(line)
+    summary_line = _clip_line(other_lines[-1], max(120, limit // 4)) if other_lines else ''
+    kept_text = '\n'.join([*(ln for _, ln in finding_lines), *([summary_line] if summary_line else [])])
+    if len(kept_text) <= limit:
+        return kept_text
+    if not finding_lines:
+        return _clip_lines_head_tail(cleaned, limit, marker='[... output omitted ...]')
+    # Budget per tag group keeping head + tail so tail indices (e.g. /scope/parts/199) remain visible.
+    grouped: dict[str, list[str]] = {}
+    for tag, line in finding_lines:
+        grouped.setdefault(tag, []).append(line)
+    overhead = len(summary_line) + (1 if summary_line else 0) + 120
+    per_group = max(120, (limit - overhead) // max(1, len(grouped)))
+    line_cap = max(80, per_group - 64)
+    selected: list[str] = []
+    for tag, group in grouped.items():
+        bounded = [_clip_line(x, line_cap) for x in group]
+        if sum(len(x) + 1 for x in bounded) <= per_group:
+            selected.extend(bounded)
+            continue
+        head: list[str] = []
+        tail: list[str] = []
+        used = 0
+        lo, hi = 0, len(bounded) - 1
+        while lo <= hi:
+            nxt = bounded[lo] if len(head) <= len(tail) else bounded[hi]
+            if used + len(nxt) + 1 > max(1, per_group - 64) and (head or tail):
+                break
+            if len(head) <= len(tail):
+                head.append(bounded[lo])
+                lo += 1
+            else:
+                tail.append(bounded[hi])
+                hi -= 1
+            used += len(nxt) + 1
+        omitted = max(0, hi - lo + 1)
+        selected.extend(head)
+        if omitted:
+            selected.append(f'[... {omitted} more [{tag}] findings omitted ...]')
+        selected.extend(reversed(tail))
+    if summary_line:
+        selected.append(summary_line)
+    result = '\n'.join(selected)
+    return result if len(result) <= limit else _clip_lines_head_tail(result, limit, marker='[... output omitted ...]')
+
+
+def _dump_filtered_list(
+    items: list[Any],
+    keep_fn: Callable[[int, Any, str], bool],
+    label: str,
+    indent: str = '',
+) -> str:
+    lines: list[str] = []
+    omitted = 0
+    for idx, item in enumerate(items):
+        dumped = yaml.safe_dump([item], sort_keys=False, allow_unicode=True).rstrip()
+        if keep_fn(idx, item, dumped):
+            if omitted:
+                lines.append(f'{indent}# [... {omitted} unreferenced {label} item(s) omitted ...]')
+                omitted = 0
+            lines.extend((indent + ln) if indent else ln for ln in dumped.splitlines())
+        else:
+            omitted += 1
+    if omitted:
+        lines.append(f'{indent}# [... {omitted} unreferenced {label} item(s) omitted ...]')
+    return '\n'.join(lines)
+
+
+def _format_previous_yaml(prev_yaml: str, errors_text: str, limit: int = MAX_FEEDBACK_YAML_CHARS) -> str:
+    """Include previous `decision.yaml` without cutting mid-line; filter parsed items when oversized."""
+    text = (prev_yaml or '').rstrip()
+    if len(text) <= limit:
+        return text
+    bad_part_idxs = {int(m) for m in re.findall(r'/scope/parts/(\d+)', errors_text or '')}
+    bad_obs = set(re.findall(r'/obligations/(O\d+|\d+)', errors_text or ''))
+    err_tokens = set(re.findall(r'\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b', errors_text or ''))
+
+    try:
+        doc = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError):
+        doc = None
+
+    if isinstance(doc, dict):
+        rendered_sections: list[str] = []
+        for key, val in doc.items():
+            full_sec = yaml.safe_dump({key: val}, sort_keys=False, allow_unicode=True).rstrip()
+            if key == 'scope' and isinstance(val, dict) and isinstance(val.get('parts'), list) and len(full_sec) > limit // 3:
+                other_scope = {k: v for k, v in val.items() if k != 'parts'}
+                header_lines = ['scope:']
+                if other_scope:
+                    sub = yaml.safe_dump(other_scope, sort_keys=False, allow_unicode=True).rstrip()
+                    header_lines.extend('  ' + ln for ln in sub.splitlines())
+                header_lines.append('  parts:')
+                body = _dump_filtered_list(
+                    val['parts'],
+                    lambda idx, item, dumped: (
+                        idx in bad_part_idxs
+                        or (isinstance(item, dict) and str(item.get('node_type') or '') in err_tokens)
+                        or (isinstance(item, dict) and _part_id_matches(str(item.get('node_type') or '').strip(), errors_text or ''))
+                        or any(_part_id_matches(tok, dumped) for tok in err_tokens)
+                    ),
+                    'scope.parts',
+                    indent='  ',
+                )
+                rendered_sections.append('\n'.join([*header_lines, *([body] if body else [])]))
+            elif key == 'obligations' and isinstance(val, list) and len(full_sec) > limit // 2:
+                body = _dump_filtered_list(
+                    val,
+                    lambda idx, item, dumped: (
+                        str(idx) in bad_obs
+                        or (isinstance(item, dict) and str(item.get('id') or '') in bad_obs)
+                        or any(_part_id_matches(tok, dumped) for tok in err_tokens)
+                    ),
+                    'obligations',
+                )
+                rendered_sections.append('obligations:\n' + body if body else 'obligations: []')
+            else:
+                rendered_sections.append(full_sec)
+        compact = '\n'.join(rendered_sections)
+        return _clip_lines_head_tail(compact, limit)
+
+    return _clip_lines_head_tail(text, limit)
+
+
+def _strip_doc_excerpts_from_ground_yaml(ground_yaml_text: str) -> str:
+    """Keep grounded document logical metadata while stripping raw inline text/previews from persisted prompts."""
+    if not ground_yaml_text or not ground_yaml_text.strip():
+        return ground_yaml_text
+    try:
+        data = yaml.safe_load(ground_yaml_text)
+    except (yaml.YAMLError, ValueError):
+        return ground_yaml_text
+    if not isinstance(data, dict):
+        return ground_yaml_text
+    user_res = data.get('user_resources')
+    docs = user_res.get('documents') if isinstance(user_res, dict) else None
+    if not isinstance(docs, list):
+        return ground_yaml_text
+    changed = False
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        removed = False
+        for key in ('text', 'preview'):
+            if key in doc:
+                doc.pop(key, None)
+                removed = True
+        if removed:
+            doc.setdefault('excerpt_omitted', 'use read_doc tool to inspect document text')
+            changed = True
+    if not changed:
+        return ground_yaml_text
+    return yaml.safe_dump(data, sort_keys=False, default_flow_style=None, width=100000, allow_unicode=True)
+
+
+_STRUCTURAL_COMMA_KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]*: ')
+
+
+def _strip_flow_comma_spaces(text: str) -> str:
+    """Drop space after commas strictly at YAML flow structural boundaries (never inside prose)."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ',' and i + 1 < n and text[i + 1] == ' ':
+            j = i + 1
+            while j < n and text[j] == ' ':
+                j += 1
+            prev_ch = text[i - 1] if i > 0 else ''
+            next_ch = text[j] if j < n else ''
+            if (
+                prev_ch in '}]"\''
+                and (next_ch in '{["\'' or next_ch.isalnum() or next_ch in '_-')
+            ) or next_ch in '{["\'' or _STRUCTURAL_COMMA_KEY_RE.match(text[j:j + 80]):
+                out.append(',')
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _compact_yaml_lossless(yaml_text: str) -> str:
+    """Losslessly compact YAML text into flow style without dropping any key or value."""
+    if not yaml_text or not yaml_text.strip():
+        return yaml_text
+    try:
+        docs = [d for d in yaml.safe_load_all(yaml_text) if d is not None]
+        if not docs:
+            return yaml_text
+        compacted_docs = [
+            _strip_flow_comma_spaces(
+                yaml.safe_dump(d, sort_keys=False, default_flow_style=True, width=100000, allow_unicode=True).strip()
+            )
+            for d in docs
+        ]
+        result = '\n---\n'.join(compacted_docs)
+        if [d for d in yaml.safe_load_all(result) if d is not None] == docs:
+            return result
+    except (yaml.YAMLError, ValueError):
+        return yaml_text
+    return yaml_text
+
+
 def build_prompt(
     ground_yaml_text: str,
     inspected_types_yaml: str,
@@ -1056,14 +2140,17 @@ def build_prompt(
     include_static_refs: bool = True,
     compact_static_refs: bool = False,
     evicted_tool_summaries: list[str] | None = None,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
 ) -> str:
     parts: list[str] = []
     if include_static_refs:
         if compact_static_refs:
             refs = intent_prompt.load_reference_bundle(onto, chunked_docs=chunked_docs)
+            compact_checks = _compact_yaml_lossless(refs['checks'].strip())
             parts.extend([
                 refs['skill'].strip(),
-                f'{intent_prompt._HEADER_CHECKS}\n```yaml\n{refs["checks"].strip()}\n```',
+                f'{intent_prompt._HEADER_CHECKS}\n```yaml\n{compact_checks}\n```',
                 f'{intent_prompt._HEADER_DECISION_SCHEMA}\n```json\n{refs["decision_schema"].strip()}\n```',
             ])
         else:
@@ -1076,12 +2163,30 @@ def build_prompt(
                 '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
                 '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
             ])
+    eff_ground_doc = ground_doc
+    if eff_ground_doc is None and ground_yaml_text and ground_yaml_text.strip():
+        try:
+            loaded_ground = yaml.safe_load(ground_yaml_text)
+        except (yaml.YAMLError, ValueError):
+            loaded_ground = None
+        if isinstance(loaded_ground, dict):
+            eff_ground_doc = loaded_ground
     ground_projected = intent_prompt.project_ground_headless(ground_yaml_text, inspected_types_yaml)
-    parts.extend([
-        '## Grounding Packet (ground.yaml)\n```yaml\n' + ground_projected.strip() + '\n```',
+    types_projected = inspected_types_yaml.strip()
+    if compact_static_refs:
+        ground_projected = _compact_yaml_lossless(ground_projected)
+        types_projected = _compact_yaml_lossless(types_projected)
+    parts.append('## Grounding Packet (ground.yaml)\n```yaml\n' + ground_projected.strip() + '\n```')
+    constraints_block = (
+        render_ground_constraints(eff_ground_doc, checks_doc, compact=compact_static_refs)
+        if isinstance(eff_ground_doc, dict) else ''
+    )
+    if constraints_block:
+        parts.append(constraints_block)
+    parts.append(
         '## Verbatim Candidate Node Type Definitions (`intent_compile.py type`)\n```yaml\n'
-        + inspected_types_yaml.strip() + '\n```',
-    ])
+        + types_projected + '\n```'
+    )
     if chunked_docs:
         base = ontology_root(onto)
         schema = base / 'compiler' / 'references' / 'resource-digest.schema.json'
@@ -1094,20 +2199,142 @@ def build_prompt(
     if tool_context:
         parts.extend(tool_context)
     if feedback:
-        parts.append(intent_prompt.format_feedback(feedback))
+        parts.append(
+            _format_retry_feedback(
+                feedback,
+                include_previous_yaml=True,
+                ground_doc=eff_ground_doc,
+                checks_doc=checks_doc,
+                onto=onto,
+            )
+        )
     return '\n\n'.join(parts)
 
 
+def build_delta_prompt(
+    *,
+    new_tool_messages: list[str] | None = None,
+    new_inspected_yaml: str = '',
+    feedback: dict[str, Any] | None = None,
+    include_previous_yaml: bool = False,
+    tool_char_limit: int = MAX_TOOL_CONTEXT_CHARS,
+    onto: Path | str | None = None,
+    ground_doc: dict[str, Any] | None = None,
+    checks_doc: dict[str, Any] | None = None,
+) -> str:
+    """Build a budget-bounded delta turn sharing the same structured retry feedback and inventory as full retries."""
+    parts: list[str] = []
+    if new_inspected_yaml.strip():
+        parts.append(
+            f'## Newly Inspected Node Type Definitions (`intent_compile.py type`)\n```yaml\n{new_inspected_yaml.strip()}\n```'
+        )
+    if new_tool_messages:
+        bounded, _ = intent_prompt.bound_tool_messages(new_tool_messages, limit=tool_char_limit)
+        parts.extend(bounded)
+    if feedback:
+        parts.append(
+            _format_retry_feedback(
+                feedback,
+                include_previous_yaml=include_previous_yaml,
+                ground_doc=ground_doc,
+                checks_doc=checks_doc,
+                onto=onto,
+            )
+        )
+    if not parts:
+        return 'Continue and reply with the complete `intent.decision/1` YAML document.'
+    parts.append('Continue using the pinned instructions and packet already in this session.')
+    return '\n\n'.join(parts)
+
+
+def _quote_yaml11_line(line: str, *, in_arms_block: bool) -> str:
+    """Quote bare YAML 1.1 `off`/`on` scalars in `id:` keys and flow/block arm lists without touching quoted strings."""
+    if in_arms_block and (bm := re.match(r'^(\s*-\s+)(off|on)(\s*(?:#.*)?)$', line)):
+        return f'{bm.group(1)}"{bm.group(2)}"{bm.group(3)}'
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_flow_list = 0
+    while i < n:
+        ch = line[i]
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if quote == '"' and line[j] == '\\' and j + 1 < n:
+                    j += 2
+                    continue
+                if quote == "'" and line[j] == "'" and j + 1 < n and line[j + 1] == "'":
+                    j += 2
+                    continue
+                if line[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        if ch == '#':
+            out.append(line[i:])
+            break
+        if ch == '[':
+            in_flow_list += 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ']':
+            in_flow_list = max(0, in_flow_list - 1)
+            out.append(ch)
+            i += 1
+            continue
+        if (m := re.match(r'id:\s*(off|on)(?=\s*(?:[,}\]]|#|$))', line[i:])) and (i == 0 or line[i - 1] in ' \t{,-'):
+            prefix_end = line[i:].index(':') + 1
+            ws_len = len(line[i + prefix_end:]) - len(line[i + prefix_end:].lstrip())
+            out.append(line[i:i + prefix_end + ws_len] + f'"{m.group(1)}"')
+            i += m.end()
+            continue
+        if in_flow_list > 0 and (m := re.match(r'(off|on)(?=\s*[,\]])', line[i:])) and ''.join(out).rstrip(' \t')[-1:] in ('[', ','):
+            out.append(f'"{m.group(1)}"')
+            i += m.end()
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+_BLOCK_SCALAR_HEADER_RE = re.compile(r'^(?:-\s+)?(?:[|>][+-]?\d*[+-]?|[^:#\s"\'][^:#]*:\s*[|>][+-]?\d*[+-]?)\s*(?:#.*)?$')
+
+
 def _quote_yaml11_arms(yaml_text: str) -> str:
-    """Ensure bare `id: off` / `id: on` or `[reference, off, on]` items are quoted for YAML 1.1 safety without corrupting quoted strings."""
-    fixed = re.sub(r'(^\s*-?\s*id:\s*)(off|on)(\s*(?:#.*)?$)', r'\1"\2"\3', yaml_text, flags=re.M)
-    def _quote_flow_list(m: re.Match[str]) -> str:
-        text = m.group(0)
-        if '"' in text or "'" in text:
-            return text
-        return re.sub(r'([\[,]\s*)(off|on)(?=\s*[,\]])', r'\1"\2"', text)
-    fixed = re.sub(r'\[[^\]\n]*\]', _quote_flow_list, fixed)
-    return fixed
+    """Ensure bare `off`/`on` arm/id scalars are quoted for YAML 1.1 safety without touching quoted prose or block scalars."""
+    lines = yaml_text.splitlines(keepends=True)
+    result: list[str] = []
+    arms_indent: int | None = None
+    block_scalar_indent: int | None = None
+    for raw_line in lines:
+        nl = '\n' if raw_line.endswith('\n') else ''
+        line = raw_line[:-1] if nl else raw_line
+        if line.endswith('\r'):
+            nl = '\r' + nl
+            line = line[:-1]
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_scalar_indent is not None:
+            if not stripped or indent > block_scalar_indent:
+                result.append(raw_line)
+                continue
+            block_scalar_indent = None
+        if stripped and not stripped.startswith('#'):
+            if arms_indent is not None and (indent < arms_indent or (indent == arms_indent and not stripped.startswith('- '))):
+                arms_indent = None
+            if re.match(r'^arms:\s*(?:#.*)?$', stripped) or (arms_indent is not None and re.match(r'^list:\s*(?:#.*)?$', stripped)):
+                arms_indent = indent
+            if _BLOCK_SCALAR_HEADER_RE.match(stripped):
+                block_scalar_indent = indent
+                result.append(raw_line)
+                continue
+        result.append(_quote_yaml11_line(line, in_arms_block=arms_indent is not None) + nl)
+    return ''.join(result)
 
 
 _THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S | re.I)
@@ -1121,10 +2348,13 @@ _XML_TOOL_JSON = re.compile(r'<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>',
 
 def _reply_body(text: str) -> str:
     body = _THINK_BLOCK.sub('', text or '').strip()
-    blocks = [m.group(1).strip() for m in re.finditer(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S) if m.group(1).strip()]
+    blocks = [m.group(1).strip() for m in re.finditer(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S | re.I) if m.group(1).strip()]
     if blocks:
         for blk in reversed(blocks):
-            if 'intent.decision/1' in blk or 'schema:' in blk:
+            if 'intent.decision/1' in blk:
+                return blk
+        for blk in reversed(blocks):
+            if 'schema:' in blk:
                 return blk
         return max(blocks, key=len)
     return body
@@ -1163,7 +2393,7 @@ def _load_decision_yaml(text: str) -> Any:
 
 
 def parse_decision_reply(
-    text: str, *, inventory_matches_pinned: bool = False,
+    text: str, *, inventory_matches_pinned: bool | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
     """Return (decision YAML, decision mapping, type lookup, error)."""
     candidate = _reply_body(text)
@@ -1172,7 +2402,7 @@ def parse_decision_reply(
     yaml_text = _quote_yaml11_arms(candidate)
     try:
         parsed = _load_decision_yaml(yaml_text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         return None, None, None, f'invalid YAML syntax: {exc}'
     if not isinstance(parsed, dict):
         return None, None, None, 'reply is not a YAML mapping'
@@ -1180,6 +2410,8 @@ def parse_decision_reply(
         req_types = [str(x).strip() for x in parsed['inspect_types'] if str(x).strip()]
         if req_types:
             return None, None, req_types, None
+    if parsed.get('schema') != 'intent.decision/1':
+        return None, None, None, 'decision YAML must have `schema: intent.decision/1`'
     # A syntactically valid reply can still have the wrong shape for normalization or inspection.
     for key in ('objective', 'scope', 'arms'):
         if key in parsed and not isinstance(parsed[key], dict):
@@ -1189,29 +2421,26 @@ def parse_decision_reply(
                        ('obligations', parsed.get('obligations', []))):
         if not isinstance(value, list):
             return None, None, None, f'{key} must be a list'
-    # Normalize structural invariants that local models frequently violate:
-    # 1) `role: relied_on` parts must not carry `change` or `stays`
-    # 2) `objective.kind == 'improve'` cannot pre-name `role: changed` parts
+    # Strip schema-invalid `change`/`stays` from `role: relied_on`; dedup ONLY structurally identical entries.
     scope = parsed.get('scope')
-    obj = parsed.get('objective')
     if isinstance(scope, dict) and isinstance(scope.get('parts'), list):
-        is_improve = isinstance(obj, dict) and obj.get('kind') == 'improve'
-        cleaned_parts = []
+        cleaned_parts: list[dict[str, Any]] = []
         for part in scope['parts']:
             if not isinstance(part, dict):
-                continue
-            # Under open-means `improve`, pre-named `changed` parts (and locking `memory-planning` as `relied_on`) violate SCOPE_HONESTY
-            if is_improve and (part.get('role') == 'changed' or part.get('node_type') == 'memory-planning'):
                 continue
             if part.get('role') == 'relied_on':
                 part.pop('change', None)
                 part.pop('stays', None)
+            if part in cleaned_parts:
+                continue
             cleaned_parts.append(part)
-        if not cleaned_parts:
-            cleaned_parts.append({'node_type': 'model-loading', 'role': 'relied_on', 'why': 'Preserve staged weight pack loading across stock and candidate runs.'})
         scope['parts'] = cleaned_parts
     arms_block = parsed.get('arms')
-    declared_arm_ids = [a['id'] for a in (arms_block.get('list') or []) if isinstance(a, dict) and a.get('id')] if isinstance(arms_block, dict) else []
+    raw_arms_list = arms_block.get('list') if isinstance(arms_block, dict) else None
+    declared_arm_ids = [
+        a['id'] for a in (raw_arms_list if isinstance(raw_arms_list, list) else [])
+        if isinstance(a, dict) and a.get('id')
+    ]
     obs_list = parsed.get('obligations')
     if isinstance(obs_list, list):
         for ob in obs_list:
@@ -1219,13 +2448,6 @@ def parse_decision_reply(
                 continue
             if ob.get('form') in ('bound', 'invariant', 'report') and not ob.get('observe'):
                 ob['observe'] = str(ob.get('statement') or ob.get('id') or 'observed measurement')
-            v = ob.get('verdict')
-            if isinstance(v, dict) and isinstance(v.get('withheld'), dict):
-                inner = v['withheld']
-                ob['verdict'] = {
-                    'rule': str(inner.get('rule_once_decided') or inner.get('rule') or ob.get('statement') or 'Verified by comparison.'),
-                    'instrument': str(inner.get('instrument') or 'deterministic harness'),
-                }
             if not ob.get('judged_by'):
                 ob['judged_by'] = 'inspection' if ob.get('form') == 'provide' else 'comparison'
             src = ob.get('from')
@@ -1238,25 +2460,23 @@ def parse_decision_reply(
                     ob['deliverable'] = deliv
                 deliv.setdefault('kind', 'evidence')
                 deliv['per_arm'] = True
-            if isinstance(src, dict) and src.get('origin') == 'kind' and src.get('item') == 'DECLARE':
-                # The assembler defines N-desc only for stale inventory. Without grounding, keep it.
-                deps = ob.get('depends_on', [])
+            if (
+                inventory_matches_pinned is True
+                and isinstance(src, dict)
+                and src.get('origin') == 'kind'
+                and src.get('item') == 'DECLARE'
+            ):
+                # Strip stale-only N-desc when verified grounding confirms fresh inventory;
+                # leave stale attachment to assemble_core.py so self-settling rules apply once.
+                deps = ob.get('depends_on')
                 if not isinstance(deps, list):
                     continue  # Leave malformed dependencies to schema validation.
                 deps = [dep for dep in deps if dep != 'N-desc']
-                if not inventory_matches_pinned:
-                    deps.append('N-desc')
                 if deps:
                     ob['depends_on'] = deps
                 else:
                     ob.pop('depends_on', None)
     yaml_text = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
-    if parsed.get('schema') != 'intent.decision/1':
-        return None, None, None, 'decision YAML must have `schema: intent.decision/1`'
-    # If the model replied in JSON format, serialize cleanly to YAML while quoting "off"/"on"
-    if candidate.startswith('{'):
-        dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
-        yaml_text = _quote_yaml11_arms(dumped)
     return yaml_text.strip() + '\n', parsed, None, None
 
 
@@ -1279,7 +2499,7 @@ class IntentRun:
         self.status: dict[str, Any] = {
             'state': 'pending',
             'round': 0,
-            'rounds': ROUNDS,
+            'rounds': configured_max_rounds(),
             'created': time.time(),
         }
 
@@ -1535,6 +2755,8 @@ def materialize_preset(
         meta['ontology'] = str(onto)
         _write(meta_path, meta)
 
+        for stale_name in ('check.txt', 'check.json', 'contract.yaml', 'sheet.txt'):
+            (run.directory / stale_name).unlink(missing_ok=True)
         try:
             proc = _call_run_cli(
                 ['verify', '--work-dir', str(run.directory), '--ontology', str(onto)],
@@ -1614,6 +2836,7 @@ def materialize_preset(
         con_p = run.directory / 'contract.yaml'
         _write(con_p, raw_yaml if raw_yaml.endswith('\n') else raw_yaml + '\n')
         # Render ontology-free sheet.txt using sheet_core.py!
+        sheet_error: str | None = None
         sheet_script = onto / 'compiler' / 'scripts' / 'sheet_core.py'
         if sheet_script.is_file():
             sys_path_added = False
@@ -1624,8 +2847,8 @@ def materialize_preset(
             try:
                 import sheet_core  # type: ignore[import-not-found]
                 sheet_core.render_sheet(con_p, run.directory / 'sheet.txt')
-            except Exception:
-                pass
+            except Exception as exc:
+                sheet_error = run.scrub(str(exc) or type(exc).__name__)
             finally:
                 if sys_path_added and sdir in sys.path:
                     sys.path.remove(sdir)
@@ -1682,6 +2905,7 @@ def materialize_preset(
             'outcome': 'accepted' if not schema_findings else 'failed',
             'verification': 'schema_only',
             'schema_findings': schema_findings,
+            **({'sheet_render_error': sheet_error} if sheet_error else {}),
             'planner_intake': {'accepted': not probs, 'problems': probs},
             'outputs': outputs,
         })
@@ -1718,10 +2942,40 @@ def materialize_preset(
 
 def default_model_invoke():
     """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
-    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``ai_planner.codex_invoke``."""
+    ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning).
+
+    Fail closed instead of falling back to Codex or mismatched Planner settings whenever
+    ``FACTORY_PINNED_PROVIDER``, ``FACTORY_INTENT_MODEL``, or an explicit ``agy/`` model route is set.
+    """
+    pinned = (os.environ.get('FACTORY_PINNED_PROVIDER') or '').strip().lower()
+    planner_model = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
+    intent_model = (os.environ.get('FACTORY_INTENT_MODEL') or '').strip()
+    agent_model = (os.environ.get('FACTORY_AGENT_MODEL') or '').strip()
+    has_agy_model = any(
+        val.lower().startswith('agy/') for val in (planner_model, intent_model, agent_model)
+    )
+    if pinned and pinned != 'agy' and has_agy_model:
+        raise ValueError(
+            f'Conflicting pinned route: FACTORY_PINNED_PROVIDER={pinned!r} contradicts an explicit agy/ model pin.'
+        )
+    if intent_model and planner_model and intent_model != planner_model:
+        raise ValueError(
+            f'Conflicting model config: FACTORY_INTENT_MODEL={intent_model!r} does not match '
+            f'FACTORY_PLANNER_MODEL={planner_model!r}; refusing silent delegation to Planner config.'
+        )
+    if pinned == 'agy' and planner_model and '/' in planner_model and not planner_model.lower().startswith('agy/'):
+        raise ValueError(
+            f'Conflicting pinned route: FACTORY_PINNED_PROVIDER=agy contradicts FACTORY_PLANNER_MODEL={planner_model!r}.'
+        )
+    must_fail_closed = bool(pinned or has_agy_model or intent_model)
     try:
         return ai_planner.default_model_invoke()
-    except ValueError:
+    except ValueError as exc:
+        if must_fail_closed:
+            label = f'FACTORY_PINNED_PROVIDER={pinned!r}' if pinned else 'explicit agy/ or FACTORY_INTENT_MODEL route'
+            raise ValueError(
+                f'Refusing fallback to Codex for {label}: {exc}'
+            ) from exc
         return ai_planner.codex_invoke
 
 
@@ -2136,28 +3390,48 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
     return f'{rid}:{role}' + (f':{need}' if need else '') + f'={path}'
 
 
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == 'true':
+            return True
+        if low == 'false':
+            return False
+    raise ValueError(f'Expected boolean true/false, got {value!r}')
+
+
+def _parse_strict_arg(value: Any) -> Any:
+    try:
+        return _coerce_bool(value)
+    except ValueError:
+        return value
+
+
 def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
     """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> or <tool> tags."""
     cleaned = _THINK_BLOCK.sub('', reply or '')
-    if 'intent.decision/1' not in cleaned:
-        for obj_match in re.finditer(r'\{[^{}]*"(?:inspect_types|read_doc|check_digest)"[^{}]*\}', cleaned, re.S):
-            try:
-                body = yaml.safe_load(obj_match.group(0))
-            except yaml.YAMLError:
-                continue
-            if isinstance(body, dict) and 'schema' not in body:
-                for kind in ('inspect_types', 'read_doc', 'check_digest'):
-                    if kind in body:
-                        return kind, body[kind], body.get('strict', False)
-    for json_match in _XML_TOOL_JSON.finditer(cleaned):
+    if 'intent.decision/1' in cleaned:
+        return None
+    for obj_match in re.finditer(r'\{[^{}]*"(?:inspect_types|read_doc|check_digest)"[^{}]*\}', cleaned, re.S):
         try:
-            body = yaml.safe_load(json_match.group(1))
-        except yaml.YAMLError:
+            body = yaml.safe_load(obj_match.group(0))
+        except (yaml.YAMLError, ValueError):
             continue
         if isinstance(body, dict) and 'schema' not in body:
             for kind in ('inspect_types', 'read_doc', 'check_digest'):
                 if kind in body:
-                    return kind, body[kind], body.get('strict', False)
+                    return kind, body[kind], _parse_strict_arg(body.get('strict', False))
+    for json_match in _XML_TOOL_JSON.finditer(cleaned):
+        try:
+            body = yaml.safe_load(json_match.group(1))
+        except (yaml.YAMLError, ValueError):
+            continue
+        if isinstance(body, dict) and 'schema' not in body:
+            for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                if kind in body:
+                    return kind, body[kind], _parse_strict_arg(body.get('strict', False))
     _XML_KIND_ALIASES = {
         'inspect': 'inspect_types',
         'inspect_type': 'inspect_types',
@@ -2212,6 +3486,15 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
                 if key in ('doc_id', 'chunk', 'offset', 'limit') and raw_val:
                     if key in ('offset', 'limit') and raw_val.isdecimal():
                         payload[key] = int(raw_val)
+                    elif key == 'chunk' and raw_val.startswith('['):
+                        try:
+                            parsed_chunks = yaml.safe_load(raw_val)
+                        except yaml.YAMLError:
+                            parsed_chunks = None
+                        if isinstance(parsed_chunks, list) and all(isinstance(c, str) for c in parsed_chunks):
+                            payload[key] = ','.join(c.strip() for c in parsed_chunks if c.strip())
+                        else:
+                            payload[key] = raw_val
                     else:
                         payload[key] = raw_val
             if 'doc_id' not in payload and params:
@@ -2240,7 +3523,7 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
             flat: dict[str, Any] = {}
             for key, raw_val in params:
                 if key == 'strict':
-                    strict = raw_val.lower() in ('true', '1', 'yes')
+                    strict = _parse_strict_arg(raw_val)
                     continue
                 try:
                     parsed_val = yaml.safe_load(raw_val)
@@ -2262,12 +3545,12 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
 def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     try:
         body = yaml.safe_load(_reply_body(reply))
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         body = None
     if isinstance(body, dict) and 'schema' not in body:
         for kind in ('inspect_types', 'read_doc', 'check_digest'):
             if kind in body:
-                return kind, body[kind], body.get('strict', False)
+                return kind, body[kind], _parse_strict_arg(body.get('strict', False))
     return _xml_tool_action(reply)
 
 
@@ -2304,6 +3587,7 @@ def _run_tool(
     inspected=(),
     *,
     scrub: Callable[[Any], Any] = public_value,
+    cancel_event: threading.Event | None = None,
 ):
     kind, value, strict = action
 
@@ -2320,7 +3604,7 @@ def _run_tool(
         if not new_ids:
             call, _ = result(', '.join(values), True, 'Definitions already in prompt. Do NOT call inspect_types again; reply now with ONLY the complete intent.decision/1 YAML document.')
             return [(call, '')]
-        proc = _run_cli(['type', *new_ids, '--ontology', str(onto)], onto=onto)
+        proc = _call_run_cli(['type', *new_ids, '--ontology', str(onto)], onto=onto, cancel_event=cancel_event)
         return [result(', '.join(values), proc.returncode == 0, proc.stdout + proc.stderr)]
     if kind == 'check_digest':
         if not all(isinstance(v, dict) for v in values) or not isinstance(strict, bool):
@@ -2331,7 +3615,7 @@ def _run_tool(
             _write(path, yaml.safe_dump(digest, sort_keys=False, allow_unicode=True))
             files.append(str(path))
         args = ['check-digest', '--work-dir', str(run_dir), '--digest', *files]
-        proc = _run_cli(args + (['--strict'] if strict else []), onto=onto)
+        proc = _call_run_cli(args + (['--strict'] if strict else []), onto=onto, cancel_event=cancel_event)
         summary = ', '.join(str(v.get('doc_id', '?')) for v in values)
         return [result(summary, proc.returncode == 0, proc.stdout + proc.stderr)]
 
@@ -2349,7 +3633,7 @@ def _run_tool(
                 argument = ','.join(argument)
             if argument is not None:
                 args.append(f'--{key}={argument}')
-        proc = _run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto)
+        proc = _call_run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto, cancel_event=cancel_event)
         results.append(result(' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr))
     return results
 
@@ -2363,6 +3647,7 @@ def _hydrate_small_chunked_docs(
     onto: Path,
     *,
     scrub: Callable[[Any], Any] = public_value,
+    cancel_event: threading.Event | None = None,
 ) -> list[tuple[dict[str, Any], str]]:
     """Pre-read small Tier-1 chunked docs via official read-doc CLI so models see full context on Round 1."""
     extracted = run_dir / 'extracted_docs'
@@ -2396,7 +3681,7 @@ def _hydrate_small_chunked_docs(
             continue
         chunk_arg = ','.join(chunk_ids)
         args = [doc_id, f'--chunk={chunk_arg}']
-        proc = _run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto)
+        proc = _call_run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto, cancel_event=cancel_event)
         call, output = _tool_result('read_doc', ' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr, scrub=scrub)
         call['round'] = 0
         call['reason'] = 'prehydrate_small_tier1_doc'
@@ -2775,6 +4060,213 @@ def prepare_dynamic_ontology(
     }
 
 
+def _collect_string_values(node: Any) -> list[str]:
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, list):
+        out: list[str] = []
+        for item in node:
+            out.extend(_collect_string_values(item))
+        return out
+    if isinstance(node, dict):
+        out = []
+        for val in node.values():
+            out.extend(_collect_string_values(val))
+        return out
+    return []
+
+
+def _load_check_findings(json_p: Path) -> list[dict[str, Any]] | None:
+    try:
+        if not json_p.is_file():
+            return None
+        loaded = json.loads(json_p.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(loaded, list) or not all(isinstance(item, dict) for item in loaded):
+        return None
+    return loaded
+
+
+def _prune_unused_relied_on_parts(
+    dec_doc: dict[str, Any],
+    check_findings: list[dict[str, Any]] | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Deterministically prune ONLY unused non-required `role: relied_on` entries from structured `check.json`."""
+    if not check_findings:
+        return None, []
+    scope = dec_doc.get('scope')
+    parts = scope.get('parts') if isinstance(scope, dict) else None
+    if not isinstance(parts, list) or not parts:
+        return None, []
+    arms = dec_doc.get('arms')
+    obj = dec_doc.get('objective')
+    terms = obj.get('in_target_terms') if isinstance(obj, dict) and isinstance(obj.get('in_target_terms'), dict) else {}
+    changes = terms.get('changes') if isinstance(terms.get('changes'), list) else []
+    changed_part_refs = {
+        str(ch.get('part')).strip()
+        for ch in changes
+        if isinstance(ch, dict) and isinstance(ch.get('part'), str) and ch.get('part').strip()
+    }
+    # Match check_core.py's exact accepted reference-bearing fields (P2-01, #55).
+    # Note: `extra_needs[*].produced_by_node_type` is intentionally NOT in `ref_text` because
+    # check_core.py does not count it as using a scope.parts entry (e.g. N-ranking -> calibration).
+    ref_text = '\n'.join([
+        *_collect_string_values(dec_doc.get('obligations')),
+        *_collect_string_values(arms.get('recorded_settings') if isinstance(arms, dict) else None),
+    ])
+    targets: dict[int, str] = {}
+    for finding in check_findings:
+        if finding.get('tag') != 'USED' or finding.get('role') != 'relied_on':
+            continue
+        path = finding.get('path')
+        f_nt = finding.get('node_type')
+        if not isinstance(path, str) or not isinstance(f_nt, str) or not f_nt.strip():
+            continue
+        m = re.fullmatch(r'/scope/parts/(\d+)', path)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        if not (0 <= idx < len(parts)):
+            continue
+        part = parts[idx]
+        if (
+            not isinstance(part, dict)
+            or part.get('role') != 'relied_on'
+            or part.get('required') is True
+            or str(part.get('node_type') or '').strip() != f_nt
+        ):
+            continue
+        targets[idx] = f_nt
+    to_drop: set[int] = set()
+    pruned: list[dict[str, Any]] = []
+    for idx in sorted(targets, reverse=True):
+        nt = targets[idx]
+        if nt in changed_part_refs or _part_id_matches(nt, ref_text):
+            continue
+        if len(parts) - len(to_drop) <= 1:
+            break
+        to_drop.add(idx)
+        pruned.append({
+            'index': idx,
+            'node_type': nt,
+            'role': 'relied_on',
+            'reason': 'unused_reported_by_check_core',
+        })
+    if not to_drop:
+        return None, []
+    pruned.sort(key=lambda entry: entry['index'])
+    updated = copy.deepcopy(dec_doc)
+    updated['scope']['parts'] = [p for i, p in enumerate(parts) if i not in to_drop]
+    return updated, pruned
+
+
+def _verify_output_parts(ver_proc: subprocess.CompletedProcess[str], chk_p: Path) -> tuple[str, str]:
+    chk_text = ''
+    try:
+        if chk_p.is_file():
+            chk_text = chk_p.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        chk_text = ''
+    stdout = (ver_proc.stdout or '').strip()
+    outputs = [stdout, (ver_proc.stderr or '').strip()]
+    if chk_text.strip() and chk_text.strip() not in stdout:
+        outputs.append(chk_text.strip())
+    return chk_text, '\n'.join(filter(None, outputs))
+
+
+async def _try_prune_and_reverify(
+    *,
+    dec_doc: dict[str, Any],
+    dec_yaml: str,
+    ver_proc: subprocess.CompletedProcess[str],
+    chk_text: str,
+    check_findings: list[dict[str, Any]] | None,
+    clean_out: str,
+    run: IntentRun,
+    folder: Path,
+    onto: Path,
+    target: str,
+    request_id: str,
+    number: int,
+    record: dict[str, Any],
+    cancel_event: threading.Event | None,
+    run_in_thread: Callable[..., Any],
+) -> tuple[dict[str, Any], str, subprocess.CompletedProcess[str], str, list[dict[str, Any]] | None, str, list[dict[str, Any]]]:
+    """Transactionally prune verified-unused `relied_on` parts, re-verify, and roll back completely on any failure."""
+    pruned_doc, candidate_pruned = _prune_unused_relied_on_parts(dec_doc, check_findings)
+    if pruned_doc is None or not candidate_pruned:
+        return dec_doc, dec_yaml, ver_proc, chk_text, check_findings, clean_out, []
+
+    chk_p = run.directory / 'check.txt'
+    json_p = run.directory / 'check.json'
+    con_p = run.directory / 'contract.yaml'
+    sht_p = run.directory / 'sheet.txt'
+    orig_json_text = read_run_text(json_p)
+    pruned_yaml = yaml.safe_dump(pruned_doc, sort_keys=False, allow_unicode=True).strip() + '\n'
+
+    def _restore_orig() -> None:
+        for artifact in (con_p, sht_p):
+            artifact.unlink(missing_ok=True)
+        _write(folder / 'decision.yaml', dec_yaml)
+        _write(run.directory / 'decision.yaml', dec_yaml)
+        (folder / 'decision.original.yaml').unlink(missing_ok=True)
+        if chk_text:
+            run.write_text('check.txt', chk_text)
+            run.write_text(f'rounds/{number}/check.txt', chk_text)
+        else:
+            chk_p.unlink(missing_ok=True)
+            (folder / 'check.txt').unlink(missing_ok=True)
+        if orig_json_text is not None:
+            run.write_text('check.json', orig_json_text)
+            run.write_text(f'rounds/{number}/check.json', orig_json_text)
+        else:
+            json_p.unlink(missing_ok=True)
+            (folder / 'check.json').unlink(missing_ok=True)
+
+    try:
+        _write(folder / 'decision.original.yaml', dec_yaml)
+        _write(folder / 'decision.yaml', pruned_yaml)
+        _write(run.directory / 'decision.yaml', pruned_yaml)
+        for artifact in (chk_p, json_p, con_p, sht_p):
+            artifact.unlink(missing_ok=True)
+        re_proc = await run_in_thread(
+            _call_run_cli,
+            ['verify', '--work-dir', str(run.directory), '--ontology', str(onto), '--target', target],
+            onto=onto,
+            timeout=90,
+            cancel_event=cancel_event,
+        )
+    except BaseException:
+        _restore_orig()
+        raise
+    if re_proc.returncode != 0 or not con_p.is_file():
+        _restore_orig()
+        return dec_doc, dec_yaml, ver_proc, chk_text, check_findings, clean_out, []
+
+    re_chk_text, re_combined_out = _verify_output_parts(re_proc, chk_p)
+    re_clean_out = run.scrub(re_combined_out)
+    re_findings = _load_check_findings(json_p)
+    re_json_text = read_run_text(json_p)
+    if re_chk_text:
+        run.write_text('check.txt', re_chk_text)
+        run.write_text(f'rounds/{number}/check.txt', re_chk_text)
+    if re_json_text is not None:
+        run.write_text('check.json', re_json_text)
+        run.write_text(f'rounds/{number}/check.json', re_json_text)
+    record.setdefault('pruned_unused_parts', []).extend(
+        {'round': number, **entry} for entry in candidate_pruned
+    )
+    run.emit(
+        'intent.unused_parts_pruned',
+        task_id=request_id,
+        round_num=number,
+        pruned_unused_parts=candidate_pruned,
+        passed_reverify=True,
+    )
+    return pruned_doc, pruned_yaml, re_proc, re_chk_text, re_findings, re_clean_out, candidate_pruned
+
+
 async def compile_intent(
     text_or_input: str | dict[str, Any] | None = None,
     directory: str | Path | None = None,
@@ -3015,7 +4507,14 @@ async def compile_intent(
                 onto = Path(dyn_prep['ontology_dir'])
                 target = str(dyn_prep['target'])
 
-        doc_check = await _run_in_thread(doctor, ontology_dir=onto, target=target or DEFAULT_TARGET)
+        doctor_target = target
+        if not doctor_target and isinstance(text_or_input, dict):
+            anchors = text_or_input.get('anchors')
+            if isinstance(anchors, dict) and isinstance(anchors.get('target_spec'), str) and anchors['target_spec'].strip():
+                doctor_target = anchors['target_spec'].strip()
+        doc_check = await _run_in_thread(
+            doctor, ontology_dir=onto, target=doctor_target or DEFAULT_TARGET, cancel_event=cancel_event,
+        )
         if not doc_check['ready']:
             return run.fail(
                 'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or ''),
@@ -3201,7 +4700,8 @@ async def compile_intent(
         ground_doc = raw_ground or {}
         subject = ground_doc.get('subject')
         engine = subject.get('engine') if isinstance(subject, dict) else None
-        inventory_matches_pinned = isinstance(engine, dict) and engine.get('inventory_matches_pinned') is True
+        inv_flag = engine.get('inventory_matches_pinned') if isinstance(engine, dict) else None
+        inventory_matches_pinned = inv_flag if isinstance(inv_flag, bool) else None
         ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
         run.emit(
             'intent.grounded',
@@ -3258,22 +4758,31 @@ async def compile_intent(
             record['resource_notes'] = notes
             _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True), evicted_tool_summaries)
         chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
-        if chunked_docs and rounds > 0:
-            pre_reads = await _run_in_thread(
-                _hydrate_small_chunked_docs, run.directory, onto, scrub=run.scrub,
-            )
-            for call, output in pre_reads:
-                record['tool_calls'].append(call)
-                run.emit('intent.doc_read', task_id=request_id, round=0, call=call)
-                if call.get('ok'):
-                    note_body = output.strip() or str(call.get('output_preview') or '')
-                    _append_tool_context(tool_context, f"## Pre-read Tier-1 document — {call['args_summary']}\n{note_body}", evicted_tool_summaries)
-            run.save_record(record)
-        menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
+        # H8: Do not auto-inject raw document excerpts into persisted prompts before explicit read_doc tool calls.
+        prompt_ground_text = _strip_doc_excerpts_from_ground_yaml(ground_text)
+        raw_menu = ground_doc.get('node_types_menu')
+        menu = {
+            entry['id'] for entry in (raw_menu if isinstance(raw_menu, list) else [])
+            if isinstance(entry, dict) and isinstance(entry.get('id'), str) and entry['id']
+        }
         events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
         system_prompt = build_system_prompt(onto=onto) if rounds > 0 else ''
+        checks_doc: dict[str, Any] | None = None
         if rounds > 0:
-            invoke = invoke or default_model_invoke()
+            checks_path = onto / 'compiler' / 'references' / 'checks.yaml'
+            loaded_checks = yaml.safe_load(checks_path.read_text(encoding='utf-8'))
+            if isinstance(loaded_checks, dict):
+                checks_doc = loaded_checks
+            if invoke is None:
+                try:
+                    invoke = default_model_invoke()
+                except ValueError as exc:
+                    telemetry = tracker.summary()
+                    err = run.scrub(str(exc))
+                    record['outcome'] = 'failed'
+                    record['telemetry'] = telemetry
+                    run.save_record(record)
+                    return run.fail(err, phase='routing', task_id=request_id, outcome='failed', telemetry=telemetry)
         session_capable = rounds > 0 and intent_prompt.invoke_supports_session(invoke)
         # Distinct per-compile session ID so sequential or concurrent runs on identically named dirs never collide.
         session_id = f'ic-{uuid.uuid4().hex}'
@@ -3281,6 +4790,7 @@ async def compile_intent(
         pending_tool_messages: list[str] = []
         pending_inspected_chunks: list[str] = []
 
+        prev_dec_sha: str | None = None
         for number in range(1, rounds + 1):
             folder = run.round_dir(number)
             folder.mkdir(parents=True, exist_ok=True)
@@ -3308,10 +4818,13 @@ async def compile_intent(
                                 feedback=feedback if turn == 0 else None,
                                 include_previous_yaml=False,
                                 tool_char_limit=MAX_TOOL_CONTEXT_CHARS,
+                                onto=onto,
+                                ground_doc=ground_doc,
+                                checks_doc=checks_doc,
                             )
                         else:
                             prompt = build_prompt(
-                                ground_text,
+                                prompt_ground_text,
                                 inspected_yaml,
                                 onto=onto,
                                 feedback=feedback,
@@ -3320,6 +4833,8 @@ async def compile_intent(
                                 past_context=eff_past_context or None,
                                 include_static_refs=False,
                                 evicted_tool_summaries=evicted_tool_summaries,
+                                ground_doc=ground_doc,
+                                checks_doc=checks_doc,
                             )
                         prompt_name = (
                             ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt')
@@ -3371,7 +4886,16 @@ async def compile_intent(
                         break
                     try:
                         results = await _run_in_thread(
-                            _run_tool, action, run.directory, folder, onto, menu, turn, candidate_types, scrub=run.scrub,
+                            _run_tool,
+                            action,
+                            run.directory,
+                            folder,
+                            onto,
+                            menu,
+                            turn,
+                            candidate_types,
+                            scrub=run.scrub,
+                            cancel_event=cancel_event,
                         )
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         results = [_tool_result(action[0], action[0], False, str(exc), scrub=run.scrub)]
@@ -3383,7 +4907,7 @@ async def compile_intent(
                             chunk_txt = output.strip()
                             returned_ids = list(intent_prompt.extracted_type_definitions(chunk_txt))
                             if returned_ids:
-                                inspected_yaml += '\n---\n' + chunk_txt
+                                inspected_yaml = _merge_type_yaml_chunks([inspected_yaml, chunk_txt])
                                 pending_inspected_chunks.append(chunk_txt)
                                 _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
                                 candidate_types = list(dict.fromkeys([*candidate_types, *returned_ids]))
@@ -3443,7 +4967,14 @@ async def compile_intent(
                     findings=msg,
                     **r_metrics,
                 )
-                feedback = {'errors': msg, 'previous_yaml': reply_text}
+                reply_sha = _sha(reply_text)
+                feedback = {
+                    'round': number + 1,
+                    'errors': msg,
+                    'previous_yaml': reply_text,
+                    'stalled': reply_sha == prev_dec_sha,
+                }
+                prev_dec_sha = reply_sha
                 run.update(last_error=msg, telemetry=telemetry)
                 continue
 
@@ -3474,50 +5005,11 @@ async def compile_intent(
             _write(run.directory / 'decision.yaml', dec_yaml)
             run.update(phase='verifying')
 
-            # Auto-inspect any node_type named in decision.yaml that wasn't inspected yet (for next round if needed)
-            used_parts = [
-                str(p.get('node_type'))
-                for p in ((dec_doc.get('scope') or {}).get('parts') or [])
-                if isinstance(p, dict) and p.get('node_type')
-            ]
-            unseen = [nt for nt in dict.fromkeys(used_parts) if nt not in candidate_types and (not menu or nt in menu)]
-            if unseen:
-                extra_yaml = await _run_in_thread(
-                    inspect_node_types,
-                    unseen,
-                    onto=onto,
-                    **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
-                )
-                returned_unseen: list[str] = []
-                if extra_yaml.strip():
-                    extra_txt = extra_yaml.strip()
-                    returned_unseen = [
-                        tid for tid in intent_prompt.extracted_type_definitions(extra_txt) if tid in unseen
-                    ]
-                    if returned_unseen:
-                        inspected_yaml = (
-                            inspected_yaml.strip() + '\n---\n' + extra_txt
-                            if inspected_yaml.strip() else extra_txt
-                        )
-                        pending_inspected_chunks.append(extra_txt)
-                        _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-                if returned_unseen:
-                    candidate_types = list(dict.fromkeys([*candidate_types, *returned_unseen]))
-                    record['inspected_types'] = list(candidate_types)
-                run.emit(
-                    'intent.types_inspected',
-                    task_id=request_id,
-                    round_num=number,
-                    reason='auto_scope_parts',
-                    newly_added=returned_unseen,
-                    inspected_types=list(candidate_types),
-                    inspected_yaml_sha256=_sha(inspected_yaml),
-                )
-
             chk_p = run.directory / 'check.txt'
+            json_p = run.directory / 'check.json'
             con_p = run.directory / 'contract.yaml'
             sht_p = run.directory / 'sheet.txt'
-            for artifact in (chk_p, con_p, sht_p):
+            for artifact in (chk_p, json_p, con_p, sht_p):
                 artifact.unlink(missing_ok=True)
             ver_proc = await _run_in_thread(
                 _call_run_cli,
@@ -3526,22 +5018,92 @@ async def compile_intent(
                 timeout=90,
                 cancel_event=cancel_event,
             )
-            chk_text = chk_p.read_text(encoding='utf-8') if chk_p.is_file() else ''
+            chk_text, combined_out = _verify_output_parts(ver_proc, chk_p)
+            check_findings = _load_check_findings(json_p)
+            json_text = read_run_text(json_p)
             if chk_text:
                 run.write_text('check.txt', chk_text)
                 run.write_text(f'rounds/{number}/check.txt', chk_text)
-
-            stdout = (ver_proc.stdout or '').strip()
-            outputs = [stdout, (ver_proc.stderr or '').strip()]
-            if chk_text.strip() and chk_text.strip() not in stdout:
-                outputs.append(chk_text.strip())
-            combined_out = '\n'.join(filter(None, outputs))
+            if json_text is not None:
+                run.write_text('check.json', json_text)
+                run.write_text(f'rounds/{number}/check.json', json_text)
             clean_out = run.scrub(combined_out)
+
+            pruned_unused_parts: list[dict[str, Any]] = []
+            if ver_proc.returncode != 0 or not con_p.is_file():
+                dec_doc, dec_yaml, ver_proc, chk_text, check_findings, clean_out, pruned_unused_parts = (
+                    await _try_prune_and_reverify(
+                        dec_doc=dec_doc,
+                        dec_yaml=dec_yaml,
+                        ver_proc=ver_proc,
+                        chk_text=chk_text,
+                        check_findings=check_findings,
+                        clean_out=clean_out,
+                        run=run,
+                        folder=folder,
+                        onto=onto,
+                        target=target,
+                        request_id=request_id,
+                        number=number,
+                        record=record,
+                        cancel_event=cancel_event,
+                        run_in_thread=_run_in_thread,
+                    )
+                )
+
             if ver_proc.returncode != 0 or not con_p.is_file():
                 con_p.unlink(missing_ok=True)
                 sht_p.unlink(missing_ok=True)
+                if number < rounds:
+                    scope_obj = dec_doc.get('scope')
+                    raw_parts = scope_obj.get('parts') if isinstance(scope_obj, dict) else None
+                    pruned_set = {entry['node_type'] for entry in pruned_unused_parts}
+                    used_parts = [
+                        str(p.get('node_type'))
+                        for p in (raw_parts if isinstance(raw_parts, list) else [])
+                        if isinstance(p, dict) and p.get('node_type')
+                    ]
+                    unseen_valid = [
+                        nt for nt in dict.fromkeys(used_parts)
+                        if nt in menu and nt not in candidate_types and nt not in pruned_set
+                    ]
+                    prioritized = [
+                        nt for nt in unseen_valid
+                        if _part_id_matches(nt, clean_out)
+                    ]
+                    headroom = max(0, MAX_AUTO_INSPECTED_TOTAL - len(candidate_types))
+                    add_limit = min(MAX_AUTO_SCOPE_TYPES, headroom)
+                    auto_add = (prioritized or unseen_valid)[:add_limit]
+                    if auto_add:
+                        new_yaml = await _run_in_thread(
+                            inspect_node_types,
+                            auto_add,
+                            onto=onto,
+                            **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
+                        )
+                        if new_yaml.strip():
+                            extra_txt = new_yaml.strip()
+                            returned_unseen = [
+                                tid for tid in intent_prompt.extracted_type_definitions(extra_txt) if tid in auto_add
+                            ]
+                            if returned_unseen:
+                                candidate_types = list(dict.fromkeys([*candidate_types, *returned_unseen]))
+                                inspected_yaml = _merge_type_yaml_chunks([inspected_yaml, extra_txt])
+                                pending_inspected_chunks.append(extra_txt)
+                                _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                                record['inspected_types'] = list(candidate_types)
+                                run.emit(
+                                    'intent.types_inspected',
+                                    task_id=request_id,
+                                    round_num=number,
+                                    reason='auto_scope_parts',
+                                    newly_added=returned_unseen,
+                                    inspected_types=list(candidate_types),
+                                    inspected_yaml_sha256=_sha(inspected_yaml),
+                                )
                 r_metrics = tracker.round_fields(round_state)
                 telemetry = tracker.summary()
+                round_extra = {'pruned_unused_parts': pruned_unused_parts} if pruned_unused_parts else {}
                 run.save_round_result(number, {
                     'round': number,
                     'tool_calls': round_calls,
@@ -3549,6 +5111,7 @@ async def compile_intent(
                     'passed': False,
                     'returncode': ver_proc.returncode,
                     'errors': clean_out[:8000],
+                    **round_extra,
                     **r_metrics,
                 })
                 record['rounds'].append({
@@ -3556,6 +5119,7 @@ async def compile_intent(
                     'layer': 'verify_16_checks',
                     'passed': False,
                     'returncode': ver_proc.returncode,
+                    **round_extra,
                     **r_metrics,
                 })
                 record['telemetry'] = telemetry
@@ -3572,9 +5136,19 @@ async def compile_intent(
                     decision_doc=dec_doc,
                     returncode=ver_proc.returncode,
                     findings=clean_out[:8000],
+                    **round_extra,
                     **r_metrics,
                 )
-                feedback = {'errors': clean_out, 'previous_yaml': dec_yaml}
+                dec_sha = _sha(dec_yaml)
+                feedback = {
+                    'round': number + 1,
+                    'errors': clean_out,
+                    'previous_yaml': dec_yaml,
+                    'decision_doc': dec_doc,
+                    'check_findings': check_findings,
+                    'stalled': dec_sha == prev_dec_sha,
+                }
+                prev_dec_sha = dec_sha
                 run.update(last_error=failure_excerpt(clean_out), telemetry=telemetry)
                 continue
 
@@ -3636,10 +5210,20 @@ async def compile_intent(
             layer = 'passed' if planner_ok else 'planner_intake'
             r_metrics = tracker.round_fields(round_state)
             telemetry = tracker.summary()
-            result = dict(round=number, layer=layer, passed=planner_ok, **r_metrics)
+            result = dict(
+                round=number,
+                layer=layer,
+                passed=planner_ok,
+                **({'pruned_unused_parts': pruned_unused_parts} if pruned_unused_parts else {}),
+                **r_metrics,
+            )
+            try:
+                sheet_lines = len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0
+            except (OSError, UnicodeDecodeError):
+                sheet_lines = 0
             run.save_round_result(number, {
                 **result, **intake, 'returncode': ver_proc.returncode, 'tool_calls': round_calls,
-                'sheet_lines': len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0,
+                'sheet_lines': sheet_lines,
             })
             record['rounds'].append(result)
             record['telemetry'] = telemetry
@@ -3656,6 +5240,7 @@ async def compile_intent(
                 layer=layer, passed=planner_ok, decision_yaml=dec_yaml, decision_doc=dec_doc,
                 findings=error or chk_text, contract_sha256=contract_sha256,
                 canonical_contract_sha256=canonical_contract_sha256,
+                **({'pruned_unused_parts': pruned_unused_parts} if pruned_unused_parts else {}),
                 **r_metrics,
             )
             handoff = dict(contract_id=cid, obligations_count=len(req.obligations_list(contract_doc)), **intake)

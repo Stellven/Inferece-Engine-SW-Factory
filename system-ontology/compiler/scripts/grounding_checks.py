@@ -12,6 +12,30 @@ import yaml
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_LINEBREAK_HYPHEN_RE = re.compile(r'([A-Za-z])-\r?\n[ \t]*([A-Za-z])')
+
+
+def norm_quote_text(text):
+    """Collapse internal whitespace and strip ends for verbatim quote anchoring."""
+    return re.sub(r'\s+', ' ', str(text)).strip()
+
+
+def dewrap_hyphenated(text):
+    """Join genuine line-break hyphenated words (e.g. ``compres-\\nsion`` -> ``compression``)."""
+    return _LINEBREAK_HYPHEN_RE.sub(r'\1\2', str(text))
+
+
+def quote_anchored_in_text(quote, text):
+    """Return True when ``quote`` (>=8 normalized chars) anchors verbatim in ``text``."""
+    norm_q = norm_quote_text(quote)
+    if len(norm_q) < 8:
+        return False
+    norm_t = norm_quote_text(text)
+    if norm_q in norm_t:
+        return True
+    dewrapped_q = norm_quote_text(dewrap_hyphenated(quote))
+    dewrapped_t = norm_quote_text(dewrap_hyphenated(text))
+    return dewrapped_q in dewrapped_t
 ARM_ROLES = frozenset({'stock', 'candidate', 'parent', 'cross_quant_reference'})
 REF_ARM_ROLES = frozenset({'stock', 'parent', 'cross_quant_reference'})
 _SEMANTIC_EXPLICIT_ROLES = frozenset({
@@ -31,7 +55,9 @@ _UNRESOLVED_STATES = frozenset({
 _GROUNDING_ABOUT_RE = re.compile(
     r'^(?:subject\.(?:model|machine|engine\.revision|pack)|given\.(?:model|hardware)|contract\.(?:model|machine))'
 )
-SHARD_NAME_PATH_RE = re.compile(r'^/subject/model/(?:(?:packs/\d+|reference_pack)/)?files/\d+/name$')
+_HEX_REV_RE = re.compile(r'^(?:[0-9a-f]{7,40}|[0-9a-f]{64})\Z')
+EVIDENCE_REV_TOKEN_RE = re.compile(r'\b[0-9a-f]{7,40}\b', re.IGNORECASE)
+SHARD_NAME_PATH_RE = re.compile(r'^/subject/model/(?:(?:packs/\d+|reference_pack|checkpoint)/)?files/\d+/name$')
 FEATURE_OPT_PATH_RE = re.compile(
     r'^/objective/features/\d+/(?:opt_in|opt_out|flag)$|^/provenance/parent/inherited_opt_outs/\d+$'
 )
@@ -231,7 +257,55 @@ def rev_matches(rev_a, rev_b):
         return False
     a = str(rev_a).strip().lower()
     b = str(rev_b).strip().lower()
-    return len(a) >= 7 and len(b) >= 7 and (a.startswith(b) or b.startswith(a))
+    return bool(_HEX_REV_RE.match(a) and _HEX_REV_RE.match(b)) and (a.startswith(b) or b.startswith(a))
+
+
+_URL_TOKEN_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://[^\s"'`<>|\\,;)\]}]+""")
+_NONE_SENTINEL_PATTERN = r'none(?:\s+.*|:.*|\(.*\))?'
+_NONE_SENTINEL_RE = re.compile(_NONE_SENTINEL_PATTERN, re.IGNORECASE)
+_REPO_POLICY_MOD = None
+
+
+def _repo_policy():
+    global _REPO_POLICY_MOD
+    if _REPO_POLICY_MOD is None:
+        try:
+            import repo_policy as mod
+        except ModuleNotFoundError:
+            import importlib.util
+            import pathlib
+            rp_path = pathlib.Path(__file__).resolve().parent / 'repo_policy.py'
+            spec = importlib.util.spec_from_file_location('_grounding_checks_repo_policy', rp_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        _REPO_POLICY_MOD = mod
+    return _REPO_POLICY_MOD
+
+
+def engine_matches_build(engine_name, build):
+    """Return True when ``engine_name`` appears as a bounded token or valid repo URL/SCP token inside ``build``."""
+    name = str(engine_name or '').strip()
+    if not name:
+        return False
+    rp = _repo_policy()
+    target = rp.strip_git_suffix(name)
+    if not target:
+        return False
+    text = str(build or '')
+    target_low = target.lower()
+    target_norm = target_low.replace('.', '-')
+    for pat in (_URL_TOKEN_RE, rp.SCP_TOKEN_RE):
+        for match in pat.finditer(text):
+            if match.end() < len(text) and text[match.end()] in ('?', '#'):
+                continue
+            tok = match.group(0).rstrip(':')
+            if tok.endswith('.') and not tok.endswith(('..', '/.', ':.')):
+                tok = tok[:-1]
+            tok_name = rp.extract_engine_name(tok)
+            if tok_name and (tok_name.lower() == target_low or tok_name.lower().replace('.', '-') == target_norm):
+                return True
+    pat = re.compile(r'(?<![A-Za-z0-9_./-])' + re.escape(target) + r'(?![A-Za-z0-9_-]|\.\w)', re.IGNORECASE)
+    return bool(pat.search(text))
 
 
 def norm_sha256(raw):
@@ -257,7 +331,7 @@ def norm_pack_files(raw_files, path_prefix='/subject/model/files'):
             errs.append((ep, 'file entry must be a mapping'))
             continue
         name = str(entry.get('name') or entry.get('file') or entry.get('filename') or '').strip()
-        if not name or '/' in name or '\\' in name or '..' in name.split('/'):
+        if not name or '/' in name or '\\' in name or name in ('.', '..'):
             errs.append((f'{ep}/name', f'invalid shard basename {name!r}'))
             continue
         if name in seen:
@@ -343,12 +417,20 @@ def stock_evidence_description(report):
     return None
 
 
+def is_none_sentinel(value):
+    """Return True for blank strings or explicit ``none`` sentinel text (not IDs like ``none-baseline-1`` or ``nonempty-run``)."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    return not cleaned or bool(_NONE_SENTINEL_RE.fullmatch(cleaned))
+
+
 def norm_report_ref(raw, path_prefix='/measurement/stock_report_ref'):
     if raw is None:
         return None, []
     if isinstance(raw, str):
         cleaned = raw.strip()
-        if not cleaned or cleaned.lower().startswith('none'):
+        if is_none_sentinel(cleaned):
             return None, []
         return cleaned, []
     if not isinstance(raw, dict) or not raw:
@@ -393,7 +475,10 @@ def norm_features(raw_features, path_prefix='/objective/features'):
         }
         for bk in ('default_on', 'optional'):
             if bk in feat:
-                rec[bk] = bool(feat[bk])
+                if not isinstance(feat[bk], bool):
+                    errs.append((f'{fp}/{bk}', f'{bk} must be a boolean, got {feat[bk]!r}'))
+                else:
+                    rec[bk] = feat[bk]
         out.append(rec)
     return out, errs
 
@@ -422,7 +507,10 @@ def norm_parent_provenance(parent_in):
         if parent_in.get(lk):
             p_out[lk] = [str(x).strip() for x in parent_in[lk] if str(x).strip()]
     if 'required' in parent_in:
-        p_out['required'] = bool(parent_in['required'])
+        if not isinstance(parent_in['required'], bool):
+            errs.append(('/provenance/parent/required', f'required must be a boolean, got {parent_in["required"]!r}'))
+        else:
+            p_out['required'] = parent_in['required']
     return p_out or None, errs
 
 
@@ -475,6 +563,49 @@ def extract_onto_pack(model_obj):
     return out, pt
 
 
+def _expected_model_facts(explicit_m, onto_pack, cp):
+    errs = []
+    explicit_pid = str(explicit_m.get('pack_id') or '').strip()
+    onto_pid = str(onto_pack.get('pack_id') or cp.get('pack_id') or '').strip()
+    onto_matches = (not explicit_pid) or (not onto_pid) or (explicit_pid == onto_pid)
+    model = {}
+    pid = explicit_pid or onto_pid
+    if pid:
+        model['pack_id'] = pid
+    quant = str(
+        explicit_m.get('quant')
+        or explicit_m.get('quantization')
+        or explicit_m.get('recipe')
+        or (onto_pack.get('quant') or cp.get('quant') or '' if onto_matches else '')
+    ).strip()
+    if quant:
+        model['quant'] = quant
+    recipe = str(
+        explicit_m.get('recipe')
+        or (onto_pack.get('recipe') or cp.get('recipe') or '' if onto_matches else '')
+    ).strip()
+    if recipe:
+        model['recipe'] = recipe
+    raw_msha = explicit_m.get('pack_manifest_sha256') or explicit_m.get('manifest_sha256') or (
+        (onto_pack.get('pack_manifest_sha256') or cp.get('pack_manifest_sha256')) if onto_matches else None
+    )
+    if raw_msha is not None:
+        msha = norm_sha256(raw_msha)
+        if not msha:
+            errs.append(('/subject/model/pack_manifest_sha256', f'invalid 64-hex pack_manifest_sha256 {raw_msha!r}'))
+        else:
+            model['pack_manifest_sha256'] = msha
+    raw_files = explicit_m.get('files') if 'files' in explicit_m else (
+        (onto_pack.get('files') or cp.get('files')) if onto_matches else None
+    )
+    if raw_files is not None:
+        files, ferrs = norm_pack_files(raw_files)
+        errs.extend(ferrs)
+        if files:
+            model['files'] = files
+    return model, errs
+
+
 def extract_grounding_facts(req, target, model_obj, hw, grd=None):
     """Extract normalized grounded facts from ground.yaml, request JSON, and ontology."""
     errs = []
@@ -500,9 +631,6 @@ def extract_grounding_facts(req, target, model_obj, hw, grd=None):
     cp = (target.get('delivery') or {}).get('model_checkpoint') or {}
     cp = cp if isinstance(cp, dict) else {}
     explicit_m = {**rm, **gm}
-    explicit_pid = str(explicit_m.get('pack_id') or '').strip()
-    onto_pid = str(onto_pack.get('pack_id') or cp.get('pack_id') or '').strip()
-    onto_matches = (not explicit_pid) or (not onto_pid) or (explicit_pid == onto_pid)
 
     raw_packs = g.get('packs') if 'packs' in g else (
         gm.get('packs') if 'packs' in gm else (rg.get('packs') if 'packs' in rg else rm.get('packs'))
@@ -510,49 +638,20 @@ def extract_grounding_facts(req, target, model_obj, hw, grd=None):
     raw_ref_pack = g.get('reference_pack') or gm.get('reference_pack') or rg.get('reference_pack') or rm.get('reference_pack')
     model = {}
     if not raw_packs:
-        pid = explicit_pid or onto_pid
-        if pid:
-            model['pack_id'] = pid
-        quant = str(
-            explicit_m.get('quant')
-            or explicit_m.get('quantization')
-            or explicit_m.get('recipe')
-            or (onto_pack.get('quant') or cp.get('quant') or '' if onto_matches else '')
-        ).strip()
-        if quant:
-            model['quant'] = quant
-        recipe = str(
-            explicit_m.get('recipe')
-            or (onto_pack.get('recipe') or cp.get('recipe') or '' if onto_matches else '')
-        ).strip()
-        if recipe:
-            model['recipe'] = recipe
-        raw_msha = explicit_m.get('pack_manifest_sha256') or explicit_m.get('manifest_sha256') or (
-            (onto_pack.get('pack_manifest_sha256') or cp.get('pack_manifest_sha256')) if onto_matches else None
-        )
-        if raw_msha is not None:
-            msha = norm_sha256(raw_msha)
-            if not msha:
-                errs.append(('/subject/model/pack_manifest_sha256', f'invalid 64-hex pack_manifest_sha256 {raw_msha!r}'))
-            else:
-                model['pack_manifest_sha256'] = msha
-        raw_files = explicit_m.get('files') if 'files' in explicit_m else (
-            (onto_pack.get('files') or cp.get('files')) if onto_matches else None
-        )
-        if raw_files is not None:
-            files, ferrs = norm_pack_files(raw_files)
-            errs.extend(ferrs)
-            if files:
-                model['files'] = files
+        model, merrs = _expected_model_facts(explicit_m, onto_pack, cp)
+        errs.extend(merrs)
     if raw_packs:
-        packs = []
-        for idx, entry in enumerate(raw_packs):
-            pd, perrs = norm_pack_descriptor(entry, idx)
-            errs.extend(perrs)
-            if pd:
-                packs.append(pd)
-        if packs:
-            model['packs'] = packs
+        if not isinstance(raw_packs, list):
+            errs.append(('/subject/model/packs', 'packs must be a list'))
+        else:
+            packs = []
+            for idx, entry in enumerate(raw_packs):
+                pd, perrs = norm_pack_descriptor(entry, idx)
+                errs.extend(perrs)
+                if pd:
+                    packs.append(pd)
+            if packs:
+                model['packs'] = packs
     if raw_ref_pack:
         rpd, rperrs = norm_pack_descriptor(raw_ref_pack, is_ref=True, path_prefix='/subject/model/reference_pack')
         errs.extend(rperrs)
@@ -617,7 +716,11 @@ def extract_grounding_facts(req, target, model_obj, hw, grd=None):
     raw_feats = (
         g.get('features')
         if 'features' in g
-        else (rg.get('features') if 'features' in rg else (req.get('features') or (req.get('objective') or {}).get('features')))
+        else (
+            rg.get('features')
+            if 'features' in rg
+            else (req.get('features') or (req['objective'].get('features') if isinstance(req.get('objective'), dict) else None))
+        )
     )
     feats, ferrs = norm_features(raw_feats)
     errs.extend(ferrs)
@@ -807,7 +910,11 @@ def exp_obs_def(req_entry, workload_val):
 
 
 def find_engine_doc(dirs, engine_name, norm_eng, revision, *, is_map=False, inv_rev=None):
-    fb_doc = fb_rev = None
+    if not isinstance(engine_name, str) or not engine_name.strip():
+        return None, None
+    eng_low = engine_name.strip().lower()
+    norm_low = (norm_eng or eng_low.replace('.', '-')).lower()
+    stem_doc = stem_rev = fb_doc = fb_rev = None
     for directory in dirs:
         if not directory.is_dir():
             continue
@@ -817,14 +924,25 @@ def find_engine_doc(dirs, engine_name, norm_eng, revision, *, is_map=False, inv_
             loaded = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if not isinstance(loaded, dict):
                 continue
-            eng = str(loaded.get('engine', ''))
-            if eng.lower() != engine_name.lower() and eng.lower().replace('.', '-') != norm_eng:
+            eng = str(loaded.get('engine') or '').strip()
+            if not eng or (eng.lower() != eng_low and eng.lower().replace('.', '-') != norm_low):
                 continue
-            cand = str(loaded.get('revision', '')).split()[0] if loaded.get('revision') else None
-            if (cand and rev_matches(revision, cand)) or (is_map and inv_rev and (inv_rev[:8] in path.stem or inv_rev in path.stem)):
+            parts = str(loaded.get('revision') or '').split()
+            cand = parts[0] if parts else None
+            if revision and cand and rev_matches(revision, cand):
                 return loaded, cand
+            if (
+                is_map
+                and inv_rev
+                and stem_doc is None
+                and (inv_rev[:8] in path.stem or inv_rev in path.stem)
+                and (not cand or rev_matches(inv_rev, cand))
+            ):
+                stem_doc, stem_rev = loaded, cand
             if fb_doc is None and (is_map or cand):
                 fb_doc, fb_rev = loaded, cand
+    if stem_doc is not None:
+        return stem_doc, stem_rev
     return fb_doc, fb_rev
 
 
@@ -876,18 +994,25 @@ def check_grounding(c, req, target, model_obj, hw, revision, bad):
         bad('SOURCE', '/subject/machine/physical_target', f'expected grounded physical_target {exp_pt!r}')
 
     rm = rg.get('model') if isinstance(rg.get('model'), dict) else {}
+    cp = (target.get('delivery') or {}).get('model_checkpoint') or {}
+    cp = cp if isinstance(cp, dict) else {}
     if not (rg.get('packs') or rm.get('packs')):
-        exp_m = {**onto_pack, **rm}
+        exp_m, merrs = _expected_model_facts(rm, onto_pack, cp)
+        for p, msg in merrs:
+            bad('GROUNDING', p, msg)
         for fk in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256'):
             if fk in exp_m and mdl.get(fk) != exp_m[fk]:
                 bad('SOURCE', f'/subject/model/{fk}', f'subject.model.{fk} does not match grounded facts')
-        if 'files' in exp_m and mdl.get('files') != norm_pack_files(exp_m['files'])[0]:
+        if 'files' in exp_m and mdl.get('files') != exp_m['files']:
             bad('SOURCE', '/subject/model/files', 'subject.model.files does not match grounded files')
-    raw_req_packs = rg.get('packs') or rm.get('packs')
+    raw_req_packs = rg.get('packs') if 'packs' in rg else rm.get('packs')
     if raw_req_packs:
-        exp_packs = [p for p, _ in (norm_pack_descriptor(x, i) for i, x in enumerate(raw_req_packs)) if p]
-        if mdl.get('packs') != exp_packs:
-            bad('SOURCE', '/subject/model/packs', 'subject.model.packs does not match grounded packs')
+        if not isinstance(raw_req_packs, list):
+            bad('GROUNDING', '/subject/model/packs', 'packs must be a list')
+        else:
+            exp_packs = [p for p, _ in (norm_pack_descriptor(x, i) for i, x in enumerate(raw_req_packs)) if p]
+            if mdl.get('packs') != exp_packs:
+                bad('SOURCE', '/subject/model/packs', 'subject.model.packs does not match grounded packs')
     raw_ref_pack = rg.get('reference_pack') or rm.get('reference_pack')
     if raw_ref_pack:
         exp_rp = norm_pack_descriptor(raw_ref_pack, is_ref=True, path_prefix='/subject/model/reference_pack')[0]
@@ -926,10 +1051,16 @@ def check_grounding(c, req, target, model_obj, hw, revision, bad):
         bad('SOURCE', '/measurement/stock_report_ref', 'measurement.stock_report_ref does not match grounded facts')
     for p, msg in ref_errors:
         bad('GROUNDING', p, msg)
-    if 'shared_stock_policy' in gmeas and c['measurement'].get('shared_stock_policy') != gmeas['shared_stock_policy']:
-        bad('SOURCE', '/measurement/shared_stock_policy', 'measurement.shared_stock_policy does not match grounded facts')
+    if 'shared_stock_policy' in gmeas:
+        exp_ssp = gmeas['shared_stock_policy'].strip() if isinstance(gmeas['shared_stock_policy'], str) else gmeas['shared_stock_policy']
+        if c['measurement'].get('shared_stock_policy') != exp_ssp:
+            bad('SOURCE', '/measurement/shared_stock_policy', 'measurement.shared_stock_policy does not match grounded facts')
 
-    raw_req_feats = rg.get('features') if 'features' in rg else (req.get('features') or (req.get('objective') or {}).get('features'))
+    raw_req_feats = (
+        rg.get('features')
+        if 'features' in rg
+        else (req.get('features') or (req['objective'].get('features') if isinstance(req.get('objective'), dict) else None))
+    )
     if raw_req_feats:
         exp_feats, ferrs = norm_features(raw_req_feats)
         for p, msg in ferrs:
@@ -954,7 +1085,7 @@ def check_grounding(c, req, target, model_obj, hw, revision, bad):
         elif isinstance(parent, dict):
             p_commit = str(parent.get('commit') or '').strip()
             s_rev = str(eng.get('stock_revision') or prov.get('stock_revision') or parent.get('stock_revision') or '').strip()
-            if p_commit and s_rev and p_commit == s_rev and parent.get('inherited_features'):
+            if p_commit and s_rev and (p_commit == s_rev or rev_matches(p_commit, s_rev)) and parent.get('inherited_features'):
                 bad('PROVENANCE', '/provenance/parent/commit', 'parent commit must differ from stock_revision when declaring inherited_features')
             if parent_revision_disagrees(revision, p_commit, s_rev):
                 bad('PROVENANCE', '/subject/engine/revision', 'engine revision disagrees with provenance.parent.commit')
@@ -1021,6 +1152,8 @@ def _semantic_cand_arms(arms):
             sem = 'stock'
         elif 'ref' in low or 'reference' in low:
             sem = 'reference'
+        elif low == 'off':
+            sem = 'baseline'
         elif low in {'on', 'combined'}:
             sem = 'combined'
         elif idx == 0 and total > 1:

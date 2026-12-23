@@ -70,7 +70,9 @@ def render_sheet(contract_path, out_path=None):
     put(f'Engine: {s["engine"]["name"]} @ {s["engine"]["revision"][:12]} ({s["engine"]["description_status"]}){lw_s}', 2)
     if s['engine'].get('stock_revision'):
         put(f'Stock revision: {s["engine"]["stock_revision"]}', 2)
-    put(f'Model: {s["model"]["description"]} (checkpoint: {s["model"]["checkpoint"]["value"]}) | Machine: {s["machine"]["hardware"]}, {s["machine"]["environment"]}', 2)
+    ckpt = s['model']['checkpoint']
+    ckpt_val = ckpt['value'] if isinstance(ckpt, dict) else ckpt
+    put(f'Model: {s["model"]["description"]} (checkpoint: {ckpt_val}) | Machine: {s["machine"]["hardware"]}, {s["machine"]["environment"]}', 2)
     if s['machine'].get('physical_target'):
         put(f'Physical target: {s["machine"]["physical_target"]}', 2)
     mdl = s['model']
@@ -83,7 +85,8 @@ def render_sheet(contract_path, out_path=None):
             p_bits.append(f'files={len(mdl["files"])} shard(s)')
         put('Pack: ' + ' | '.join(p_bits), 2)
         for sf in mdl.get('files') or []:
-            put(f'Shard: {sf["name"]} (sha256={sf["sha256"][:12]}' + (f', {sf["size"]} B)' if 'size' in sf else ')'), 4)
+            sf_sz = sf.get('size', sf.get('size_bytes'))
+            put(f'Shard: {sf["name"]} (sha256={sf["sha256"][:12]}' + (f', {sf_sz} B)' if sf_sz is not None else ')'), 4)
     if mdl.get('reference_pack'):
         rp = mdl['reference_pack']
         rsha = rp.get('manifest_sha256') or rp.get('pack_manifest_sha256') or ''
@@ -131,12 +134,14 @@ def render_sheet(contract_path, out_path=None):
             f'{k}={v["value"]} {v["unit"]}' + (f' {v["unit_basis"]}' if v.get('unit_basis') else '')
             for k, v in (prof.get('weights') or {}).items()
         )
-        put(
-            f'Model profile: layers={prof.get("layers", "?")} | ctx={prof.get("context_length", "?")} '
-            f'| kv={prof.get("attention_state_per_token", "?")} ({prof.get("attention_windowed_layers", "?")}w @ {prof.get("attention_window_tokens", "?")}) '
-            f'| weights: {wt_bits}',
-            2,
-        )
+        prof_parts = [
+            f'layers={prof.get("layers", "?")}',
+            f'ctx={prof.get("context_length", "?")}',
+            f'kv={prof.get("attention_state_per_token", "?")} ({prof.get("attention_windowed_layers", "?")}w @ {prof.get("attention_window_tokens", "?")})',
+        ]
+        if wt_bits:
+            prof_parts.append(f'weights: {wt_bits}')
+        put('Model profile: ' + ' | '.join(prof_parts), 2)
     plat = s['machine'].get('platform') or {}
     if plat:
         pools_s = '; '.join(
@@ -164,7 +169,9 @@ def render_sheet(contract_path, out_path=None):
         put(f'Target boundary: form={(tb.get("form") or {}).get("value", "?")}, packaging={(tb.get("packaging") or {}).get("value", "?")}, interface={ifc.get("input", "?")}->{ifc.get("output", "?")}, streaming={ifc.get("streaming", "?")}', 2)
     for m in s.get('misfit', []):
         w, d = m['what'], m['does_not_fit']
-        put(f'Misfit {m["id"]}: {w["data"]} = {w["size"]["value"]} {w["size"]["unit"]} ({w["size"]["status"]}) vs {d["pool"]} allocatable {d["allocatable"]["value"]} {d["allocatable"]["unit"]} ({w["size"]["value"]/d["allocatable"]["value"]:.2f}x)', 2)
+        alloc_v = d['allocatable']['value']
+        ratio_s = f' ({w["size"]["value"]/alloc_v:.2f}x)' if alloc_v else ''
+        put(f'Misfit {m["id"]}: {w["data"]} = {w["size"]["value"]} {w["size"]["unit"]} ({w["size"]["status"]}) vs {d["pool"]} allocatable {alloc_v} {d["allocatable"]["unit"]}{ratio_s}', 2)
     if 'rests_on' in ob:
         r = ob['rests_on']
         unk = '; '.join(f'{u["text"]} ({u["need"]})' for u in r['unknown_preconditions']) or 'none'
@@ -234,6 +241,11 @@ def render_sheet(contract_path, out_path=None):
             b_tag = f' [deliverable={d["kind"]}' + (f', named={d["named"]}' if 'named' in d else '') + (', proposal' if d.get('proposal') else '') + ']'
         put(f'{o["id"]} ({o["form"]}{b_tag}): {o["statement"]}', 2)
         put(f'-> {status_tag(o)}', 5)
+        src_from = o.get('from') or {}
+        if src_from.get('origin') == 'document' and isinstance(src_from.get('doc'), dict):
+            dc = src_from['doc']
+            loc_s = f' ({dc["locator"]})' if dc.get('locator') else ''
+            put(f'Source: doc={dc["doc_id"]} chunk={dc["chunk_id"]} sha256={dc["sha256"][:12]}{loc_s}', 5)
         if 'levels' in o:
             lv = o['levels']
             if 'can_reach' in lv:
@@ -263,7 +275,9 @@ def render_sheet(contract_path, out_path=None):
         put(f'Stock report ref: {c["measurement"]["stock_report_ref"]}', 2)
     if c['measurement'].get('shared_stock_policy') is not None:
         put(f'Shared stock policy: {c["measurement"]["shared_stock_policy"]}', 2)
-    put(f'Reference evidence: {c["measurement"]["reference_evidence"]}', 2)
+    ref_ev = c['measurement']['reference_evidence']
+    ref_ev_s = ', '.join(ref_ev) if isinstance(ref_ev, list) else str(ref_ev)
+    put(f'Reference evidence: {ref_ev_s}', 2)
     for rid, info in c['measurement']['observed'].items():
         st = info.get('state') or {}
         st_s = ' | state: ' + ', '.join(f'{k}={v}' for k, v in st.items()) if st else ''

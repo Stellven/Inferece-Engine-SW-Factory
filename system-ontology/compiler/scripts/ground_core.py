@@ -27,14 +27,17 @@ import jsonschema
 import yaml
 
 from check_core import host_path_pattern
-from grounding_checks import MAX_DELIVERIES, dimension_shape_error, parent_winner_error
-import repo_policy as _repo_policy
-from repo_policy import (
-    REPOSITORY_FIELD_PATHS,
-    RES_ID_RE,
-    is_valid_repository,
-    strip_git_suffix as _strip_git_suffix,
+from grounding_checks import (
+    EVIDENCE_REV_TOKEN_RE,
+    MAX_DELIVERIES,
+    dimension_shape_error,
+    engine_matches_build,
+    find_engine_doc,
+    parent_winner_error,
+    rev_matches,
 )
+import repo_policy as _repo_policy
+from repo_policy import REPOSITORY_FIELD_PATHS, RES_ID_RE, extract_engine_name, is_valid_repository
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
@@ -413,7 +416,7 @@ def _chunk_document(text, page_spans, end):
 
 
 def _inline_entry(logical, text, page_spans):
-    entry = {k: logical[k] for k in ('id', 'role', 'char_count', 'page_count') if k in logical}
+    entry = {k: logical[k] for k in ('id', 'role', 'sha256', 'char_count', 'page_count') if k in logical}
     entry.update(
         tier='inline', truncated=False, needs_digest=False,
         sections=[_locator([u]) for u in _page_or_heading_units(text, page_spans, len(text))], text=text,
@@ -428,6 +431,7 @@ def _chunk_payload(logical, text, page_spans):
     payload = {
         'doc_id': logical['id'],
         'role': logical['role'],
+        **({'source_sha256': logical['sha256']} if 'sha256' in logical else {}),
         'digest_template': DIGEST_TEMPLATE_BY_ROLE[logical['role']],
         'char_count': total,
     }
@@ -443,6 +447,25 @@ def _chunk_payload(logical, text, page_spans):
         payload['skipped_tail'] = skipped
         payload['skipped_tail_text'] = text[end:]
     payload['chunks'] = _chunk_document(text, page_spans, end)
+    extraction_material = json.dumps(
+        {
+            'doc_id': payload['doc_id'],
+            'source_sha256': payload.get('source_sha256'),
+            'chunks': [
+                {
+                    'chunk_id': c.get('chunk_id'),
+                    'locator': c.get('locator'),
+                    'char_range': c.get('char_range'),
+                    'text': c.get('text'),
+                }
+                for c in payload['chunks']
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    payload['extraction_sha256'] = hashlib.sha256(extraction_material).hexdigest()
     return payload
 
 
@@ -613,6 +636,7 @@ def _extract_dataset(ds_spec, base_dir, target_obj=None, ws=None):
                 keys_preview = [str(k) for k in list(obj[0].keys())[:20]]
         else:
             top_level_type = type(obj).__name__
+            record_count = 0 if obj is None else 1
         s = json.dumps(obj, ensure_ascii=False)
         preview.append(s[:400] + ('...' if len(s) > 400 else ''))
     elif ext == '.csv':
@@ -760,13 +784,12 @@ def _inspect_code_dir(cd_spec, base_dir):
 
         orig_proc = _run_git(p, 'remote', 'get-url', 'origin')
         raw_origin = orig_proc.stdout.strip() if orig_proc.returncode == 0 else ''
-        safe_origin = (
-            raw_origin
-            if raw_origin
-            and is_valid_repository(raw_origin, allow_local_id=False)
-            and is_valid_repository(_strip_git_suffix(raw_origin), allow_local_id=False)
-            else None
-        )
+        safe_origin = None
+        if raw_origin:
+            try:
+                safe_origin = _repo_policy.check_origin_url('origin_url', raw_origin, error_cls=PreflightError)
+            except PreflightError:
+                safe_origin = None
 
         st_proc = _run_git(p, '-c', 'core.quotepath=false', 'status', '--porcelain')
         if st_proc.returncode != 0:
@@ -784,7 +807,24 @@ def _inspect_code_dir(cd_spec, base_dir):
             h.update((head_commit + '\n').encode('utf-8'))
             h.update(('\n'.join(sorted(status_lines)) + '\n').encode('utf-8'))
             diff_proc = subprocess.run(['git', 'diff', 'HEAD'], cwd=p, capture_output=True)
+            if diff_proc.returncode != 0:
+                raise PreflightError(f'code_dir "{cd_id}": git diff failed')
             h.update(diff_proc.stdout or b'')
+            untracked_proc = subprocess.run(
+                ['git', 'ls-files', '--others', '--exclude-standard', '-z'],
+                cwd=p,
+                capture_output=True,
+            )
+            if untracked_proc.returncode != 0:
+                raise PreflightError(f'code_dir "{cd_id}": git ls-files failed')
+            for raw_rel in sorted(x for x in untracked_proc.stdout.split(b'\0') if x):
+                rel = raw_rel.decode('utf-8', errors='replace')
+                fpath = _filesystem_path(p / rel)
+                if fpath.is_file() and not fpath.is_symlink():
+                    try:
+                        h.update(f'??\0{rel}\0{sha256_raw(fpath)}\n'.encode('utf-8'))
+                    except OSError as exc:
+                        raise PreflightError(f'code_dir "{cd_id}": unreadable untracked file {rel} ({exc.strerror})') from exc
             tree_or_diff_sha256 = h.hexdigest()
         else:
             h.update(head_commit.encode('utf-8'))
@@ -980,70 +1020,13 @@ def load_node_types(onto_dir):
     return yaml.load((pathlib.Path(onto_dir) / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
 
 
-def rev_matches(rev_a, rev_b):
-    """Return True when two git revision SHAs (short or full, >=7 chars) refer to the same prefix."""
-    if not rev_a or not rev_b:
-        return False
-    a, b = str(rev_a).strip().lower(), str(rev_b).strip().lower()
-    if len(a) < 7 or len(b) < 7:
-        return False
-    return a.startswith(b) or b.startswith(a)
-
-
-def _engine_matches(doc, engine_name):
-    if not isinstance(doc, dict):
-        return False
-    eng = str(doc.get('engine', ''))
-    norm = engine_name.lower().replace('.', '-')
-    return eng.lower() == engine_name.lower() or eng.lower().replace('.', '-') == norm
-
-
 def load_engine_inventory(onto_dir, engine_name, revision=None):
     """Load engine inventory and node-type mapping, checking validation/engines/ first."""
     onto = pathlib.Path(onto_dir)
-    inventory = fallback_inv = None
-    for inv_dir in (onto / 'validation/engines', onto / 'validation/held-out'):
-        if not inv_dir.is_dir():
-            continue
-        for path in sorted(inv_dir.glob('*.yaml')):
-            if path.name.startswith('check-'):
-                continue
-            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
-            if not _engine_matches(doc, engine_name):
-                continue
-            inv_rev = str(doc.get('revision', '')).split()[0] if doc.get('revision') else None
-            if revision and inv_rev and rev_matches(revision, inv_rev):
-                inventory = doc
-                break
-            if fallback_inv is None:
-                fallback_inv = doc
-        if inventory is not None:
-            break
-    if inventory is None:
-        inventory = fallback_inv
-
-    inv_rev = str(inventory.get('revision', '')).split()[0] if isinstance(inventory, dict) and inventory.get('revision') else None
-    mapping = fallback_map = None
-    for map_dir in (onto / 'validation/engines', onto / 'validation/heldout'):
-        if not map_dir.is_dir():
-            continue
-        for path in sorted(map_dir.glob('check-*.yaml')):
-            doc = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
-            if not _engine_matches(doc, engine_name):
-                continue
-            map_rev = str(doc.get('revision', '')).split()[0] if doc.get('revision') else None
-            if revision and map_rev and rev_matches(revision, map_rev):
-                mapping = doc
-                break
-            if inv_rev and (inv_rev[:8] in path.stem or inv_rev in path.stem):
-                mapping = doc
-                break
-            if fallback_map is None:
-                fallback_map = doc
-        if mapping is not None:
-            break
-    if mapping is None:
-        mapping = fallback_map
+    dirs = (onto / 'validation/engines', onto / 'validation/held-out')
+    norm_eng = engine_name.strip().lower().replace('.', '-') if isinstance(engine_name, str) else ''
+    inventory, inv_rev = find_engine_doc(dirs, engine_name, norm_eng, revision)
+    mapping, _ = find_engine_doc(dirs, engine_name, norm_eng, revision, is_map=True, inv_rev=inv_rev)
     return inventory, mapping
 
 
@@ -1132,6 +1115,9 @@ def check_request_prose(raw):
         if isinstance(value, list):
             for index, item in enumerate(value):
                 check(f'{field}[{index}]', item)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                check(f'{field}.{key}', item)
         elif isinstance(value, str):
             hit = HOST_PATH.search(value)
             if hit:
@@ -1145,8 +1131,25 @@ def check_request_prose(raw):
         return
     if not isinstance(raw, dict):
         raise PreflightError('request input must be a JSON object or text string.')
-    for key in ('description', 'objective', 'notes', 'desired_outcomes'):
+    for key in ('description', 'objective', 'notes', 'desired_outcomes', 'acceptance_criteria'):
         check(key, raw.get(key))
+    constraints = _expect_dict(raw.get('constraints'), 'constraints')
+    if constraints is not None:
+        check('constraints.notes', constraints.get('notes'))
+    anchors = _expect_dict(raw.get('anchors'), 'anchors')
+    if anchors is not None:
+        check('anchors.target_spec', anchors.get('target_spec'))
+    target = _expect_dict(raw.get('target'), 'target')
+    if target is not None:
+        check('target.hardware', target.get('hardware'))
+    subject = _expect_dict(raw.get('subject'), 'subject')
+    if subject is not None:
+        subj_model = _expect_dict(subject.get('model'), 'subject.model')
+        if subj_model is not None:
+            check('subject.model.name', subj_model.get('name'))
+    grounding = _expect_dict(raw.get('grounding'), 'grounding')
+    if grounding is not None:
+        check('grounding.physical_target', grounding.get('physical_target'))
     intent = _expect_dict(raw.get('intent'), 'intent')
     if intent is not None:
         check('intent.goal', intent.get('goal'))
@@ -1154,13 +1157,17 @@ def check_request_prose(raw):
     exec_constraints = _expect_dict(raw.get('execution_constraints'), 'execution_constraints')
     if exec_constraints is not None:
         check('execution_constraints.notes', exec_constraints.get('notes'))
+        check('execution_constraints.budget', exec_constraints.get('budget'))
+        check('execution_constraints.allowed_effects', exec_constraints.get('allowed_effects'))
         if isinstance(exec_constraints.get('parent_winner'), dict):
             for pk, pv in exec_constraints['parent_winner'].items():
                 check(f'execution_constraints.parent_winner.{pk}', pv)
     comp_opts = _expect_dict(raw.get('compile_options'), 'compile_options')
-    if comp_opts is not None and isinstance(comp_opts.get('parent_winner'), dict):
-        for pk, pv in comp_opts['parent_winner'].items():
-            check(f'compile_options.parent_winner.{pk}', pv)
+    if comp_opts is not None:
+        check('compile_options.physical_target', comp_opts.get('physical_target'))
+        if isinstance(comp_opts.get('parent_winner'), dict):
+            for pk, pv in comp_opts['parent_winner'].items():
+                check(f'compile_options.parent_winner.{pk}', pv)
     validate_request_repositories(raw)
     for key in ('resources', 'workspace_resources'):
         resources = _expect_dict(raw.get(key), key)
@@ -1202,7 +1209,7 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         return explicit or head or 'local-unversioned'
 
     if isinstance(raw, str):
-        eff_repo = engine_repo or origin_repo
+        eff_repo = engine_repo or origin_repo or (f'local://{code_dir["id"]}' if code_dir else None)
         eff_rev = resolve_revision()
         norm = {
             'origin': origin or 'direct natural-language request',
@@ -1281,11 +1288,13 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         return norm, (req_id or raw['task_id'])
 
     if raw.get('format') == 'factory.task-input/1' or ('objective' in raw and 'description' not in raw):
+        if not isinstance(raw.get('objective'), str) or not raw['objective'].strip():
+            raise PreflightError('factory.task-input/1 requires a non-empty string objective.')
         subj = raw.get('subject') or {}
         eng = subj.get('engine') or {}
         mdl = subj.get('model') or {}
         tgt = raw.get('target') or {}
-        eff_repo = engine_repo or eng.get('source') or eng.get('repository') or origin_repo
+        eff_repo = engine_repo or eng.get('source') or eng.get('repository') or origin_repo or (f'local://{code_dir["id"]}' if code_dir else None)
         eff_rev = resolve_revision(eng.get('revision'))
         norm = {
             'origin': origin or f'normalized from {raw.get("format", "task-input")} (requirements_id: {raw.get("requirements_id", "unknown")})',
@@ -1319,13 +1328,17 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         origin_repo = _origin_repository(code_dir)
         for dataset in resources.get('datasets', []):
             check_dataset_binding(dataset)
+    source = _expect_dict(norm.get('source'), 'source')
+    source = dict(source) if source is not None else {}
     if engine_repo:
-        norm.setdefault('source', {})['repository'] = engine_repo
-    elif origin_repo and not (norm.get('source') or {}).get('repository'):
-        norm.setdefault('source', {})['repository'] = origin_repo
-    check_repository_value('source.repository', (norm.get('source') or {}).get('repository'))
+        source['repository'] = engine_repo
+    elif origin_repo and not source.get('repository'):
+        source['repository'] = origin_repo
+    check_repository_value('source.repository', source.get('repository'))
     if engine_rev or code_dir:
-        norm.setdefault('source', {})['revision'] = resolve_revision(norm.get('source', {}).get('revision'))
+        source['revision'] = resolve_revision(source.get('revision'))
+    if source:
+        norm['source'] = source
     if workspace_resources:
         norm['workspace_resources'] = workspace_resources
     return norm, (req_id or 'request')
@@ -1436,10 +1449,10 @@ def screen_evidence(ws, target, target_id, engine_name, revision, req_ids):
     for ev in sorted(ws.of_kind('evidence'), key=lambda e: e['id']):
         build = str(ev.get('engine_build_digest', ''))
         under = ev.get('measured_under') or {}
-        tokens = re.findall(r'\b[0-9a-f]{7,40}\b', build)
+        tokens = EVIDENCE_REV_TOKEN_RE.findall(build)
         written = re.search(r'\+ (.*?)(?: \(|;|$)', build)
         fails = []
-        if engine_name.lower() not in build.lower():
+        if not engine_matches_build(engine_name, build):
             fails.append('engine')
         if not any(rev_matches(revision, t) for t in tokens):
             fails.append('revision')
@@ -1502,7 +1515,10 @@ def build_packet(onto_dir, target_id, request_file, out_file=None, *, ws=None, u
             + '; '.join(f"{f['path']}: {f['says']}" for f in schema_findings)
         )
 
-    engine_name = _strip_git_suffix(req['source']['repository'].rstrip('/').split('/')[-1])
+    repo_url = req['source']['repository']
+    engine_name = extract_engine_name(repo_url)
+    if not engine_name:
+        raise PreflightError(f'source.repository "{repo_url}" does not yield a valid engine name.')
     revision = req['source']['revision']
     inv, mapping = load_engine_inventory(onto, engine_name, revision)
     inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None

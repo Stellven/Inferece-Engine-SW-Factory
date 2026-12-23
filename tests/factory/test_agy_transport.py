@@ -2221,7 +2221,7 @@ print(json.dumps({{'event': 'result', 'result': {{
             3: {'input_tokens': 90000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 90011},
             4: {'input_tokens': 115000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 115011},
             5: {'input_tokens': 141000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 141011},
-            6: {'input_tokens': 143000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 143011},
+            6: {'input_tokens': 143000, 'output_tokens': 11, 'thinking_tokens': 11, 'total_tokens': 143011},
         }
         for t in range(2, 7):
             cid = f'call_opt4_{t}'
@@ -2300,9 +2300,9 @@ print(json.dumps({{'event': 'result', 'result': {{
         assert r_bad.json()['error']['code'] == 'TOOLS_UNAVAILABLE'
         assert not Path(session_home).exists(), 'evicted session home_dir must be deleted'
 
-        # Subsequent call rotates to a fresh session (no --conversation, new home_dir).
+        # Eviction proven: replaying the 360 KB history hits fresh Turn 1 -> fails closed 413.
         mode_file.write_text('ok', encoding='ascii')
-        r_fresh = httpx.post(
+        r_evicted_413 = httpx.post(
             f'{relay.base_url}/v1/invoke',
             headers=relay.headers(),
             json={
@@ -2311,6 +2311,24 @@ print(json.dumps({{'event': 'result', 'result': {{
                 'prompt': '',
                 'timeout_s': 15.0,
                 'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=messages),
+            },
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_evicted_413.status_code == 413
+        assert r_evicted_413.json()['error']['code'] == 'PAYLOAD_TOO_LARGE'
+
+        # Subsequent compact call rotates to a fresh session (no --conversation, new home_dir).
+        fresh_msgs = [{'role': 'system', 'content': 'Actor instructions.'}, {'role': 'user', 'content': 'Fresh restart'}]
+        r_fresh = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={
+                'model': 'gemini-helium-low',
+                'system': system,
+                'prompt': '',
+                'timeout_s': 15.0,
+                'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=fresh_msgs),
             },
             timeout=20.0,
             trust_env=False,

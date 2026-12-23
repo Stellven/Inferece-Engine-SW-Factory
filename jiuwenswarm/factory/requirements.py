@@ -27,7 +27,9 @@ SHIPPED = Path(__file__).with_name('requirements')
 PINNED_COMMIT_SHA = re.compile(r'^[0-9a-fA-F]{40}$')
 MAX_DELIVERIES = 4096
 _CONTRACT_TOP_KEYS = frozenset({'schema', 'contract', 'objective', 'subject', 'obligations', 'measurement', 'basis'})
-_DELIVERY_KEYS = frozenset({'min_deliveries', 'max_deliveries', 'mode', 'distinct'})
+_DELIVERY_KEYS = frozenset({
+    'min_deliveries', 'max_deliveries', 'attempt_budget', 'desired_deliveries', 'mode', 'distinct',
+})
 
 
 def is_pinned_commit_sha(raw: str | None) -> bool:
@@ -228,6 +230,17 @@ def delivery_problems(document) -> list[dict]:
 
     min_d = raw.get('min_deliveries')
     max_d = raw.get('max_deliveries')
+    attempt_budget = raw.get('attempt_budget')
+    desired_d = raw.get('desired_deliveries')
+    has_legacy = 'min_deliveries' in raw or 'max_deliveries' in raw
+    has_budget = 'attempt_budget' in raw or 'desired_deliveries' in raw
+    if has_legacy and has_budget:
+        _err(
+            src_field,
+            'either legacy (min_deliveries/max_deliveries) or budget (attempt_budget/desired_deliveries), not both',
+            sorted(k for k in ('min_deliveries', 'max_deliveries', 'attempt_budget', 'desired_deliveries') if k in raw),
+            'delivery must not mix legacy min_deliveries/max_deliveries with attempt_budget/desired_deliveries',
+        )
     if 'min_deliveries' in raw:
         if not _is_strict_int(min_d) or not (1 <= min_d <= MAX_DELIVERIES):
             _err(f'{src_field}.min_deliveries', f'integer in 1..{MAX_DELIVERIES}', min_d,
@@ -242,6 +255,21 @@ def delivery_problems(document) -> list[dict]:
             f'<= max_deliveries ({max_d})',
             min_d,
             f'min_deliveries ({min_d}) cannot exceed max_deliveries ({max_d})',
+        )
+    if 'attempt_budget' in raw:
+        if not _is_strict_int(attempt_budget) or not (1 <= attempt_budget <= MAX_DELIVERIES):
+            _err(f'{src_field}.attempt_budget', f'integer in 1..{MAX_DELIVERIES}', attempt_budget,
+                 f'attempt_budget must be a strict integer in 1..{MAX_DELIVERIES} (whole floats and booleans are rejected)')
+    if 'desired_deliveries' in raw:
+        if not _is_strict_int(desired_d) or not (1 <= desired_d <= MAX_DELIVERIES):
+            _err(f'{src_field}.desired_deliveries', f'integer in 1..{MAX_DELIVERIES}', desired_d,
+                 f'desired_deliveries must be a strict integer in 1..{MAX_DELIVERIES} (whole floats and booleans are rejected)')
+    if _is_strict_int(desired_d) and _is_strict_int(attempt_budget) and desired_d > attempt_budget:
+        _err(
+            f'{src_field}.desired_deliveries',
+            f'<= attempt_budget ({attempt_budget})',
+            desired_d,
+            f'desired_deliveries ({desired_d}) cannot exceed attempt_budget ({attempt_budget})',
         )
     if 'mode' in raw and raw.get('mode') not in {'source_only', 'built'}:
         _err(f'{src_field}.mode', "'source_only' | 'built'", raw.get('mode'),
@@ -274,18 +302,37 @@ def delivery_info(document) -> dict:
 
     raw_min = block.get('min_deliveries')
     raw_max = block.get('max_deliveries')
-    if _is_strict_int(raw_min) and raw_min >= 1:
-        min_d = raw_min
-    else:
+    raw_budget = block.get('attempt_budget')
+    raw_desired = block.get('desired_deliveries')
+    uses_attempt_budget = ('attempt_budget' in block or 'desired_deliveries' in block) and not (
+        'min_deliveries' in block or 'max_deliveries' in block
+    )
+    if uses_attempt_budget:
+        desired_d = raw_desired if (_is_strict_int(raw_desired) and raw_desired >= 1) else 1
+        if declared and 'desired_deliveries' not in block:
+            defaults_applied.append({'field': 'delivery.desired_deliveries', 'value': desired_d, 'source': 'planner_default'})
+        attempt_b = raw_budget if (_is_strict_int(raw_budget) and raw_budget >= 1) else desired_d
+        if declared and 'attempt_budget' not in block:
+            defaults_applied.append({'field': 'delivery.attempt_budget', 'value': attempt_b, 'source': 'planner_default'})
         min_d = 1
-        if declared and 'min_deliveries' not in block:
-            defaults_applied.append({'field': 'delivery.min_deliveries', 'value': 1, 'source': 'planner_default'})
-    if _is_strict_int(raw_max) and raw_max >= 1:
-        max_d = raw_max
+        max_d = attempt_b
+        budget_mode = 'attempt_budget'
     else:
-        max_d = min_d
-        if declared and 'max_deliveries' not in block:
-            defaults_applied.append({'field': 'delivery.max_deliveries', 'value': max_d, 'source': 'planner_default'})
+        attempt_b = None
+        desired_d = None
+        budget_mode = 'legacy'
+        if _is_strict_int(raw_min) and raw_min >= 1:
+            min_d = raw_min
+        else:
+            min_d = 1
+            if declared and 'min_deliveries' not in block:
+                defaults_applied.append({'field': 'delivery.min_deliveries', 'value': 1, 'source': 'planner_default'})
+        if _is_strict_int(raw_max) and raw_max >= 1:
+            max_d = raw_max
+        else:
+            max_d = min_d
+            if declared and 'max_deliveries' not in block:
+                defaults_applied.append({'field': 'delivery.max_deliveries', 'value': max_d, 'source': 'planner_default'})
 
     if isinstance(block.get('distinct'), bool):
         distinct = block['distinct']
@@ -299,11 +346,15 @@ def delivery_info(document) -> dict:
         'source': src_field if declared else mode_source,
         'mode': mode,
         'source_only': mode == 'source_only',
+        'budget_mode': budget_mode,
         'min_deliveries': min_d,
         'max_deliveries': max_d,
         'distinct': distinct,
         'defaults_applied': defaults_applied,
     }
+    if uses_attempt_budget:
+        info['attempt_budget'] = attempt_b
+        info['desired_deliveries'] = desired_d
     ec = document.get('execution_constraints') if isinstance(document, dict) else None
     if declared and isinstance(ec, dict) and ec.get('dimension_shape') is not None:
         from .variant_matrix import parse_dimension_spec
@@ -316,7 +367,7 @@ def delivery_info(document) -> dict:
         if spec.is_auto:
             if 1 <= min_d <= MAX_DELIVERIES and max_d <= MAX_DELIVERIES:
                 info['matrix_wave'] = True
-        elif spec.total >= min_d:
+        elif uses_attempt_budget or spec.total >= min_d:
             info['matrix_wave'] = True
     return info
 

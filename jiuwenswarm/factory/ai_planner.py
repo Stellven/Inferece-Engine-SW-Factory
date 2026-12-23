@@ -93,7 +93,8 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults.
 9. Respect selection.residency_regime: prefer axis C+R capsules when regime is "resident", and axis D+R capsules when regime is "out_of_core". On open-means waves, give sibling integrate steps distinct axis-aligned feature/parts (e.g., compute vs data vs runtime) so they bind complementary CCs across axes.
-10. When ranking open_means_candidates for short or open-ended prompts, weigh each candidate's prior evidence (state, measured_waves, median_tok_s_delta, best_speedup, build/parity pass rates) and avoid archive or rsi_repair releases."""
+10. When ranking open_means_candidates for short or open-ended prompts, weigh each candidate's prior evidence (state, measured_waves, median_tok_s_delta, best_speedup, build/parity pass rates) and avoid archive or rsi_repair releases.
+11. Revisable Lab-first work orders (#578): do NOT create mandatory inventory, opinion, declaration-proof, or pre-Lab review nodes; inspection belongs inside candidate implementation when needed (inspect_engine is optional). Explicitly identify independent alternatives (relation="independent_alternative") versus composed changes (relation="composed"), keep stock/control separate from candidates, preserve attempt_budget separately from desired_deliveries, and allow Scheduler to revise decomposition, ordering, capability selection, and optional work within genuine task constraints."""
 
 
 def _sha(data):
@@ -1522,12 +1523,38 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
     if dinfo['source_only']:
         constraints['lab_delivery'] = 'custody'
     if dinfo['declared'] or dinfo['source_only']:
-        constraints['delivery'] = {
+        delivery_cfg: dict = {
             'mode': dinfo['mode'],
-            'min_deliveries': dinfo['min_deliveries'],
-            'max_deliveries': dinfo['max_deliveries'],
             'distinct': dinfo['distinct'],
+            'budget_mode': dinfo.get('budget_mode', 'legacy'),
         }
+        if dinfo.get('budget_mode') == 'attempt_budget':
+            delivery_cfg['attempt_budget'] = dinfo['attempt_budget']
+            delivery_cfg['desired_deliveries'] = dinfo['desired_deliveries']
+        else:
+            delivery_cfg['min_deliveries'] = dinfo['min_deliveries']
+            delivery_cfg['max_deliveries'] = dinfo['max_deliveries']
+        constraints['delivery'] = delivery_cfg
+    constraints['work_order_policy'] = {
+        'revisable': True,
+        'mutable_by_scheduler': ['decomposition', 'ordering', 'capability_selection', 'optional_work'],
+        'immutable_task_constraints': [
+            'model_identity',
+            'target_profile',
+            'precision_and_cache',
+            'final_lab_correctness',
+        ],
+        'stock_control_separate': True,
+        'failure_semantics': {
+            'candidate_failures_local': True,
+            'isolate_siblings': True,
+            'reuse_compatible_builds': True,
+            'zero_winners_outcome': 'no_qualified_candidate',
+            'partial_winners_keep_usable': True,
+            'unresolved_jobs_pending': True,
+            'distinguish_infra_failures': True,
+        },
+    }
     if prov.get('shared_stock_policy'):
         constraints['shared_stock_policy'] = prov['shared_stock_policy']
     if prov.get('stock_report_ref'):
@@ -2367,6 +2394,106 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
         'contract_version': next_ver,
         'replan_dir': str(replan_dir),
     }
+
+
+def revise_work_order_plan(
+    document: dict,
+    *,
+    task_input: dict,
+    drop_optional_nodes: list[str] | tuple[str, ...] = (),
+    capability_hints: dict[str, list[str]] | None = None,
+    reorder: list[str] | tuple[str, ...] | None = None,
+    override_model_id: str | None = None,
+    override_target_profile: str | None = None,
+    drop_requirement_ids: list[str] | tuple[str, ...] = (),
+) -> dict:
+    """Apply a Scheduler work-order revision while enforcing immutable task constraints (#578).
+
+    Scheduler may adjust decomposition (dropping optional work), node ordering, and
+    capability hints within genuine task constraints. Mutations to model identity,
+    target profile, or final Lab correctness requirements are strictly rejected.
+    """
+    import copy
+
+    subject = (task_input.get('subject') or {}) if isinstance(task_input, dict) else {}
+    orig_model = str((subject.get('model') or {}).get('id') or (subject.get('model') or {}).get('name') or '')
+    orig_target = str((req.target_info(task_input) or {}).get('profile') or '')
+    if override_model_id is not None and str(override_model_id) != orig_model:
+        raise ValueError(f'Work-order revision cannot change immutable model identity ({orig_model!r} -> {override_model_id!r})')
+    if override_target_profile is not None and str(override_target_profile) != orig_target:
+        raise ValueError(f'Work-order revision cannot change immutable target profile ({orig_target!r} -> {override_target_profile!r})')
+
+    lab_correctness_ids = {
+        str(o['id'])
+        for o in req.obligations_list(task_input)
+        if not plan_compile._is_prelab_paperwork_obligation(o)
+        and (o.get('form') == 'invariant' or o.get('judged_by') == 'lab')
+    }
+    forbidden_drops = sorted(set(str(r) for r in (drop_requirement_ids or ())) & lab_correctness_ids)
+    if forbidden_drops:
+        raise ValueError(f'Work-order revision cannot drop immutable final correctness requirement(s): {forbidden_drops}')
+
+    revised = copy.deepcopy(document)
+    nodes = list(revised.get('nodes') or [])
+    by_id = {n['node_id']: n for n in nodes}
+
+    drop_set = set(drop_optional_nodes or ())
+    for nid in sorted(drop_set):
+        node = by_id.get(nid)
+        if node is None:
+            raise ValueError(f'Unknown node in drop_optional_nodes: {nid!r}')
+        facts = (node.get('briefing') or {}).get('facts') or []
+        if 'optional_work=true' not in facts:
+            raise ValueError(f'Cannot drop non-optional node {nid!r} during work-order revision')
+    nodes = [n for n in nodes if n['node_id'] not in drop_set]
+    remaining_ids = {n['node_id'] for n in nodes}
+    for n in nodes:
+        if 'predecessors' in n:
+            n['predecessors'] = [p for p in n['predecessors'] if p in remaining_ids]
+            if not n['predecessors']:
+                n.pop('predecessors', None)
+        if 'inputs' in n:
+            n['inputs'] = [
+                inp for inp in n['inputs']
+                if '.' not in str(inp.get('from') or '')
+                or str(inp['from']).startswith(('task:', 'contract:'))
+                or str(inp['from']).partition('.')[0] in remaining_ids
+            ]
+
+    if capability_hints:
+        for nid, hints in capability_hints.items():
+            target_node = next((n for n in nodes if n['node_id'] == nid), None)
+            if target_node is None:
+                raise ValueError(f'Unknown node in capability_hints: {nid!r}')
+            work = target_node.setdefault('work', {})
+            merged = list(dict.fromkeys([*(work.get('helpful_ccs') or []), *hints]))[:12]
+            work['helpful_ccs'] = merged
+
+    if reorder is not None:
+        order_list = list(reorder)
+        if set(order_list) != remaining_ids or len(order_list) != len(nodes):
+            raise ValueError('reorder must contain every remaining node_id exactly once')
+        pos = {nid: idx for idx, nid in enumerate(order_list)}
+        for n in nodes:
+            for pred in n.get('predecessors') or ():
+                if pos[pred] >= pos[n['node_id']]:
+                    raise ValueError(f'reorder violates dependency {pred!r} -> {n["node_id"]!r}')
+        nodes.sort(key=lambda n: pos[n['node_id']])
+
+    # Verify at least one deliver node survives and retains immutable Lab correctness obligations.
+    delivers = [n for n in nodes if n.get('kind') == 'deliver']
+    if not delivers:
+        raise ValueError('Work-order revision must retain at least one terminal deliver node')
+    deliver_reqs = {rid for d in delivers for rid in (d.get('requirement_ids') or ())}
+    missing_correctness = sorted(lab_correctness_ids - deliver_reqs)
+    if missing_correctness:
+        raise ValueError(f'Work-order revision dropped immutable final correctness requirement(s): {missing_correctness}')
+
+    revised['nodes'] = nodes
+    schema_probs = node_contract.problems(revised)
+    if schema_probs:
+        raise ValueError('Revised work-order plan failed node-contract schema validation: ' + '; '.join(schema_probs))
+    return revised
 
 
 def main_footage(

@@ -143,6 +143,40 @@ def _cdr_patch_policy(entry, step, review_ids):
     return True
 
 
+def _is_lab_first_work_order(dinfo: dict) -> bool:
+    """True for Lab-first source-only or attempt-budget candidate work orders (#578)."""
+    return bool(dinfo.get('source_only') or dinfo.get('budget_mode') == 'attempt_budget')
+
+
+def _is_prelab_paperwork_obligation(ob: dict) -> bool:
+    """True for generated pre-Lab opinion/must-rule/narrative obligations that must not block Lab (#577/#578).
+
+    Explicit task-authored review obligations (``from.origin == 'task'``, ``form == 'report'``,
+    ``judged_by == 'review'``) are preserved so users can still request a targeted review gate.
+    """
+    if not isinstance(ob, dict):
+        return False
+    origin = str((ob.get('from') or {}).get('origin') or '').strip().lower()
+    item = str((ob.get('from') or {}).get('item') or '').strip().upper()
+    if origin == 'node_type_rule' or item == 'MUST-DECLARED':
+        return True
+    if ob.get('form') == 'opinion':
+        return True
+    if ob.get('judged_by') == 'review' and origin in {'ontology', 'policy', 'template', 'preset', ''}:
+        return True
+    return False
+
+
+def _append_unique_facts(entry: dict, facts: list[str]) -> None:
+    briefing = entry.setdefault('briefing', {})
+    existing = list(briefing.get('facts') or [])
+    for fact in facts:
+        if fact and fact not in existing and len(existing) < 24:
+            existing.append(fact)
+    if existing:
+        briefing['facts'] = existing
+
+
 def _clean_text(text) -> str:
     return ' '.join(str(text or '').split())
 
@@ -1261,11 +1295,13 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
         if skind == 'integrate':
             diff_caps = [cid for cid in scaps if capsules[cid]['builder']]
-            inputs = _attach_workspace_resources(
-                step,
-                _pull_inputs('integrate', preds, preferred_kinds=('diff', 'evidence')),
-            )
+            pulled_int = _pull_inputs('integrate', preds, preferred_kinds=('diff', 'evidence'))
+            if not preds and not pulled_int:
+                # Inspection belongs inside candidate implementation when no separate inspect node precedes it (#578).
+                pulled_int = [dict(name='source', **{'from': 'task:source'})]
+            inputs = _attach_workspace_resources(step, pulled_int)
             sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
+            lab_first = _is_lab_first_work_order(dinfo)
             outputs, checks, req_ids, covered = [], [], [], []
             for idx, cid in enumerate(diff_caps):
                 capsule = capsules[cid]
@@ -1274,14 +1310,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 has_pack_v = is_converter and 'verify_pack' in capsule['verifiers']
                 name = 'change' if len(diff_caps) == 1 else f'change_{idx + 1}'
                 matched_ac = _matching_ac(cid, is_pack=is_converter)
+                if lab_first:
+                    matched_ac = [o for o in matched_ac if not _is_prelab_paperwork_obligation(o)]
                 req_ids.extend(str(c['id']) for c in matched_ac)
                 part_hints = sparts | _part_keywords(cid)
-                cc_obs_clean = _sanitize_cc_obligations(
-                    component.get('correctness_obligations') or [],
-                    valid_ob_ids,
-                    allowed_task_parts,
-                    task_arm_ids,
-                )
                 int_priority = [
                     f'Implements the {component["name"].replace("_", " ")} as {cid} describes, touching only the files its source map allows.',
                 ]
@@ -1291,7 +1323,14 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                         int_detail.append(f"[stays:{s['part']}] {s['summary']}")
                 for n in _matched_needs_for_step(step):
                     int_detail.append(f"[{n['id']}] (need:{n.get('need') or 'input'}) {n.get('says') or n['id']}")
-                int_detail.extend(cc_obs_clean[:4])
+                if not lab_first:
+                    cc_obs_clean = _sanitize_cc_obligations(
+                        component.get('correctness_obligations') or [],
+                        valid_ob_ids,
+                        allowed_task_parts,
+                        task_arm_ids,
+                    )
+                    int_detail.extend(cc_obs_clean[:4])
                 int_detail.extend(notes)
                 outputs.append(dict(name=name, kind='diff', criteria=_pack_criteria(int_priority, int_detail)))
                 checks.append(dict(output=name, tool=cid + '.verify',
@@ -1336,6 +1375,27 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 req_ids, scaps + HELPFUL['merge'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
+            explicit_task_review_ids = {
+                str(o['id'])
+                for o in obligations
+                if o.get('judged_by') == 'review' and not _is_prelab_paperwork_obligation(o)
+            }
+            lab_first_native_only = (
+                dinfo.get('budget_mode') == 'attempt_budget'
+                or (bool(dinfo.get('source_only')) and not merge_ids)
+            )
+            if (lab_first_native_only
+                    and not explicit_task_review_ids.intersection(entry.get('requirement_ids', ()))
+                    and not step.get('review')
+                    and not (step.get('verifier') or {}).get('review')
+                    and entry.get('ccs')
+                    and all(out.get('kind') == 'diff' for out in entry.get('outputs', ()))):
+                # Lab-first candidate work orders rely on deterministic native checks before Lab,
+                # never forcing a pre-Lab LLM review gate (#578).
+                entry['verifier']['review'] = False
+                entry['evidence_obligations'] = [
+                    ev for ev in entry.get('evidence_obligations', []) if ev != 'semantic_assessment'
+                ]
             node_by_id[sid] = entry
             continue
 
@@ -1818,7 +1878,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     f"stock_revision={prov_meta.get('stock_revision') or 'unset'}, "
                     f"parent_arm={parent_arm or 'unset'}."
                 )
+            lab_first_deliver = _is_lab_first_work_order(dinfo)
             for item in obligations:
+                if lab_first_deliver and _is_prelab_paperwork_obligation(item):
+                    continue
                 oid = str(item['id'])
                 if oid in withheld_by_id:
                     w = withheld_by_id[oid]
@@ -1918,11 +1981,42 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         )
         node_by_id[sid] = entry
 
+    step_by_id = {s['id']: s for s in ordered_steps}
+    lab_first_plan = _is_lab_first_work_order(dinfo)
     for entry in nodes:
+        nid = entry['node_id']
+        orig_step = step_by_id.get(nid) or {}
         if entry['kind'] == 'deliver':
             entry['hands_to'] = 'lab_manager'
         else:
-            entry['hands_to'] = next((n['node_id'] for n in nodes if entry['node_id'] in n.get('predecessors', [])), '')
+            entry['hands_to'] = next((n['node_id'] for n in nodes if nid in n.get('predecessors', [])), '')
+
+        # Annotate revisable work-order semantics & explicit alternative vs composed relation (#578).
+        wo_facts: list[str] = []
+        if lab_first_plan:
+            wo_facts.append('work_order=revisable')
+        explicit_rel = orig_step.get('relation')
+        if explicit_rel in {'independent_alternative', 'composed'}:
+            wo_facts.append(f'relation={explicit_rel}')
+        elif lab_first_plan and entry['kind'] in {'integrate', 'deliver'}:
+            is_merge_node = orig_step.get('kind') == 'merge' or nid == 'combine_cdr'
+            diff_preds = [
+                p for p in entry.get('predecessors', ())
+                if any(o.get('kind') == 'diff' for o in (node_by_id.get(p) or {}).get('outputs', ()))
+            ]
+            if is_merge_node or (entry['kind'] == 'integrate' and len(diff_preds) >= 1):
+                wo_facts.append('relation=composed')
+            else:
+                wo_facts.append('relation=independent_alternative')
+        if orig_step.get('optional') is True:
+            wo_facts.append('optional_work=true')
+        if entry['kind'] == 'deliver' and lab_first_plan:
+            wo_facts.append('stock_control=separate')
+            if dinfo.get('budget_mode') == 'attempt_budget':
+                wo_facts.append(f"attempt_budget={dinfo['attempt_budget']}")
+                wo_facts.append(f"desired_deliveries={dinfo['desired_deliveries']}")
+        if wo_facts:
+            _append_unique_facts(entry, wo_facts)
 
     known = {n['node_id']: n for n in nodes}
     for key in set(norm_ir.get('criteria') or {}) | set(norm_ir.get('limits') or {}):

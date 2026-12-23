@@ -1417,54 +1417,51 @@ def test_p2_run_record_rejects_agent_or_sessionless_capsule_check(tmp_path: Path
         store.close()
 
 
-def test_p2_run_record_verified_direct_combine_cdr_helper(tmp_path: Path) -> None:
-    from jiuwenswarm.factory import run_record, scheduler
+def test_p2_parallel_accepted_diffs_skips_direct_combine_cdr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """parallel.accepted_diffs/merge_plan must exclude direct_combine_cdr while keeping real node_check diffs."""
+    import sys
+    import types
 
-    with Store(tmp_path / 'cdr-rr') as store:
-        store.create_task({'task_id': 't-cdr', 'objective': 'direct cdr check'})
-        good = scheduler.host_record(
-            store,
-            't-cdr',
-            'direct_combine_cdr',
-            {
-                'mode': 'direct_combine_cdr',
-                'node_id': 'combine_cdr',
-                'selected_count': 2,
-                'checks': [
-                    {'name': 'budget_bound', 'status': 'pass'},
-                    {'name': 'non_empty', 'status': 'pass'},
-                    {'name': 'unique_choices', 'status': 'pass'},
-                ],
-                'report_path': '/secret/host/path/report.json',
-            },
-            by='controller',
-            module='jiuwenswarm.factory.scheduler_direct',
-            limitations='Host-direct CDR selection.',
+    if 'fcntl' not in sys.modules:
+        fake_fcntl = types.ModuleType('fcntl')
+        fake_fcntl.LOCK_EX = 2
+        fake_fcntl.LOCK_NB = 4
+        fake_fcntl.LOCK_UN = 8
+        fake_fcntl.flock = lambda *args, **kwargs: None
+        monkeypatch.setitem(sys.modules, 'fcntl', fake_fcntl)
+
+    from jiuwenswarm.factory import node_check, parallel
+
+    real_diff = b'diff --git a/a.c b/a.c\n'
+    real_digest = hashlib.sha256(real_diff).hexdigest()
+    nodes = [
+        {'node_id': 'lane_a', 'depends_on': [], 'state': 'done', 'check': {'outputs': [{'name': 'change', 'kind': 'diff'}]}},
+        {'node_id': 'combine_cdr', 'depends_on': ['lane_a'], 'state': 'done', 'check': {'outputs': [{'name': 'combined', 'kind': 'diff'}]}},
+        {'node_id': 'deliver', 'depends_on': ['combine_cdr'], 'state': 'ready'},
+    ]
+
+    def fake_entries(_host, _tid, node, output):
+        if node['node_id'] == 'combine_cdr':
+            return [{'output': output, 'obs_id': 'cdr-obs-1', 'passed': True, 'kind': 'direct_combine_cdr',
+                     'node_verdict': 'cdr-obs-1', 'cc_signoffs': {}, 'candidate_digest': 'cdr-obs-1'}]
+        return [{'obs_id': 'nc-lane-a:change:1', 'output': output, 'diff_sha256': real_digest, 'source_artifacts': ['diff-art']}]
+
+    monkeypatch.setattr(node_check, 'accepted_entries', fake_entries)
+    with Store(tmp_path / 'par-cdr') as store:
+        store.create_task({'task_id': 't-par', 'objective': 'parallel skip direct_combine_cdr'})
+        _put_artifact_raw(store, 't-par', 'diff-art', real_diff, 'text/x-diff')
+        assert parallel.accepted_diffs(store, 't-par', nodes[1], read=False) == []
+        plan, _stamp = parallel.merge_plan(store, 't-par', 'deliver', 'a' * 40, read=True, nodes=nodes)
+        assert [item['node_id'] for item in plan] == ['lane_a']
+        assert plan[0]['diff_sha256'] == real_digest
+        assert plan[0]['data'] == real_diff
+
+        # A genuine node_check diff entry missing diff_sha256 MUST still be surfaced (fail-closed in integrate/run_record).
+        monkeypatch.setattr(
+            node_check,
+            'accepted_entries',
+            lambda _h, _t, node, output: [{'obs_id': 'nc-corrupt:1', 'output': output, 'diff_sha256': None, 'source_artifacts': []}]
+            if node['node_id'] == 'lane_a' else [],
         )
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', good['obs_id']) is True
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'wrong_node', good['obs_id']) is False
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', 'nonexistent') is False
-        bad_mod = scheduler.host_record(
-            store, 't-cdr', 'direct_combine_cdr',
-            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'pass'}]},
-            by='controller', module='jiuwenswarm.factory.other', limitations='wrong mod',
-        )
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', bad_mod['obs_id']) is False
-        bad_chk = scheduler.host_record(
-            store, 't-cdr', 'direct_combine_cdr',
-            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'fail'}]},
-            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='failed check',
-        )
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', bad_chk['obs_id']) is False
-        empty_chk = scheduler.host_record(
-            store, 't-cdr', 'direct_combine_cdr',
-            {'node_id': 'combine_cdr', 'checks': []},
-            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='empty checks',
-        )
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', empty_chk['obs_id']) is False
-        other_kind = scheduler.host_record(
-            store, 't-cdr', 'other_kind',
-            {'node_id': 'combine_cdr', 'checks': [{'name': 'non_empty', 'status': 'pass'}]},
-            by='controller', module='jiuwenswarm.factory.scheduler_direct', limitations='wrong kind',
-        )
-        assert run_record._is_verified_direct_combine_cdr(store, 't-cdr', 'combine_cdr', other_kind['obs_id']) is False
+        corrupt = parallel.accepted_diffs(store, 't-par', nodes[0], read=False)
+        assert corrupt == [('nc-corrupt:1', 'change', None, None)]

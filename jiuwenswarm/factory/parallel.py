@@ -296,6 +296,8 @@ def accepted_diffs(host, task_id, node, read=True):
         if not checks:
             continue
         check = checks[0]
+        if check.get('kind') == 'direct_combine_cdr':
+            continue
         digest = check.get('diff_sha256')
         data = None
         artifacts = list(check.get('source_artifacts') or [])

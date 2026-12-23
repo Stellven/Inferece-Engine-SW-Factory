@@ -36,9 +36,15 @@ DEFAULT_MODEL_TIMEOUT_S = 180.0
 # `agy_relay.py` enforces 176,000 B total prompt, leaving ~40 KiB headroom for tools).
 DEFAULT_AGY_MAX_REQUEST_BYTES = 135_000
 AGY_TOTAL_ENVELOPE_BYTES = 174_000
-_MAX_DIGEST_REFS = 8
-_MAX_DIGEST_REF_CHARS = 60
+# Non-budget-managed fallback window must stay strictly above parallel tool batches
+# (`factory_api.MAX_PARALLEL_TOOL_CALLS == 8`) so current-turn results are never evicted pre-read.
+DEFAULT_TOOL_WINDOW_KEEP_LAST_K = 16
+_MAX_DIGEST_REFS = 16
+_MAX_DIGEST_REF_CHARS = 72
 _REF_FIELD_NAMES = ('receipt_id', 'receipt_path', 'artifact_id', 'evidence_id', 'node_id', 'path', 'file')
+_CALL_PATH_KEYS = ('path', 'file', 'rel_path', 'filename')
+_CALL_LINE_KEYS = ('start_line', 'line', 'offset')
+_CALL_QUERY_KEYS = ('literal', 'query', 'pattern', 'symbol', 'key')
 
 
 class RequestBudgetExceededError(ValueError):
@@ -383,6 +389,39 @@ def _extract_refs_from_obj(obj: Any, refs: list[str], seen: set[str]) -> None:
                     return
 
 
+def _format_call_ref(tool_name: str, obj: Any) -> str | None:
+    """Format a compact, general `(tool, path[:line]|query)` locator from parsed tool arguments."""
+    if not isinstance(obj, dict):
+        return None
+    path_val = next(
+        (str(obj[k]).strip() for k in _CALL_PATH_KEYS if isinstance(obj.get(k), str) and obj[k].strip()),
+        '',
+    )
+    line_val = next(
+        (
+            str(obj[k])
+            for k in _CALL_LINE_KEYS
+            if isinstance(obj.get(k), int) and not isinstance(obj.get(k), bool) and obj[k] >= 0
+        ),
+        '',
+    )
+    query_val = next(
+        (str(obj[k]).strip() for k in _CALL_QUERY_KEYS if isinstance(obj.get(k), str) and obj[k].strip()),
+        '',
+    )
+    if not path_val and not query_val:
+        return None
+    parts: list[str] = []
+    if path_val:
+        parts.append(f'{path_val}:{line_val}' if line_val else path_val)
+    if query_val:
+        parts.append(f'q={query_val}')
+    label = f'{tool_name}({",".join(parts)})'
+    if len(label) > _MAX_DIGEST_REF_CHARS:
+        label = label[: _MAX_DIGEST_REF_CHARS - 3] + '...'
+    return label
+
+
 def _format_compaction_digest(
     dropped_exchanges: list[list[Any]],
     budget_bytes: int,
@@ -390,8 +429,10 @@ def _format_compaction_digest(
     include_refs: bool = True,
 ) -> str:
     tool_counts: Counter[str] = Counter()
-    refs: list[str] = []
-    seen_refs: set[str] = set()
+    call_ref_counts: Counter[str] = Counter()
+    call_ref_order: list[str] = []
+    result_refs: list[str] = []
+    seen_result_refs: set[str] = set()
     omitted_msgs = 0
 
     for exchange in dropped_exchanges:
@@ -401,17 +442,31 @@ def _format_compaction_digest(
                 fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
                 name = str(fn.get('name') or tc.get('name') or 'unknown')
                 tool_counts[name] += 1
-                if include_refs and len(refs) < _MAX_DIGEST_REFS:
+                if include_refs:
                     raw_args = fn.get('arguments')
-                    if isinstance(raw_args, str):
-                        parsed_args = _parse_json(raw_args)
-                        _extract_refs_from_obj(parsed_args, refs, seen_refs)
-                    elif isinstance(raw_args, dict):
-                        _extract_refs_from_obj(raw_args, refs, seen_refs)
-            if include_refs and len(refs) < _MAX_DIGEST_REFS and _msg_role(msg) == 'tool':
+                    parsed_args = _parse_json(raw_args) if isinstance(raw_args, str) else raw_args
+                    call_ref = _format_call_ref(name, parsed_args)
+                    if call_ref is not None:
+                        if call_ref not in call_ref_counts:
+                            call_ref_order.append(call_ref)
+                        call_ref_counts[call_ref] += 1
+                    elif len(result_refs) < _MAX_DIGEST_REFS:
+                        _extract_refs_from_obj(parsed_args, result_refs, seen_result_refs)
+            if include_refs and len(result_refs) < _MAX_DIGEST_REFS and _msg_role(msg) == 'tool':
                 content = _msg_content(msg)
                 parsed = _parse_json(content) if isinstance(content, str) else content
-                _extract_refs_from_obj(parsed, refs, seen_refs)
+                _extract_refs_from_obj(parsed, result_refs, seen_result_refs)
+
+    combined_refs: list[str] = []
+    if include_refs:
+        # Prioritize repeated/distinct call locators first so the model avoids re-reading unchanged ranges.
+        for ref in call_ref_order[:_MAX_DIGEST_REFS]:
+            hits = call_ref_counts[ref]
+            combined_refs.append(f'{ref} x{hits}' if hits > 1 else ref)
+        for rref in result_refs:
+            if len(combined_refs) >= _MAX_DIGEST_REFS:
+                break
+            combined_refs.append(rref)
 
     total_calls = sum(tool_counts.values())
     if total_calls:
@@ -421,7 +476,7 @@ def _format_compaction_digest(
         )
         if len(tool_counts) > 12:
             counts_str += f', +{len(tool_counts) - 12} more'
-        refs_part = f'; refs: {", ".join(refs)}' if include_refs and refs else ''
+        refs_part = f'; refs: {", ".join(combined_refs)}' if combined_refs else ''
         return (
             f'[context_compacted: {len(dropped_exchanges)} older tool exchanges '
             f'({total_calls} calls: {counts_str}; omitted_messages={omitted_msgs}) '
@@ -841,16 +896,18 @@ def build_factory_deep_agent(
     compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
     rails: list[DeepAgentRail] = [compaction_rail, wrap_up_rail]
-    if role in ('scheduler', 'actor'):
+    budget_managed = getattr(model, '_max_request_bytes', None) is not None
+    if role in ('scheduler', 'actor') and not budget_managed:
         from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
         from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
 
-        # Bound accumulated reads, including parallel batches. Factory owns the
-        # receipts, so use in-memory previews without a second workspace or LLM.
+        # Non-budget-managed fallback: keep strictly more results than a parallel batch
+        # so ToolResultWindowProcessor never trims current-turn outputs before the model reads them.
+        # When `_RequestBudgetModel` owns the total byte budget, it is the sole context trimmer.
         window = ToolResultWindowProcessorConfig(
             tool_names=['cc_call', 'cc_describe', 'cc_source_find', 'cc_source_recheck_ranges',
                         'cc_read_receipt', 'cc_list'],
-            keep_last_k=6, min_offload_chars=DEFAULT_MAX_TOOL_OUTPUT_BYTES + 1,
+            keep_last_k=DEFAULT_TOOL_WINDOW_KEEP_LAST_K, min_offload_chars=DEFAULT_MAX_TOOL_OUTPUT_BYTES + 1,
             small_result_trim_size=480,
         )
         rails.append(ContextProcessorRail(preset=False, processors=('ToolResultWindowProcessor', window)))

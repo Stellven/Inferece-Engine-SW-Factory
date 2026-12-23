@@ -95,6 +95,20 @@ def _load_deep_agent_runtime():
         DeepAgentRail=_StubRail,
     )
 
+    class ContextProcessorRail(_StubRail):
+        def __init__(self, *, preset=False, processors=()):
+            self.preset = preset
+            self.processors = processors
+
+    _make_mod(
+        'openjiuwen.core.context_engine',
+        ToolResultWindowProcessorConfig=_StubConfig,
+    )
+    _make_mod(
+        'openjiuwen.harness.rails.context_engineer',
+        ContextProcessorRail=ContextProcessorRail,
+    )
+
     saved: dict[str, Any] = {}
     for name, mod in stub_modules.items():
         saved[name] = sys.modules.get(name)
@@ -110,6 +124,7 @@ def _load_deep_agent_runtime():
         sys.modules[full_name] = dar
         sys.modules[mod_name] = dar
         spec.loader.exec_module(dar)
+        dar._test_openjiuwen_stubs = stub_modules
         return dar, True
     finally:
         for name, prev in saved.items():
@@ -447,3 +462,113 @@ def test_capture_model_snapshot_excludes_factory_bluezone_model(tmp_path: Path, 
     snap = ContinuousRunController._capture_model_snapshot()
     assert 'FACTORY_BLUEZONE_MODEL' not in snap['env']
     assert snap['env']['FACTORY_AGENT_MODEL'] == 'agy/gemini-helium-medium'
+
+
+def test_agy_budget_managed_actor_omits_tool_window_and_keeps_8_parallel_results_intact(monkeypatch):
+    dar, is_stub = _load_deep_agent_runtime()
+    if is_stub:
+        for name, mod in dar._test_openjiuwen_stubs.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setenv('FACTORY_PINNED_PROVIDER', 'agy')
+    monkeypatch.delenv('FACTORY_AGENT_MAX_REQUEST_BYTES', raising=False)
+
+    _agent, rails = dar.build_factory_deep_agent(
+        role='actor',
+        api_key='k',
+        base_url='http://127.0.0.1:18868/v1',
+        model_name='gemini-helium-medium',
+        system_prompt='actor sys',
+    )
+    # Single owner of context trimming: no ToolResultWindowProcessor / ContextProcessorRail on budget-managed routes.
+    assert not any(type(r).__name__ == 'ContextProcessorRail' for r in rails)
+
+    model = dar.build_openai_model('k', 'http://127.0.0.1:18868/v1', 'gemini-helium-medium', retry_transport=False)
+    tcs = [
+        {
+            'id': f'par_{j}',
+            'type': 'function',
+            'function': {'name': 'cc_source_find', 'arguments': json.dumps({'path': f'src/f_{j}.cu', 'start_line': j * 100})},
+        }
+        for j in range(8)
+    ]
+    payload = json.dumps({'ok': True, 'data': 'Q' * 5500})
+    assert 5500 <= _wire_bytes(payload) <= 5600
+    messages = [
+        {'role': 'system', 'content': 'actor sys'},
+        {'role': 'user', 'content': 'edit decode kernel'},
+        {'role': 'assistant', 'content': '', 'tool_calls': tcs},
+        *[{'role': 'tool', 'tool_call_id': f'par_{j}', 'content': payload} for j in range(8)],
+    ]
+    seen: list[Any] = []
+
+    async def fake_invoke(self, msgs, **kwargs):
+        seen.append(msgs)
+        return {'ok': True}
+
+    with patch.object(dar.Model, 'invoke', fake_invoke):
+        asyncio.run(model.invoke(messages))
+
+    # All 8 parallel 5.5 KB results arrive verbatim (zero 480-char premature trimming).
+    assert len(seen[0]) == len(messages)
+    assert [m['content'] for m in seen[0][-8:]] == [payload] * 8
+
+
+def test_non_agy_tool_window_keep_last_k_covers_parallel_batches(monkeypatch):
+    from jiuwenswarm.server.runtime.codex_subscription import factory_api
+
+    dar, is_stub = _load_deep_agent_runtime()
+    if is_stub:
+        for name, mod in dar._test_openjiuwen_stubs.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delenv('FACTORY_PINNED_PROVIDER', raising=False)
+    monkeypatch.delenv('FACTORY_AGENT_MAX_REQUEST_BYTES', raising=False)
+    monkeypatch.delenv('FACTORY_AGENT_MODEL', raising=False)
+
+    agent, rails = dar.build_factory_deep_agent(
+        role='actor',
+        api_key='k',
+        base_url='http://127.0.0.1:18868/v1',
+        model_name='gpt-6.2-sol',
+        system_prompt='actor sys',
+    )
+    cp_rail = next((r for r in rails if type(r).__name__ == 'ContextProcessorRail'), None)
+    assert cp_rail is not None
+    # Works against both real openjiuwen ContextProcessorRail and isolated Windows stub.
+    if is_stub:
+        window_cfg = cp_rail.processors[1]
+    else:
+        cp_rail.init(agent)
+        window_cfg = dict(agent.react_agent._config.context_processors)['ToolResultWindowProcessor']
+    assert window_cfg.keep_last_k >= factory_api.MAX_PARALLEL_TOOL_CALLS * 2
+
+
+def test_compact_digest_retains_deduplicated_tool_path_line_refs():
+    dar, _ = _load_deep_agent_runtime()
+    msgs: list[dict[str, Any]] = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'task'},
+    ]
+    filler = 'R' * 1700
+    for i in range(90):
+        if i < 4:
+            args = {'path': 'ggml/src/ggml-cuda/mmvq.cu', 'literal': '', 'start_line': 1613}
+        elif i == 4:
+            args = {'path': 'src/llama-context.cpp', 'literal': '', 'start_line': 185}
+        else:
+            args = {'path': f'src/mod_{i}.cpp', 'literal': '', 'start_line': i * 10}
+        cid = f'ref_{i:03d}'
+        msgs.append({
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': 'cc_source_find', 'arguments': json.dumps(args)}}],
+        })
+        msgs.append({'role': 'tool', 'tool_call_id': cid, 'content': json.dumps({'ok': True, 'data': filler})})
+
+    assert _wire_bytes(msgs) > 160_000
+    compacted = dar.compact_messages_to_budget(msgs, 60_000)
+    assert _wire_bytes(compacted) <= 60_000
+    _assert_valid_tool_call_pairs(compacted)
+    digest = next(m['content'] for m in compacted if isinstance(m.get('content'), str) and '[context_compacted:' in m['content'])
+    assert digest.count('cc_source_find(ggml/src/ggml-cuda/mmvq.cu:1613)') == 1
+    assert 'cc_source_find(ggml/src/ggml-cuda/mmvq.cu:1613) x4' in digest
+    assert 'cc_source_find(src/llama-context.cpp:185)' in digest

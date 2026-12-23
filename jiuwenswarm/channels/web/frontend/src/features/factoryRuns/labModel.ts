@@ -19,11 +19,21 @@ export type LabCell = {
   rows: RawRow[];
   /** (value - reference) / reference, for the same metric, request and condition. */
   change?: number;
+  /** Ratio vs reference in the declared direction (>1 means better, <1 means worse). */
+  speedup?: number;
   /** better | worse | same | undetermined (no direction declared) */
   verdict?: 'better' | 'worse' | 'same' | 'undetermined';
+  /** True when any contributing row contains invalid samples, values, or conflicting unit/statistic. */
+  invalid?: boolean;
+  invalidReasons?: string[];
+  comparisonError?: string;
+  statisticMismatch?: boolean;
+  reportedValue?: number;
+  derivedValue?: number;
+  statistic?: string;
   reference: boolean;
 };
-export type LabLine = { request: string; condition: string; cells: Record<string, LabCell> };
+export type LabLine = { request: string; condition: string; testId?: string; cells: Record<string, LabCell> };
 export type LabMetricTable = { metric: LabMetric; lines: LabLine[] };
 export type LabCheck = {
   id: string;
@@ -69,11 +79,104 @@ export function median(values: number[]) {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
+function validateSamples(samples: unknown): { nums: number[]; invalidReasons: string[] } {
+  if (!Array.isArray(samples) || !samples.length) return { nums: [], invalidReasons: [] };
+  const nums: number[] = [];
+  const invalidReasons: string[] = [];
+  samples.forEach((item, index) => {
+    const num = finite(item);
+    if (num === undefined) {
+      const reason = typeof item === 'boolean' ? 'boolean' : typeof item === 'number' ? 'non_finite' : 'non_numeric';
+      invalidReasons.push(`sample[${index}] is ${reason}`);
+    } else {
+      nums.push(num);
+    }
+  });
+  return { nums, invalidReasons };
+}
+
+function computeStatistic(nums: number[], statistic: string | undefined): { value?: number; reason?: string } {
+  if (!nums.length) return {};
+  const stat = statistic ?? 'median';
+  if (stat === 'median') return { value: median(nums) };
+  if (stat === 'mean') return { value: nums.reduce((acc, item) => acc + item, 0) / nums.length };
+  if (stat === 'min') return { value: Math.min(...nums) };
+  if (stat === 'max') return { value: Math.max(...nums) };
+  if (stat === 'single') return nums.length === 1 ? { value: nums[0] } : { reason: 'single statistic requires exactly 1 sample' };
+  if (stat === 'ratio') return nums.length === 1 ? { value: nums[0] } : { reason: 'ratio statistic requires explicit value or 1 sample' };
+  return { reason: `unsupported statistic ${stat}` };
+}
+
+type RowEval = {
+  value?: number;
+  invalid: boolean;
+  invalidReasons: string[];
+  statistic?: string;
+  reportedValue?: number;
+  derivedValue?: number;
+  statisticMismatch?: boolean;
+};
+
+const SUPPORTED_STATISTICS = new Set(['median', 'mean', 'min', 'max', 'single', 'ratio']);
+
+function rowEvaluation(row: Fields): RowEval {
+  const statistic = text(row.statistic);
+  const invalidReasons: string[] = [];
+  const hasExplicitValue = row.value !== undefined && row.value !== null;
+  const explicitValue = hasExplicitValue ? finite(row.value) : undefined;
+  if (hasExplicitValue && explicitValue === undefined) {
+    const reason = typeof row.value === 'boolean' ? 'boolean' : typeof row.value === 'number' ? 'non_finite' : 'non_numeric';
+    invalidReasons.push(`value is ${reason}`);
+  }
+  const hasSamples = Array.isArray(row.samples) && row.samples.length > 0;
+  const { nums, invalidReasons: sampleProblems } = validateSamples(row.samples);
+  invalidReasons.push(...sampleProblems);
+  if (invalidReasons.length > 0) {
+    return { value: undefined, invalid: true, invalidReasons, statistic };
+  }
+  if (explicitValue !== undefined) {
+    if (statistic && !SUPPORTED_STATISTICS.has(statistic)) {
+      return { value: undefined, invalid: true, invalidReasons: [`unsupported statistic ${statistic}`], statistic, reportedValue: explicitValue };
+    }
+    const effectiveStat = statistic ?? (hasSamples ? 'median' : 'single');
+    if (hasSamples) {
+      const checkStat = statistic ?? 'median';
+      if (!(checkStat === 'ratio' && nums.length !== 1)) {
+        const derived = computeStatistic(nums, checkStat);
+        if (derived.reason) {
+          return { value: undefined, invalid: true, invalidReasons: [derived.reason], statistic: checkStat, reportedValue: explicitValue };
+        }
+        if (derived.value !== undefined) {
+          const tol = Math.max(1e-9, 1e-6 * Math.max(Math.abs(explicitValue), Math.abs(derived.value)));
+          if (Math.abs(explicitValue - derived.value) > tol) {
+            return {
+              value: undefined,
+              invalid: true,
+              invalidReasons: [`reported value ${explicitValue} disagrees with derived ${checkStat} ${derived.value}`],
+              statistic: checkStat,
+              reportedValue: explicitValue,
+              derivedValue: derived.value,
+              statisticMismatch: true,
+            };
+          }
+          return { value: explicitValue, invalid: false, invalidReasons: [], statistic: checkStat, reportedValue: explicitValue, derivedValue: derived.value };
+        }
+      }
+    }
+    return { value: explicitValue, invalid: false, invalidReasons: [], statistic: effectiveStat, reportedValue: explicitValue };
+  }
+  if (hasSamples) {
+    const derived = computeStatistic(nums, statistic);
+    if (derived.reason) {
+      return { value: undefined, invalid: true, invalidReasons: [derived.reason], statistic };
+    }
+    return { value: derived.value, invalid: false, invalidReasons: [], statistic: statistic ?? 'median', derivedValue: derived.value };
+  }
+  return { value: undefined, invalid: false, invalidReasons: [], statistic };
+}
+
 export function rowValue(row: Fields) {
-  const value = finite(row.value);
-  if (value !== undefined) return value;
-  const samples = Array.isArray(row.samples) ? row.samples.map(finite).filter((v): v is number => v !== undefined) : [];
-  return median(samples);
+  return rowEvaluation(row).value;
 }
 
 /**
@@ -93,6 +196,15 @@ export function requestOf(row: RawRow) {
   const request = text(row.request);
   if (!request) return '';
   return request.replace(PHASE, '').replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '') || request;
+}
+export function testKeyOf(row: RawRow) {
+  const testId = text(row.test_id) ?? '';
+  const arm = text(row.arm) ?? '';
+  const req = requestOf(row);
+  if (testId && arm && req && testId.toLowerCase() === `${arm.toLowerCase()}-${req.toLowerCase()}`) {
+    return `arm-request:${req}`;
+  }
+  return testId;
 }
 
 export function contractArms(contract: Fields): { id: string; role?: string; summary?: string }[] {
@@ -169,8 +281,10 @@ function reportOf(
     for (const row of own) {
       const request = requestOf(row);
       const condition = conditionOf(row);
-      const key = JSON.stringify([request, condition]);
-      const line = lines.get(key) ?? { request, condition, cells: {} };
+      const testKey = testKeyOf(row);
+      const testId = text(row.test_id) ?? '';
+      const key = JSON.stringify([request, condition, testKey]);
+      const line = lines.get(key) ?? { request, condition, testId: testId || undefined, cells: {} };
       const arm = text(row.arm) ?? '';
       const cell = line.cells[arm] ?? { rows: [], reference: arm === reference };
       cell.rows.push(row);
@@ -179,13 +293,54 @@ function reportOf(
     }
     for (const line of lines.values()) {
       for (const cell of Object.values(line.cells)) {
-        cell.value = median(cell.rows.map(rowValue).filter((v): v is number => v !== undefined));
+        const evals = cell.rows.map(rowEvaluation);
+        const units = new Set(cell.rows.map((r) => text(r.unit) ?? metric.unit ?? ''));
+        const stats = new Set(evals.map((e) => e.statistic ?? ''));
+        const reasons = evals.flatMap((e) => e.invalidReasons);
+        if (units.size > 1) reasons.push(`conflicting units: ${[...units].join(', ')}`);
+        if (stats.size > 1 && [...stats].some(Boolean)) reasons.push(`conflicting statistics: ${[...stats].filter(Boolean).join(', ')}`);
+        const mismatchEval = evals.find((e) => e.statisticMismatch);
+        if (mismatchEval) {
+          cell.statisticMismatch = true;
+          cell.reportedValue = mismatchEval.reportedValue;
+          cell.derivedValue = mismatchEval.derivedValue;
+        }
+        if (reasons.length > 0) {
+          cell.value = undefined;
+          cell.invalid = true;
+          cell.invalidReasons = reasons;
+        } else {
+          const vals = evals.map((e) => e.value).filter((v): v is number => v !== undefined);
+          cell.value = vals.length === 1 ? vals[0] : median(vals);
+          cell.invalid = false;
+        }
+        cell.statistic = [...stats].find(Boolean) ?? undefined;
         cell.unit = text(cell.rows[0]?.unit) ?? metric.unit;
       }
-      const base = reference ? line.cells[reference]?.value : undefined;
+      const baseCell = reference ? line.cells[reference] : undefined;
+      const base = baseCell && !baseCell.invalid ? baseCell.value : undefined;
       for (const cell of Object.values(line.cells)) {
-        if (cell.reference || base === undefined || base === 0 || cell.value === undefined) continue;
+        if (cell.reference || cell.invalid || !baseCell || baseCell.invalid || base === undefined || base === 0 || cell.value === undefined) continue;
+        const cellUnit = cell.unit ?? '';
+        const baseUnit = baseCell.unit ?? '';
+        if (cellUnit !== baseUnit) {
+          cell.verdict = 'undetermined';
+          cell.comparisonError = `incompatible unit: ${cellUnit || 'none'} vs ${baseUnit || 'none'}`;
+          continue;
+        }
+        const cellStat = cell.statistic ?? '';
+        const baseStat = baseCell.statistic ?? '';
+        if (cellStat !== baseStat) {
+          cell.verdict = 'undetermined';
+          cell.comparisonError = `incompatible statistic: ${cellStat || 'none'} vs ${baseStat || 'none'}`;
+          continue;
+        }
         cell.change = (cell.value - base) / base;
+        if (base > 0 && cell.value > 0 && metric.better === 'lower') {
+          cell.speedup = base / cell.value;
+        } else if (base > 0 && cell.value > 0 && metric.better === 'higher') {
+          cell.speedup = cell.value / base;
+        }
         cell.verdict = judge(cell.change, metric.better);
       }
     }
@@ -290,6 +445,12 @@ export function formatChange(change: number | undefined) {
   const percent = change * 100;
   const digits = Math.abs(percent) >= 10 ? 0 : 1;
   return `${percent > 0 ? '+' : percent < 0 ? '−' : '±'}${Math.abs(percent).toFixed(digits)}%`;
+}
+
+export function formatSpeedup(speedup: number | undefined) {
+  if (speedup === undefined || !Number.isFinite(speedup) || speedup <= 0) return '';
+  const digits = speedup >= 10 ? 1 : 2;
+  return `${speedup.toFixed(digits)}×`;
 }
 
 export function formatValue(value: number | undefined, unit?: string) {

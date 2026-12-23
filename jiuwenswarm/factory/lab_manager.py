@@ -1663,6 +1663,46 @@ class LabManager:
                       admitted_pack_manifest_sha256=((admission or {}).get('pack') or {}).get('manifest_sha256'),
                       admitted_launch_digest=(admission or {}).get('launch_digest'),
                       verdict=verdict_of(body, package) if valid else 'invalid')
+        wave_ext = (package['contract']['document'].get('extensions') or {}).get('factory.bluezone-wave')
+        if isinstance(wave_ext, dict):
+            values['wave_contract_sha256'] = package['contract']['sha256']
+            wave_tid = wave_ext.get('wave_task_id')
+            if isinstance(wave_tid, str) and wave_tid.strip():
+                values['wave_task_id'] = wave_tid.strip()
+            wave_attempt = wave_ext.get('attempt_id')
+            if isinstance(wave_attempt, str) and wave_attempt.strip():
+                values['attempt_id'] = wave_attempt.strip()
+            clean_sched_ids = []
+            raw_sched_ids = wave_ext.get('scheduler_task_ids')
+            if isinstance(raw_sched_ids, list):
+                clean_sched_ids = list(dict.fromkeys(
+                    item.strip() for item in raw_sched_ids if isinstance(item, str) and item.strip()
+                ))
+            raw_links = wave_ext.get('scheduler_task_links')
+            if isinstance(raw_links, list) and raw_links:
+                values['scheduler_task_links'] = raw_links
+                if not clean_sched_ids:
+                    clean_sched_ids = list(dict.fromkeys(
+                        item['scheduler_task_id'].strip()
+                        for item in raw_links
+                        if isinstance(item, dict) and isinstance(item.get('scheduler_task_id'), str) and item['scheduler_task_id'].strip()
+                    ))
+            if clean_sched_ids:
+                values['scheduler_task_ids'] = clean_sched_ids
+                if len(clean_sched_ids) == 1:
+                    values['scheduler_task_id'] = clean_sched_ids[0]
+                    if isinstance(raw_links, list):
+                        sched_contracts = {
+                            (item.get('scheduler_contract_sha256') or item.get('contract_sha256')).strip()
+                            for item in raw_links
+                            if isinstance(item, dict)
+                            and isinstance(item.get('scheduler_task_id'), str)
+                            and item['scheduler_task_id'].strip() == clean_sched_ids[0]
+                            and isinstance(item.get('scheduler_contract_sha256') or item.get('contract_sha256'), str)
+                            and (item.get('scheduler_contract_sha256') or item.get('contract_sha256')).strip()
+                        }
+                        if len(sched_contracts) == 1:
+                            values['scheduler_contract_sha256'] = next(iter(sched_contracts))
         if valid:
             values.update(outcome=body['outcome'], lab=body['lab'], summary=body['summary'], setup=body.get('setup', {}),
                           results=body['results'], checks=body['checks'], not_run=body['not_run'], files=files)

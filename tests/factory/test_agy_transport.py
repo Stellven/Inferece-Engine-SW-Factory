@@ -236,7 +236,7 @@ def test_relay_static_hygiene_and_rollback_files_preserved():
         if isinstance(node, ast.FunctionDef):
             assert node.name not in {'_parse_tool_reply', '_extract_tool_contract', '_session_key'}
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert node.value not in {'-p', '--print', '--conversation', '--resume', '--continue'}
+            assert node.value not in {'-p', '--print', '--resume', '--continue'}
         if isinstance(node, ast.Name):
             assert node.id != '_sessions'
 
@@ -2072,4 +2072,434 @@ def test_p0_tunnel_normalizes_all_413_error_codes_to_payload_too_large(tmp_path:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _sha256_hex(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _make_session_payload(
+    *,
+    system: str,
+    tools_obj: dict[str, Any],
+    messages: list[dict[str, Any]],
+    scope: str = 'actor',
+    model: str = 'gemini-helium-low',
+) -> dict[str, Any]:
+    tools_header = json.dumps(tools_obj, ensure_ascii=False)
+    messages_json = [json.dumps(m, ensure_ascii=False) for m in messages]
+    message_hashes = [_sha256_hex(m) for m in messages_json]
+    sys_sha = _sha256_hex(system)
+    tools_sha = _sha256_hex(tools_header)
+    first_user_hash = next(
+        (h for m, h in zip(messages, message_hashes) if m.get('role') == 'user'),
+        message_hashes[0],
+    )
+    key = _sha256_hex(f'{scope}\0{model}\0{sys_sha}\0{tools_sha}\0{first_user_hash}')
+    return {
+        'key': key,
+        'system_sha256': sys_sha,
+        'tools_sha256': tools_sha,
+        'tools_header': tools_header,
+        'messages': messages_json,
+        'message_hashes': message_hashes,
+    }
+
+
+def test_opt4_delta_session_multiturn_300kb_usage_deltas_and_guards(tmp_path: Path):
+    calls_log = tmp_path / 'opt4_calls.jsonl'
+    mode_file = tmp_path / 'opt4_mode.txt'
+    mode_file.write_text('ok', encoding='ascii')
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import hashlib, json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raw = sys.stdin.read()
+evt = json.loads(raw.splitlines()[0])
+content = evt['message']['content']
+args = sys.argv[1:]
+conv = None
+for i, a in enumerate(args):
+    if a == '--conversation' and i + 1 < len(args):
+        conv = args[i + 1]
+home = os.environ.get('USERPROFILE', '')
+cwd = os.getcwd()
+state_file = Path(home) / 'fake_turn_count.txt'
+prev_n = int(state_file.read_text()) if state_file.exists() else 0
+turn_n = prev_n + 1
+state_file.write_text(str(turn_n))
+if conv is None:
+    conv = 'conv-' + hashlib.sha256(home.encode('utf-8')).hexdigest()[:12]
+mode = Path({str(mode_file)!r}).read_text(encoding='ascii').strip()
+reported_turns = turn_n + 1 if mode == 'extra_turn' else turn_n
+cum_out = {{1: 18, 2: 36, 3: 47, 4: 58, 5: 69, 6: 80}}.get(turn_n, 80 + turn_n)
+cum_think = {{1: 16, 2: 32, 3: 41, 4: 50, 5: 59, 6: 70}}.get(turn_n, 70 + turn_n)
+inp = {{1: 38000, 2: 64000, 3: 90000, 4: 115000, 5: 141000, 6: 143000}}.get(turn_n, 145000)
+cache = {{1: 0, 2: 38000, 3: 102000, 4: 192000, 5: 307000, 6: 448000}}.get(turn_n, 500000)
+with Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:
+    fh.write(json.dumps({{
+        'argv': args,
+        'conv_arg': conv if '--conversation' in args else None,
+        'returned_conv': conv,
+        'home': home,
+        'cwd': cwd,
+        'content_bytes': len(content.encode('utf-8')),
+        'content': content,
+        'turn_n': turn_n,
+    }}) + '\\n')
+print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-low'}}}}))
+print(json.dumps({{'event': 'result', 'result': {{
+    'conversation_id': conv,
+    'num_turns': reported_turns,
+    'status': 'SUCCESS',
+    'response': f'ok-t{{turn_n}}',
+    'usage': {{
+        'input_tokens': inp,
+        'output_tokens': cum_out,
+        'thinking_tokens': cum_think,
+        'cache_read_tokens': cache,
+        'total_tokens': inp + cum_out,
+    }},
+}}}}))
+""",
+        name='fake_agy_opt4',
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        health = httpx.get(f'{relay.base_url}/healthz', headers=relay.headers(), trust_env=False)
+        assert health.status_code == 200
+        assert health.json().get('delta_sessions') is True
+        h_client = asyncio.run(relay.make_service()._transport.health())
+        assert h_client.get('delta_sessions') is True
+
+        system = 'Relay wrapper system instruction.'
+        tools_obj = {
+            'tools': [{'type': 'function', 'function': {'name': 'read_slice', 'parameters': {'type': 'object'}}}],
+            'tool_choice': 'auto',
+            'parallel_tool_calls': True,
+        }
+        messages: list[dict[str, Any]] = [
+            {'role': 'system', 'content': 'Actor instructions.'},
+            {
+                'role': 'user',
+                'content': 'Task T1 ' + ('X' * 60_000),
+            },
+        ]
+        # Turn 1 (no --conversation)
+        r1 = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={
+                'model': 'gemini-helium-low',
+                'system': system,
+                'prompt': '',
+                'timeout_s': 15.0,
+                'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=messages),
+            },
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r1.status_code == 200, r1.text
+        assert r1.json()['usage'] == {
+            'input_tokens': 38000,
+            'output_tokens': 18,
+            'cached_input_tokens': 0,
+            'thinking_tokens': 16,
+            'total_tokens': 38018,
+        }
+
+        # Turns 2..6 (~60 KB delta each -> ~360 KB cumulative >> 192 KiB cliff!)
+        expected_usage = {
+            2: {'input_tokens': 64000, 'output_tokens': 18, 'cached_input_tokens': 38000, 'thinking_tokens': 16, 'total_tokens': 64018},
+            3: {'input_tokens': 90000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 90011},
+            4: {'input_tokens': 115000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 115011},
+            5: {'input_tokens': 141000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 141011},
+            6: {'input_tokens': 143000, 'output_tokens': 11, 'thinking_tokens': 9, 'total_tokens': 143011},
+        }
+        for t in range(2, 7):
+            cid = f'call_opt4_{t}'
+            messages.append({
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [{'id': cid, 'type': 'function', 'function': {'name': 'read_slice', 'arguments': '{}'}}],
+            })
+            messages.append({'role': 'tool', 'tool_call_id': cid, 'content': f'slice-{t}-' + ('Y' * 60_000)})
+            rt = httpx.post(
+                f'{relay.base_url}/v1/invoke',
+                headers=relay.headers(),
+                json={
+                    'model': 'gemini-helium-low',
+                    'system': system,
+                    'prompt': '',
+                    'timeout_s': 15.0,
+                    'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=messages),
+                },
+                timeout=20.0,
+                trust_env=False,
+            )
+            assert rt.status_code == 200, (t, rt.text)
+            assert rt.json()['usage'] == expected_usage[t], (t, rt.json()['usage'])
+
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(calls) == 6
+        assert calls[0]['conv_arg'] is None
+        assert 'tools' in calls[0]['content'] and 'tool_choice' in calls[0]['content']
+        conv_id = calls[0]['returned_conv']
+        session_home = calls[0]['home']
+        assert len({c['cwd'] for c in calls}) == 6, 'cwd must be fresh per turn'
+        for idx, c in enumerate(calls[1:], start=2):
+            assert c['conv_arg'] == conv_id
+            assert c['home'] == session_home
+            assert c['content_bytes'] < 70_000, f'turn {idx} sent full history instead of delta: {c["content_bytes"]}'
+            assert f'call_opt4_{idx}' in c['content']
+
+        # Single delta > 176_000 B fails closed BEFORE spawning agy.exe.
+        too_big_msgs = list(messages) + [{'role': 'user', 'content': 'Q' * 180_000}]
+        r413 = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={
+                'model': 'gemini-helium-low',
+                'system': system,
+                'prompt': '',
+                'timeout_s': 15.0,
+                'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=too_big_msgs),
+            },
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r413.status_code == 413
+        assert r413.json()['error']['code'] == 'PAYLOAD_TOO_LARGE'
+        calls_after_413 = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(calls_after_413) == 6
+
+        # Resumed turn returning num_turns == expected_turn + 1 fails 502 TOOLS_UNAVAILABLE and evicts home dir.
+        mode_file.write_text('extra_turn', encoding='ascii')
+        messages.append({'role': 'user', 'content': 'trigger extra turn'})
+        r_bad = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={
+                'model': 'gemini-helium-low',
+                'system': system,
+                'prompt': '',
+                'timeout_s': 15.0,
+                'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=messages),
+            },
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_bad.status_code == 502
+        assert r_bad.json()['error']['code'] == 'TOOLS_UNAVAILABLE'
+        assert not Path(session_home).exists(), 'evicted session home_dir must be deleted'
+
+        # Subsequent call rotates to a fresh session (no --conversation, new home_dir).
+        mode_file.write_text('ok', encoding='ascii')
+        r_fresh = httpx.post(
+            f'{relay.base_url}/v1/invoke',
+            headers=relay.headers(),
+            json={
+                'model': 'gemini-helium-low',
+                'system': system,
+                'prompt': '',
+                'timeout_s': 15.0,
+                'session': _make_session_payload(system=system, tools_obj=tools_obj, messages=messages),
+            },
+            timeout=20.0,
+            trust_env=False,
+        )
+        assert r_fresh.status_code == 200, r_fresh.text
+        calls_final = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert calls_final[-1]['conv_arg'] is None
+        assert calls_final[-1]['home'] != session_home
+    finally:
+        relay.stop()
+
+
+def test_opt4_delta_session_isolation_rotation_failure_eviction_and_stateless_mode(tmp_path: Path):
+    calls_log = tmp_path / 'opt4_iso.jsonl'
+    mode_file = tmp_path / 'opt4_iso_mode.txt'
+    mode_file.write_text('ok', encoding='ascii')
+    fake = _make_fake_agy(
+        tmp_path,
+        f"""
+import hashlib, json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+raw = sys.stdin.read()
+evt = json.loads(raw.splitlines()[0])
+content = evt['message']['content']
+args = sys.argv[1:]
+conv = None
+for i, a in enumerate(args):
+    if a == '--conversation' and i + 1 < len(args):
+        conv = args[i + 1]
+home = os.environ.get('USERPROFILE', '')
+mode = Path({str(mode_file)!r}).read_text(encoding='ascii').strip()
+state_file = Path(home) / 'turn.txt'
+turn_n = (int(state_file.read_text()) if state_file.exists() else 0) + 1
+state_file.write_text(str(turn_n))
+if conv is None:
+    conv = 'iso-' + hashlib.sha256(home.encode('utf-8')).hexdigest()[:12]
+ret_conv = 'wrong-conv-id' if mode == 'bad_conv' else conv
+with Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:
+    fh.write(json.dumps({{
+        'conv_arg': conv if '--conversation' in args else None,
+        'returned_conv': ret_conv,
+        'home': home,
+        'content_bytes': len(content.encode('utf-8')),
+    }}) + '\\n')
+if mode == 'fail_rc1':
+    raise SystemExit(1)
+print(json.dumps({{'event': 'init', 'init': {{'model': 'gemini-helium-low'}}}}))
+print(json.dumps({{'event': 'result', 'result': {{
+    'conversation_id': ret_conv,
+    'num_turns': turn_n,
+    'status': 'SUCCESS',
+    'response': f'reply-{{turn_n}}',
+    'usage': {{'input_tokens': 100 * turn_n, 'output_tokens': 5 * turn_n}},
+}}}}))
+""",
+        name='fake_agy_iso',
+    )
+    relay = _start_relay(tmp_path, fake)
+    try:
+        system = 'Shared relay system.'
+        tools_obj = {'tools': [], 'tool_choice': 'none', 'parallel_tool_calls': False}
+
+        # (a) Concurrent identical-system sessions with distinct first user message get distinct home/conv_id.
+        def _send(msgs: list[dict[str, Any]], *, model: str = 'gemini-helium-low', t_obj: dict[str, Any] = tools_obj) -> httpx.Response:
+            return httpx.post(
+                f'{relay.base_url}/v1/invoke',
+                headers=relay.headers(),
+                json={
+                    'model': model,
+                    'system': system,
+                    'prompt': '',
+                    'timeout_s': 15.0,
+                    'session': _make_session_payload(system=system, tools_obj=t_obj, messages=msgs, model=model),
+                },
+                timeout=20.0,
+                trust_env=False,
+            )
+
+        msgs_a = [{'role': 'system', 'content': 'Same sys'}, {'role': 'user', 'content': 'CANARY_ALPHA'}]
+        msgs_b = [{'role': 'system', 'content': 'Same sys'}, {'role': 'user', 'content': 'CANARY_BETA'}]
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            ra, rb = list(ex.map(_send, [msgs_a, msgs_b]))
+        assert ra.status_code == 200 and rb.status_code == 200
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(calls) == 2
+        assert calls[0]['home'] != calls[1]['home']
+        assert calls[0]['returned_conv'] != calls[1]['returned_conv']
+        home_a = calls[0]['home'] if 'home' in calls[0] else ''
+
+        # (b) Prefix divergence on same key rotates cleanly and deletes old home dir.
+        msgs_a_t2 = msgs_a + [{'role': 'assistant', 'content': 'r1'}, {'role': 'user', 'content': 'u2'}]
+        assert _send(msgs_a_t2).status_code == 200
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        old_home = calls[2]['home']
+        assert calls[2]['conv_arg'] is not None
+        assert Path(old_home).exists()
+
+        # Prefix diverge (same messages[0] + messages[1], changed messages[2]) -> rotates & deletes old_home.
+        msgs_a_div = msgs_a + [{'role': 'assistant', 'content': 'DIFFERENT'}, {'role': 'user', 'content': 'u2'}]
+        assert _send(msgs_a_div).status_code == 200
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert calls[3]['conv_arg'] is None
+        assert calls[3]['home'] != old_home
+        assert not Path(old_home).exists(), 'diverged session old home_dir must be deleted'
+
+        # Shrunk messages -> rotates & deletes previous home_dir.
+        prev_home = calls[3]['home']
+        assert _send(msgs_a).status_code == 200
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert calls[4]['conv_arg'] is None
+        assert not Path(prev_home).exists()
+
+        # (c) Failed resumed turn (rc=1) deletes & evicts session home_dir.
+        evict_home_rc1 = calls[4]['home']
+        mode_file.write_text('fail_rc1', encoding='ascii')
+        r_fail = _send(msgs_a_div)
+        assert r_fail.status_code == 502
+        assert not Path(evict_home_rc1).exists()
+
+        # conv_id mismatch on resumed turn deletes & evicts session home_dir.
+        mode_file.write_text('ok', encoding='ascii')
+        assert _send(msgs_a).status_code == 200
+        calls = [json.loads(line) for line in calls_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        evict_home_cid = calls[-1]['home']
+        mode_file.write_text('bad_conv', encoding='ascii')
+        r_bad_cid = _send(msgs_a_div)
+        assert r_bad_cid.status_code == 502
+        assert r_bad_cid.json()['error']['code'] == 'INVALID_OUTPUT'
+        assert not Path(evict_home_cid).exists()
+        mode_file.write_text('ok', encoding='ascii')
+    finally:
+        relay.stop()
+
+    # (d) AGY_DELTA_SESSIONS=0 advertises False and executes statelessly (no --conversation, 176 KB cap).
+    calls_stateless = tmp_path / 'opt4_stateless.jsonl'
+    fake_sl = _make_fake_agy(
+        tmp_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ['login', '--status']:
+    raise SystemExit(0)
+if sys.argv[1:2] == ['--version']:
+    print('1.6.2')
+    raise SystemExit(0)
+_ = sys.stdin.read()
+with Path({str(calls_stateless)!r}).open('a', encoding='utf-8') as fh:
+    fh.write(json.dumps({{'argv': sys.argv[1:], 'home': os.environ.get('USERPROFILE', '')}}) + '\\n')
+print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'sl-1', 'num_turns': 1, 'status': 'SUCCESS', 'response': 'sl-ok'}}}}))
+""",
+        name='fake_agy_stateless',
+    )
+    relay_sl = _start_relay(tmp_path, fake_sl, extra_env={'AGY_DELTA_SESSIONS': '0'})
+    try:
+        hs = httpx.get(f'{relay_sl.base_url}/healthz', headers=relay_sl.headers(), trust_env=False)
+        assert hs.status_code == 200
+        assert hs.json().get('delta_sessions') is False
+        sys_txt = 'Stateless sys.'
+        t_obj = {'tools': [], 'tool_choice': 'none', 'parallel_tool_calls': False}
+        m1 = [{'role': 'user', 'content': 'turn 1'}]
+        m2 = m1 + [{'role': 'assistant', 'content': 'a1'}, {'role': 'user', 'content': 'turn 2'}]
+        for m in (m1, m2):
+            rs = httpx.post(
+                f'{relay_sl.base_url}/v1/invoke',
+                headers=relay_sl.headers(),
+                json={
+                    'model': 'gemini-helium-low',
+                    'system': sys_txt,
+                    'prompt': '',
+                    'timeout_s': 15.0,
+                    'session': _make_session_payload(system=sys_txt, tools_obj=t_obj, messages=m),
+                },
+                timeout=20.0,
+                trust_env=False,
+            )
+            assert rs.status_code == 200, rs.text
+        sl_rows = [json.loads(line) for line in calls_stateless.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len(sl_rows) == 2
+        assert all('--conversation' not in row['argv'] for row in sl_rows)
+        assert all(not Path(row['home']).exists() for row in sl_rows)
+
+        # Retired /v1/chat/completions still returns 410.
+        r410 = httpx.post(f'{relay_sl.base_url}/v1/chat/completions', headers=relay_sl.headers(), json={}, trust_env=False)
+        assert r410.status_code == 410
+    finally:
+        relay_sl.stop()
 

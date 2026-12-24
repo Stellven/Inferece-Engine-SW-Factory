@@ -4,6 +4,8 @@ This program implements the screening funnel in [issue #226](https://github.com/
 
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
+| [ACTIVATION-588](ACTIVATION-588/TASK.md) | Lab | [#588](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/588) phases 1–3. Verify activation and cold decode, integrate the lane probe and isolate failures. | [Checks](ACTIVATION-588/tasks.md) |
+| [LANE-PROBE](LANE-PROBE/TASK.md) | Bluezone Lab | Compile one integration checkout and return short decode timings to the Actor before delivery (SCREENING-IF-004@r1) | [Checks](LANE-PROBE/tasks.md) |
 | [RUNTIME-596](RUNTIME-596/TASK.md) | Lab | [#596](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/596) phases 1–3 on M2 `d7b89baf2`. Validate runtime settings before compilation, bind measurements to hardware and protect leases, processes and Manager state. | [Checks](RUNTIME-596/tasks.md) |
 | [SCREENING-431](SCREENING-431/TASK.md) | Bluezone Lab | [#431](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/431) paired CDR sweeps and resident measurements for managed waves (SCREENING-IF-003@r4) | [Checks](SCREENING-431/tasks.md) |
 | [RESIDENT-285](RESIDENT-285/TASK.md) | Lab Manager | [#285](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/285) opt-in GB10 resident A/B under the existing GPU job, optional prior #284 screening (RESIDENT-IF-001@r1) | [Checks](RESIDENT-285/tasks.md) |

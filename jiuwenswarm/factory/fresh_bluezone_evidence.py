@@ -170,7 +170,7 @@ def _batch_sources(directory, handoff, expected_inputs):
 
 def _paired_tier(directory, row, tier, metadata, gpu_ids, budget, stock=None):
     from .gui_wave_executor import read_object
-    from .gui_wave_lab import sample_result, validate_fresh_samples
+    from .gui_wave_lab import _device_activation, _log_path, _tier_log, sample_result, validate_fresh_samples
 
     lab = directory / 'lab'
     receipt = read_object(_inside(directory, lab / f"{row['id']}-tier{tier}.json"))
@@ -188,25 +188,46 @@ def _paired_tier(directory, row, tier, metadata, gpu_ids, budget, stock=None):
         validate_fresh_samples(samples[gpu], tier, peak, budget)
         bluezone_runtime.verify_trace(traces[gpu], metadata['runtime_libraries'], metadata['executable_sha256'])
         control = stock[gpu] if stock is not None else samples[gpu]
-        if result != sample_result(gpu, samples[gpu], peak, control):
+        expected = sample_result(gpu, samples[gpu], peak, control)
+        markers = metadata['runtime'].get('activation_markers')
+        if markers:
+            paths = [_log_path(lab, row['id'], tier, gpu, i + 1) for i in range(tier)]
+            controls = [_log_path(lab, 'stock-q4-k-m', tier, gpu, i + 1) for i in range(tier)]
+            candidate_log = _tier_log(paths, markers) if any(p.is_file() for p in paths) else {}
+            expected.update(_device_activation(markers, candidate_log, controls))
+        if result != expected:
             raise ValueError('Bluezone paired Lab samples do not support the measured result')
     return samples
 
 
-def _measurement(directory, row, binding, pins, gpu_ids, budget, control=None):
+def _measurement(directory, row, binding, pins, gpu_ids, budget, control=None, *, build=None):
+    from .gui_wave_lab import _formal_verdict
+
     stock = control is None
     tiers = {}
-    for tier in ((1, 2) if row['stage1_ok'] else (1,)):
+    observed = {}
+    observations = row['gpu_results']
+    for tier in (1, 2):
         tiers[tier] = _paired_tier(
             directory, row, tier, dict(binding, id=row['id'], tier=tier, wave_id=directory.name, input_sha256=pins),
             gpu_ids, budget, control[tier] if control else None,
         )
-    observations = row['gpu_results']
-    stage1 = all(sample['parity'] for sample in observations['tier1'])
-    parity = stage1 and all(sample['parity'] for sample in observations['tier2'])
-    if (row['stage1_ok'] != stage1 or row['parity'] != parity
+        devices = observations[f'tier{tier}']
+        if build is not None:
+            _formal_verdict(observed, build, devices)
+        if tier == 1:
+            stage1 = all(sample['parity'] for sample in devices)
+            if not stage1 or observed.get('status') == 'inactive':
+                break
+    inactive = observed.get('status') == 'inactive'
+    if (observed.get('status') != row.get('status') or any(row.get(k) != v for k, v in observed.items())):
+        raise ValueError('Bluezone activation differs from paired Lab evidence')
+    parity = all(sample['parity'] for sample in observations['tier2']) if 2 in tiers else (None if stage1 else False)
+    if (row['stage1_ok'] is not stage1 or row['parity'] is not parity
             or observations.keys() != {f'tier{tier}' for tier in tiers}):
         raise ValueError('Bluezone leaderboard parity differs from paired Lab evidence')
+    if inactive:
+        return tiers
     if parity:
         rate = mean(sample['decode_tok_s'] for sample in observations['tier2'])
         if row['decode_tok_s'] != rate:
@@ -271,7 +292,7 @@ def certify(directory, handoff, board, expected_inputs, result):
                 'cell': native['cell'], 'delivery': dict(binding, build_sha256=lab_build.sha256_file(build_path)),
                 'executable_sha256': build['executable_sha256'], 'runtime': build['runtime'],
                 'runtime_libraries': {**build['runtime_libraries'], **cuda_libraries},
-            }, pins, gpus, budget, stock_samples)
+            }, pins, gpus, budget, stock_samples, build=build)
         winner = _winner(handoff, board)
         source = sources[winner['id']][0]['source']
         retained = result['winner']

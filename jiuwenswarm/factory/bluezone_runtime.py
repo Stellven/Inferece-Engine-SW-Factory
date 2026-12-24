@@ -13,6 +13,46 @@ EXECUTABLE = '@executable'
 
 
 def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
+    """Source custody validates runtime only. Lab owns the activation decision."""
+    return inspect_patch(repo, base, patch, expected_tree=expected_tree, mode=mode)[0]
+
+
+# The four-arm control discounts diagnostics, comments and the guard around a
+# one-time log. A hit in a program that only added a print is not activation.
+_LOG_CALL = re.compile(
+    r'(?:if\s*\(\s*!?\s*\w+\s*\)\s*\{?\s*)?'
+    r'(?:(?:GGML|LLAMA)_LOG_\w+\b|LOG_(?:INF|DBG|WRN|ERR)\b|(?:std::)?(?:fprintf\s*\(\s*stderr\b|printf\s*\()'
+    r'|std::(?:cout|cerr)\b)'
+)
+_TRIVIAL = re.compile(
+    r'(?://|/\*|\*(?:/|\s)|[{}();,]\s*$|(?:static\s+)?(?:const\s+)?bool\s+\w+\s*='
+    r'|if\s*\(\s*!?\s*\w+\s*\)\s*\{?\s*$|\w+\s*=\s*(?:true|false)\s*;|return\s*;|")'
+)
+
+
+def substantive_patch(diff):
+    """Inspect a canonical Git diff excluding the runtime file. None denotes no source change."""
+    if not diff:
+        return None
+    in_log = False
+    for line in diff.decode('utf-8', errors='replace').splitlines():
+        if not line.startswith('+') or line.startswith('+++ '):
+            in_log = False
+            continue
+        code = line[1:].strip()
+        # Skip continuation arguments, but inspect any code after the log statement.
+        while in_log or _LOG_CALL.match(code):
+            _, end, rest = code.partition(';')
+            in_log = not end
+            code = rest.strip()
+            if in_log:
+                break
+        if code and not _TRIVIAL.match(code):
+            return True
+    return False
+
+
+def inspect_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
     """Read the post-image from the sealed patch, without checking out or running candidate code."""
     from .bluezone_screen import MAX_RUNTIME_BYTES, RUNTIME_FILE, validate_runtime_file
     from .lab_build import _git
@@ -29,12 +69,17 @@ def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed')
         if expected_tree is not None and tree != expected_tree:
             raise ValueError('Bluezone runtime source differs from the admitted tree')
         entry = _git(scratch, 'ls-tree', '-l', tree, '--', RUNTIME_FILE)
-        if not entry:
-            return None
-        permissions, kind, oid, size = entry.split('\t', 1)[0].split()
-        if (permissions, kind) != ('100644', 'blob') or int(size) > MAX_RUNTIME_BYTES:
-            raise ValueError(f'{RUNTIME_FILE} must be a regular 100644 file of at most {MAX_RUNTIME_BYTES} bytes')
-        return validate_runtime_file(_git(scratch, 'cat-file', 'blob', oid, binary=True), mode=mode)
+        runtime = substantive = None
+        if entry:
+            permissions, kind, oid, size = entry.split('\t', 1)[0].split()
+            if (permissions, kind) != ('100644', 'blob') or int(size) > MAX_RUNTIME_BYTES:
+                raise ValueError(f'{RUNTIME_FILE} must be a regular 100644 file of at most {MAX_RUNTIME_BYTES} bytes')
+            runtime = validate_runtime_file(_git(scratch, 'cat-file', 'blob', oid, binary=True), mode=mode)
+        if expected_tree is not None:
+            diff = _git(scratch, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '-U0',
+                        base, tree, '--', f':(exclude){RUNTIME_FILE}', binary=True)
+            substantive = substantive_patch(diff)
+        return runtime, substantive
 
 
 def library_manifest(binary):

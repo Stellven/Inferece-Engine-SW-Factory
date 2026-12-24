@@ -664,7 +664,8 @@ def _ranked(handoff, board, *, allow_empty=False):
     for row in board['results']:
         if row.get('id') not in deliveries or row.get('id') in quality or row.get('role') == 'baseline':
             continue
-        if row.get('status') in bluezone_screen.UNRANKED:
+        if (row.get('status') in bluezone_screen.UNRANKED
+                or not bluezone_screen.activation_verified(row, deliveries[row['id']])):
             continue
         if handoff.get('fast_screen') and not bluezone_screen.verified_finalist(row, expected_gpus):
             continue
@@ -983,7 +984,7 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
         if build and (not spent or any('gpu_seconds' not in row for row in spent)):
             continue
         # Even an exception with an empty message leaves metered work but no parity verdict.
-        usage_only = (result.get('status') in bluezone_screen.UNRANKED
+        usage_only = (result.get('status') in bluezone_screen.USAGE_ONLY
                       or any('error' in row for row in samples))
         parity = None
         pairs = []
@@ -2087,7 +2088,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     ctrl.store.plan_committed = None
                     batch_deliveries = fresh_evidence.retain_custody(ctrl.store, batch, batch_path)
             else:
-                scheduled = await ctrl.run(task_id)
+                from . import lab_lane_probe
+                probes = lab_lane_probe.serve(home, task_id, directory, inputs, gpus, vram_limit) if managed else nullcontext()
+                with probes:
+                    scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
             active = scheduled.get('active_jobs') or scheduled.get('pending_attempts')
             if (outcome not in {'delivered', 'partial'} or active

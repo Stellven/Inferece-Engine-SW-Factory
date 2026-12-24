@@ -309,16 +309,17 @@ def test_server_group_is_owned_on_return_and_error(tmp_path, monkeypatch, failur
         return {'ok': True}
 
     monkeypatch.setattr(lab, '_ready', ready)
-    monkeypatch.setattr(lab, '_measure_stage', measure)
+    monkeypatch.setattr(lab, '_completion', measure)
     if failure:
         with pytest.raises(ValueError, match='measurement failed'):
             lab._measure(tmp_path / 'engine', {}, GPU0, 1)
     else:
-        assert lab._measure(tmp_path / 'engine', {}, GPU0, 1) == {'ok': True}
-    process, = seen
-    assert process.returncode is not None
+        assert lab._measure(tmp_path / 'engine', {}, GPU0, 1) == {w['id']: [{'ok': True}] for w in lab._workloads(1)}
+    assert len(seen) == (1 if failure else 2)
     monkeypatch.setattr(os, 'killpg', Mock(side_effect=AssertionError('signal after reap')))
-    assert lab_process.stop_group(process) == process.returncode
+    for process in seen:
+        assert process.returncode is not None
+        assert lab_process.stop_group(process) == process.returncode
 
 
 @linux

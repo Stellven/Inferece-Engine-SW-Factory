@@ -1,6 +1,6 @@
 """Opt-in native weight reuse for isolated Bluezone managed waves."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -125,6 +125,8 @@ def validate_visit(receipt, visit):
 
 def verified_residency(candidate, row, *, screened, target_profile=BLUEZONE):
     """Require a pinned driver and a new, released context for each paired visit."""
+    from .gui_wave_lab import _workloads
+
     pin = candidate.get('resident')
     driver = pin.get('driver_sha256') if isinstance(pin, dict) else None
     if not isinstance(driver, str) or not re.fullmatch('[0-9a-f]{64}', driver):
@@ -132,26 +134,35 @@ def verified_residency(candidate, row, *, screened, target_profile=BLUEZONE):
     expected = lab_profile(target_profile).expected_gpu_count
     devices = None
     seen = set()
-    stages = (screen.SCREEN, 'tier1', 'tier2') if screened else ('tier1', 'tier2')
-    for stage in stages:
+    for tier in ((screen.SCREEN, 1, 2) if screened else (1, 2)):
+        stage = tier if tier == screen.SCREEN else f'tier{tier}'
         samples = row['gpu_results'].get(stage, ())
         current = {sample['gpu'] for sample in samples if isinstance(sample, dict) and sample.get('gpu')}
         if len(samples) != expected or len(current) != expected or (devices is not None and current != devices):
             return False
         devices = current
+        expected_ids = [w['id'] for w in _workloads(tier)] * (2 if tier == 2 else 1)
         for sample in samples:
-            info = sample.get('resident')
-            if not isinstance(info, dict) or info.get('driver_sha256') != driver:
+            visits = sample.get('resident_visits')
+            if (not isinstance(visits, list) or len(visits) != len(expected_ids)
+                    or sample.get('resident') != visits[-1]):
                 return False
-            session, visit = info.get('session'), info.get('contexts')
-            if any(type(i) is not int or i < 1 for i in (session, visit)):
-                return False
-            try:
-                validate_visit(info, visit)
-            except ValueError:
-                return False
-            seen.add((sample['gpu'], session, visit))
-    return len(seen) == expected * len(stages)
+            for item, name in zip(visits, expected_ids, strict=True):
+                if (not isinstance(item, dict) or item.get('driver_sha256') != driver
+                        or item.get('workload_id') != name):
+                    return False
+                session, visit = item.get('session'), item.get('contexts')
+                if any(type(i) is not int or i < 1 for i in (session, visit)):
+                    return False
+                key = sample['gpu'], session, visit
+                if key in seen or (candidate.get('runtime', {}).get('speculation') and visit != 1):
+                    return False
+                try:
+                    validate_visit(item, visit)
+                except ValueError:
+                    return False
+                seen.add(key)
+    return True
 
 
 def isolated(binary, model, cuda, gpu):
@@ -165,8 +176,9 @@ def isolated(binary, model, cuda, gpu):
         for visit, line in enumerate(sys.stdin, 1):
             request = json.loads(line)
             tier = request['tier']
-            if tier not in (screen.SCREEN, 1, 2):
-                raise ValueError('Invalid resident tier')
+            workload = next((w for w in lab._workloads(tier) if w['id'] == request.get('workload_id')), None)
+            if workload is None:
+                raise ValueError('Invalid resident workload')
             args, current, endpoint = lab.isolated_server(binary, inputs, gpu, request['runtime'])
             if any(not s or '\n' in s or '\r' in s or '\0' in s for s in args):
                 raise ValueError('Invalid resident argument')
@@ -180,7 +192,7 @@ def isolated(binary, model, cuda, gpu):
             engine.stdin.flush()
             lab._ready(engine, endpoint, interval=0.025)
             ready = time.monotonic() - start
-            samples = lab._measure_stage(endpoint, tier, tier == screen.SCREEN, record_drafts=True)
+            samples = {workload['id']: [lab._completion(endpoint, workload)]}
             engine.stdin.write(b'finish\n')
             engine.stdin.flush()
             receipt = _read(engine.stdout, 20, 4096)
@@ -216,9 +228,23 @@ class _Card:
                 check_gpu_release(*device)
 
     def measure(self, candidate, inputs, gpu, device, tier):
+        from .gui_wave_lab import _workloads
+
+        samples, visits = {}, []
+        with ExitStack() as stack:
+            log = stack.enter_context(inputs['server_log'].open('xb')) if inputs.get('server_log') else None
+            for workload in _workloads(tier):
+                name = workload['id']
+                current, receipt = self._visit(candidate, inputs, gpu, device, tier, name, log)
+                samples.update(current)
+                visits.append(receipt)
+        return samples, visits
+
+    def _visit(self, candidate, inputs, gpu, device, tier, workload_id, log):
         binary = candidate['binary']
         key = group_key(candidate)
-        if key != self.key:
+        # A context receipt cannot attest a process-wide speculative cache reset.
+        if key != self.key or candidate.get('runtime', {}).get('speculation'):
             self.close()
             driver = binary.parent / DRIVER
             verify_libraries(binary, candidate['runtime_libraries'])
@@ -237,30 +263,28 @@ class _Card:
             self.sessions += 1
         try:
             self.visit += 1
-            message = dict(tier=tier, runtime=candidate.get('runtime', {}))
+            message = dict(tier=tier, runtime=candidate.get('runtime', {}), workload_id=workload_id)
             self.process.stdin.write((json.dumps(message) + '\n').encode())
             self.process.stdin.flush()
             try:
                 data = _read(self.process.stdout, 2100, 2 << 20)
             finally:
                 # A resident driver multiplexes candidates. Keep only this visit's output.
-                if self.log and inputs.get('server_log'):
+                if self.log:
                     self.log.seek(0)
-                    try:
-                        with inputs['server_log'].open('xb') as output:
-                            shutil.copyfileobj(self.log, output)
-                    except FileExistsError:
-                        if sys.exc_info()[0] is None:
-                            raise
-                    finally:
-                        self.log.seek(0)
-                        self.log.truncate()
+                    if log is not None:
+                        shutil.copyfileobj(self.log, log)
+                    self.log.seek(0)
+                    self.log.truncate()
             if not isinstance(data, dict) or 'error' in data:
                 raise RuntimeError(str(data)[-500:])
             receipt = data.get('receipt')
             validate_visit(receipt, self.visit)
-            return data['samples'], dict(receipt, session=self.sessions,
-                                         driver_sha256=candidate['resident']['driver_sha256'])
+            samples = data.get('samples')
+            if not isinstance(samples, dict) or samples.keys() != {workload_id}:
+                raise ValueError('Resident sample differs from the requested workload')
+            return samples, dict(receipt, session=self.sessions, workload_id=workload_id,
+                                 driver_sha256=candidate['resident']['driver_sha256'])
         except Exception:
             # A broken session must never contribute another sample.
             try:
@@ -285,8 +309,6 @@ class Sessions:
 
 @contextmanager
 def sessions(gpus, enabled):
-    from contextlib import ExitStack
-
     with ExitStack() as stack:
         group = Sessions(gpus) if enabled else None
         if group:

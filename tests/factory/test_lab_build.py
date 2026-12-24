@@ -93,6 +93,27 @@ def test_lab_rebuilds_the_exact_tree_and_rebuilds_warm(repo, tmp_path):
     assert run_app(second) == 'stock 2' and second['head_tree'] == second_bundle['head_tree']
 
 
+@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
+def test_first_nvcc_error_survives_build_tool_noise(repo, tmp_path, monkeypatch, stream):
+    root, base = repo
+    bundle = tmp_path / 'failed.tar'
+    make_bundle(root, base, bundle, recipe='hello', include_base=True)
+    run = subprocess.run
+    message = '/private/slots/0abc/src/ggml/kernel.cu(27): error #70: incomplete type'
+
+    def compile_error(args, *other, **options):
+        if '--build' in args:
+            output = dict(stdout='', stderr='make: *** [target] Error 2\n')
+            output[stream] = message + '\n' + 'failed parent target\n' * 60
+            return subprocess.CompletedProcess(args, 2, **output)
+        return run(args, *other, **options)
+
+    monkeypatch.setattr(subprocess, 'run', compile_error)
+    with pytest.raises(BuildError) as exc:
+        assemble(bundle, tmp_path / 'cache', image=False)
+    assert lab_build.build_diagnostic(exc.value) == 'compile failed (2): ggml/kernel.cu(27): error #70: incomplete type'
+
+
 def test_a_changed_patch_or_tree_is_refused(repo, tmp_path):
     root, base = repo
     (root / 'util.c').write_text('int util(void){return 3;}\n')

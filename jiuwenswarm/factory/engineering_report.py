@@ -24,6 +24,14 @@ SCREEN_OUTCOMES = {
     "screened_out": "Outside shortlist",
     "quality_pending": "Quality check pending",
 }
+LAB_OUTCOMES = {
+    **SCREEN_OUTCOMES,
+    "tier1_only": "Passed · outside Top 4",
+    "inactive": "Inactive",
+    "build_failed": "Build failed",
+    "validation_failed": "Incomplete measurement",
+    "parity_failed": "Parity failed",
+}
 PEAK_GBS = 736
 TOTAL_VRAM_MIB = 16376.0
 NEGATIVE_OUTCOMES = {"regressed", "gate_failed", "build_failed"}
@@ -266,7 +274,7 @@ class Candidate:
     @property
     def eligible(self):
         status = self.data.get('status')
-        if (status in SCREEN_OUTCOMES or status == 'tier1_only'
+        if (status in LAB_OUTCOMES
                 or ('screen_ok' in self.data and status != 'certified')):
             return False
         return self.parity is not False and self.stage1 is not False and self.quality[0] in {"—", "Pass"}
@@ -1098,9 +1106,7 @@ MATRIX_HEADERS = (
 
 
 def _matrix_cells(row, frontier):
-    stage = SCREEN_OUTCOMES.get(_text(row.data.get("status")), _status(row.stage1))
-    if row.data.get("status") == "tier1_only":
-        stage = "Passed · outside Top 4"
+    stage = LAB_OUTCOMES.get(_text(row.data.get("status")), _status(row.stage1))
     return (row.wave, row.id, *row.stack(), _fmt(row.decode), row.comparison, _fmt(row.ttft),
             _fmt(row.vram, 0), _status(row.parity), stage, _marker_summary(row), *row.quality,
             "Pareto" if _is_pareto(row, frontier) else "—")

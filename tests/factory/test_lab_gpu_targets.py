@@ -15,7 +15,7 @@ from jiuwenswarm.factory import cdr_fast_build as cdr, gui_wave_lab as lab, lab_
     ('spark-gb10', 'arm64', ('aarch64', 'arm64'), '121'),
 ])
 def test_native_recipe_matches_target(monkeypatch, tmp_path, profile, architecture, machines, sm):
-    monkeypatch.setattr(lab, '_bundle_runtime', lambda *_: None)
+    monkeypatch.setattr(lab, '_bundle_runtime', lambda *_: (None, None))
     assemble = Mock(return_value={})
     monkeypatch.setattr(lab_build, 'assemble', assemble)
     lab._build(tmp_path / 'bundle', tmp_path, tmp_path, target_profile=profile)
@@ -132,12 +132,13 @@ def test_each_isolated_measurement_uses_its_own_loopback_port(monkeypatch, tmp_p
 
     monkeypatch.setattr(lab.subprocess, 'Popen', launch)
     monkeypatch.setattr(lab, '_ready', lambda engine, url: endpoints.append(url))
-    monkeypatch.setattr(lab, '_measure_stage', lambda url, *_: url)
+    monkeypatch.setattr(lab, '_completion', lambda url, *_: url)
     try:
         for gpu in ('one', 'two'):
             result = lab._measure(tmp_path / 'engine', dict(model='m', cuda=tmp_path), gpu, 1)
-            assert result == endpoints[-1] == 'http://%s:%d' % engines[-1].getsockname()
-        assert len(set(endpoints)) == 2
+            assert result == {w['id']: [url] for w, url in zip(lab._workloads(1), endpoints[-2:], strict=True)}
+            assert endpoints[-1] == 'http://%s:%d' % engines[-1].getsockname()
+        assert len(set(endpoints)) == 4
     finally:
         for server in engines:
             server.close()

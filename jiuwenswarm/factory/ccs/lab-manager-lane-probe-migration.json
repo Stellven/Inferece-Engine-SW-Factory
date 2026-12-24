@@ -1,0 +1,51 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.7",
+      "from_release": "f08684cf04c0af4a5cf9b469b9af4b4ffb2fdeceea4d7c84032a733416db4dfc",
+      "from_commit": "796520eb35ffd8ae2af0acaccfc0cdc2920c5cb1",
+      "to_version": "1.2.0",
+      "to_release": "7265c5bf212b5526efa7fca6862e760ff584df844fccb7bdcfe9ec78c71846ed",
+      "changed_files": [
+        "LAB-MANAGER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "83f3d999391c657301e64201e36a26d461e54653",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "ff5d4c88bcd208dfa940a474e8b015a7003afea8",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "143bc23a859818f532946b30e51af7ddfac6b0ad",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "ea39dde5d690bb9f91e71f1dcb48fa485984d597",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "859f442d66d0419e84d144076f56c0b17c841458",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "5720db74a9b1cffb4ee23e1c14f2d671783a4672",
+          "version": "1.1.5",
+          "release": "4c896ed8140d05699eaf5553f8db8515d8ddf2e63a61ff5be2fe37738bc23021"
+        }
+      ],
+      "reason": "Expose the scoped advisory CUDA lane probe during managed integration (#562, #588)."
+    }
+  ]
+}

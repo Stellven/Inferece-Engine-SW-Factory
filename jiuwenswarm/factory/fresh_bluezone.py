@@ -386,7 +386,8 @@ def verify_matrix(handoff, board, expected_inputs):
 
 def _measured_tiers(row, gpu_ids):
     tiers = row.get('gpu_results') or {}
-    needed = ('tier1', 'tier2') if row.get('stage1_ok') else ('tier1',)
+    stopped = row.get('status') == 'inactive' and 'tier2' not in tiers
+    needed = ('tier1', 'tier2') if row.get('stage1_ok') and not stopped else ('tier1',)
     return all(
         {sample.get('gpu') for sample in tiers.get(tier, []) if 'error' not in sample} == gpu_ids
         and len(tiers.get(tier, [])) == len(gpu_ids)

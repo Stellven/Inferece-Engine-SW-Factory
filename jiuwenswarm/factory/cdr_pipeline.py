@@ -353,6 +353,8 @@ def attach_lab_effectiveness(
     lab_results: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Merge measured Lab results into ``cdr_report`` and compute filter effectiveness metrics."""
+    from .bluezone_screen import UNRANKED
+
     updated = json.loads(json.dumps(cdr_report))
     by_id = {str(r.get('id')): r for r in lab_results if r.get('id') and r.get('role') != 'baseline'}
 
@@ -384,7 +386,7 @@ def attach_lab_effectiveness(
         row['status'] = lab.get('status') or ('measured' if actual is not None else 'failed')
         if actual is not None:
             row['actual_tok_s'] = round(float(actual), 4)
-            if lab.get('parity') is True and float(actual) > best_actual_tok:
+            if lab.get('parity') is True and row['status'] not in UNRANKED and float(actual) > best_actual_tok:
                 best_actual_tok = float(actual)
                 best_actual_id = cid
             pred = row.get('predicted_tok_s')

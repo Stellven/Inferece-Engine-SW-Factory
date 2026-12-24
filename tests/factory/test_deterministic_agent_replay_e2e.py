@@ -55,7 +55,7 @@ def _fixture_worker(request_path, result_path):
     from jiuwenswarm.factory.source_claim import CC as workbench
     from jiuwenswarm.factory.store import Store
     from test_lab_build import RECIPES, git
-    from test_lab_manager import good_report, lab_task
+    from test_lab_manager import source_report, source_task
     from test_node_contracts import tiny_nodes, write_contract
     from test_node_kit_fixtures import RoleReviewer, judge_candidate
 
@@ -267,8 +267,8 @@ def _fixture_worker(request_path, result_path):
             assert lab_build.sha256_file(binary) == record['executable_sha256']
             return build_summary({'build': record})
 
-        # The real source-only handoff closes on Lab custody. Build both fixture
-        # binaries first and return their Native Lab receipts with the replay.
+        # Build both fixtures locally. Native Lab uses host stock, so only
+        # the candidate crosses the queue and gets a source build receipt.
         trajectory.append(('build', 'lab_build.assemble'))
         bundles = {key: store.home / store.read_artifact(task_id, item['identity']['artifact_id'])['location']
                    for key, item in subjects.items()}
@@ -276,11 +276,12 @@ def _fixture_worker(request_path, result_path):
             # SQLite lookups above are scoped to the owner thread.
             builds = dict(zip(bundles, pool.map(build_receipt, bundles.values()), strict=True))
 
+        assert builds['stock']['head_tree'] != builds['cache']['head_tree']
         finalize('deliver')
         with pytest.MonkeyPatch.context() as delivery_scope:
             delivery_scope.setenv('FACTORY_NODE_ID', 'deliver')
             delivery = dispatch(store, task_id, 'lab_manager.compose', {
-                'inputs': {'lab_task': lab_task(subjects), 'node_id': 'deliver'},
+                'inputs': {'lab_task': source_task(shipped['subject']), 'node_id': 'deliver'},
             })
             trajectory.append(('deliver', 'lab_manager.send'))
             request = dispatch(store, task_id, 'lab_manager.send', {
@@ -291,8 +292,8 @@ def _fixture_worker(request_path, result_path):
         samples.write_text('[]')
         agent = LabAgent(manager.mailbox, 'offline-replay', 'command')
         agent.accept(request)
-        report = good_report()
-        report['builds'] = builds
+        report = source_report()
+        report['builds'] = {'cache': builds['cache']}
         trajectory.append(('deliver', 'lab_report'))
         agent.report(request, report, {'samples': samples})
         recorded = manager.report(task_id, request)
@@ -424,6 +425,8 @@ def _assert_report(client, row, root):
     assert sha256(response.content).hexdigest() == row['report_sha256']
     report = json.loads(response.content)
     assert report['campaign_id'] == row['campaign_id'] and report['wave_id'] == wave
+    assert set(report['report']['builds']) == {'cache'}
+    assert {result['arm'] for result in report['report']['results']} == {'C3'}
     return row['report_sha256']
 
 

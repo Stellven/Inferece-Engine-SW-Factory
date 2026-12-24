@@ -29,6 +29,7 @@ jobs:
             tests/factory/test_local_llm_intent_and_node_check.py \
             tests/factory/test_granite_bluezone_intent.py::test_declare_inventory_dependency_serialization \
             tests/factory/test_granite_bluezone_intent.py::test_bluezone_source_only_fixture_prose_aims_at_and_unit_scaling \
+            tests/factory/test_bluezone_generic_target_583.py \
             tests/factory/test_ai_planner.py::test_synthesis_honors_configured_rounds_and_explicit_override \
             tests/factory/test_variant_matrix.py \
             tests/factory/test_declarative_cdr_waves.py \

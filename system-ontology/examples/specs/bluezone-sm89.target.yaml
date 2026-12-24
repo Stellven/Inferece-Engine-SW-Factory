@@ -1,16 +1,16 @@
 kind: engine_spec
 id: bluezone-sm89
-title: "Granite-4.0-H-Tiny on Bluezone 2x RTX 4080 SUPER (sm_89) — Locked Q2_K + f16 KV"
+title: "Generic Model on Bluezone 2x RTX 4080 SUPER (sm_89)"
 spec_level: target
 ontology_version: 0.6.1
 
 given:
-  model: model/granite-4.0-h-tiny-q2-k
+  model: model/bluezone-sm89-generic
   hardware: hw/bluezone-sm89
   environment: env/bluezone-sm89-cuda132
 
 boundary:
-  form: {value: service, status: measured, source: "Muk / M2 Bluezone Lab: OpenAI-compatible llama-server"}
+  form: {value: service, status: measured, source: "M2 Bluezone Lab: OpenAI-compatible llama-server"}
   packaging: {value: native_binary, resolution: required, source: "Bluezone sm_89 Stage-1 Lab"}
 
 interface:
@@ -37,14 +37,14 @@ contract:
       source: "Bluezone sm_89 hardware guard"
     - id: c-quant-lock
       kind: behavior
-      status: measured
-      text: "Keep Q2_K model weights and f16 K/V cache in every measured arm."
-      source: "Muk / M2 optimization directive (2026-12-11)"
+      status: proposed
+      text: "Keep the selected model weights and configured K/V cache precision consistent across baseline and candidate arms."
+      source: "Bluezone sm_89 generic target profile"
     - id: c-quality
       quantity: quality_score
       kind: pass_fail
       status: measured
-      baseline: "stock llama-server on model/granite-4.0-h-tiny-q2-k, temperature 0 (greedy), seed 42."
+      baseline: "stock llama-server on model/bluezone-sm89-generic, temperature 0 (greedy), seed 42."
       taskset: "Bluezone Tier-2 representative workloads"
       threshold: 1.0
       comparison: "Bit-exact greedy token parity across all representative workloads."
@@ -64,11 +64,11 @@ contract:
       timing_start: "Engine admits request."
       timing_end: "First output token produced."
       source: "Bluezone Lab Stage-1 timings"
-  allowed_transformations: UNSET # Data slot locked to Q2_K + f16 KV; Compute (CUDA/C++ fusions) & Runtime (graph replay, FA, ubatch, Mamba2 spec rollback) open.
+  allowed_transformations: UNSET
   workload: {value: "Representative 4-workload suite on 2x RTX 4080 SUPER (sm_89), temperature 0 greedy parity.", status: measured, source: "Bluezone Lab"}
 
 delivery:
-  model_checkpoint: {value: model/granite-4.0-h-tiny-q2-k, resolution: required, source: "Muk locked quantization policy"}
+  model_checkpoint: {value: model/bluezone-sm89-generic, resolution: required, source: "Bluezone sm_89 generic target profile (model and quantization pinned at runtime)"}
   deliverables:
     - {item: compiled_sm89_binary,     resolution: required}
     - {item: sha256_signoff_manifest,  resolution: required}

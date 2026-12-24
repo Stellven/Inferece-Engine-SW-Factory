@@ -1,0 +1,30 @@
+kind: model
+id: model/bluezone-sm89-generic
+title: "Generic Model on Bluezone sm_89 (bound at runtime)"
+default_status: reported
+note: "Model- and quantization-agnostic placeholder for the generic Bluezone sm_89 hardware target profile. Exact model identity, architecture, quantization, and staged GGUF manifest are resolved at runtime from the selected model pack."
+operations:
+  - id: model_forward
+    kind: compute
+    reads: [model_weights]
+    writes: [runtime_state]
+    note: "Model forward computation over the staged weights selected at runtime."
+  - id: output_projection
+    kind: compute
+    reads: [model_weights]
+    serves_modality: [text]
+    note: "Vocabulary output projection for text generation."
+data:
+  - id: model_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Staged model weights pinned at runtime from the selected model pack."
+  - id: runtime_state
+    kind: model_state
+    note: "Per-sequence inference state (such as attention KV cache or recurrent state) bound at runtime."
+statements:
+  - subject: model/bluezone-sm89-generic
+    property: model_agnostic
+    value: true
+    status: reported
+    source: "Bluezone sm_89 generic hardware target profile"

@@ -978,3 +978,121 @@ test('Issue #599 NC-5: Mounting CockpitShell on tab=optimize polls /api/factory/
     globalThis.fetch = origFetch;
   }
 });
+
+test('Issue #599 NC-6: Settings tab does not loop GET /api/factory/cockpit/model-providers when onPoolUpdated re-renders parent', async () => {
+  const origFetch = globalThis.fetch;
+  let shellProviderFetches = 0;
+  let standaloneProviderFetches = 0;
+  const mockPoolBody = JSON.stringify({
+    schema: 'factory.model-pool/1',
+    providers: {
+      codex: { provider: 'codex', display_name: 'Codex CLI', enabled: true, installed: true, cli_version: '0.178.0', state: 'ready', auth_mode: 'oauth', logged_in: true, account_hint: 'ok', key_hint: null, login_attempt_id: null, auth_url: null, error: null, quota_status: 'ok', models: ['gpt-6.2-sol'] },
+      gemini: { provider: 'gemini', display_name: 'Gemini CLI', enabled: true, installed: true, cli_version: '0.14.0', state: 'signed_out', auth_mode: 'none', logged_in: false, account_hint: null, key_hint: null, login_attempt_id: null, auth_url: null, error: null, quota_status: 'unknown', models: ['gemini-2.5-pro'] },
+    },
+    models: [],
+    routing: { default_provider: 'codex', default_model: 'gpt-6.2-sol', failover_enabled: false, role_models: {}, gemini_models: ['gemini-2.5-pro'], codex_models: ['gpt-6.2-sol'] },
+    summary: { ready_count: 1, total_count: 2, active_default_provider: 'codex', active_default_model: 'gpt-6.2-sol', failover_enabled: false },
+  });
+
+  try {
+    // 1. Mount full CockpitShell on tab='settings'
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/api/factory/cockpit/model-providers')) {
+        shellProviderFetches += 1;
+        if (shellProviderFetches > 20) {
+          return await new Promise(() => {});
+        }
+        return new Response(mockPoolBody, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.includes('/api/factory/cockpit/snapshot')) {
+        return new Response(
+          JSON.stringify({
+            schema: 'factory.cockpit-snapshot/1',
+            generated_at: 1766500000,
+            generated_at_iso: '2026-12-24T00:00:00Z',
+            kpi: {
+              factory: { status: 'live', active_intents: 0, active_plans: 0, active_schedulers: 0, total_runs: 0, delivery_count: 0, sealed_release_count: 0, tlc_pass_rate: null },
+              lab: { status: 'live', queue_depth: 0, running_count: 0, reported_valid_count: 0, online_devices: 1, diagnosis_requests: 0 },
+              rsi: { status: 'degraded_offline', autonomy_level: 'A1', mode: 'standby', pending_approvals: 0, codex_tokens_remaining: null, diagnosis_count: 0 },
+              ie_per_hour: { window_1h: { ie_per_hour: 0 }, window_24h: { ie_per_hour: 0 }, total: {} },
+            },
+            live_benchmark: {
+              series: [],
+              latest_scorecard: {
+                composite_pct: null,
+                headroom_pct: null,
+                delta_pct: null,
+                dimensions: {
+                  decode: { measured: false, raw_display: '—', raw_value: null, pct: null, delta: null, guard_failed: false },
+                  ttft: { measured: false, raw_display: '—', raw_value: null, pct: null, delta: null, guard_failed: false },
+                  mem: { measured: false, raw_display: '—', raw_value: null, pct: null, delta: null, guard_failed: false },
+                  quality: { measured: false, raw_display: '—', raw_value: null, pct: null, delta: null, guard_failed: false },
+                  p99: { measured: false, raw_display: '—', raw_value: null, pct: null, delta: null, guard_failed: false },
+                },
+              },
+              roofline: { score_pct: 0, label: 'Bluezone', dimension_ceilings: {} },
+            },
+            loops: {
+              factory: { intents: [], plans: [], scheduler_runs: [] },
+              lab: { status: 'live', requests: [] },
+              rsi: { status: 'degraded_offline', report_handoffs: [], diagnoses: [] },
+            },
+            connections: [],
+            deliveries: [],
+            lineages: [],
+            slots: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    await withDom('http://localhost:5175/#factory/cockpit?loop=settings', async ({ container, root }) => {
+      await act(async () => {
+        root.render(React.createElement(CockpitShell, { initialLoop: 'settings' }));
+        await new Promise((r) => setTimeout(r, 120));
+      });
+      assert.ok(container.querySelector('[data-testid="cockpit-settings-panel"]'), 'Settings panel must render');
+      assert.ok(
+        shellProviderFetches <= 2,
+        `CockpitShell on tab=settings must not loop /model-providers (observed ${shellProviderFetches} fetches in 120ms)`,
+      );
+    });
+
+    // 2. Mount CockpitSettingsPanel under a parent passing a fresh inline onPoolUpdated arrow on every render
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/factory/cockpit/model-providers')) {
+        standaloneProviderFetches += 1;
+        if (standaloneProviderFetches > 20) {
+          return await new Promise(() => {});
+        }
+        return new Response(mockPoolBody, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    function InlineCallbackHost() {
+      const [, setPoolState] = React.useState(null);
+      return React.createElement(CockpitSettingsPanel, {
+        onBackToFactory: () => {},
+        onPoolUpdated: (snap) => setPoolState(snap),
+      });
+    }
+
+    await withDom('http://localhost:5175/#factory/cockpit?loop=settings', async ({ root }) => {
+      await act(async () => {
+        root.render(React.createElement(InlineCallbackHost));
+        await new Promise((r) => setTimeout(r, 120));
+      });
+      assert.equal(
+        standaloneProviderFetches,
+        1,
+        `CockpitSettingsPanel with inline onPoolUpdated must fetch /model-providers once (observed ${standaloneProviderFetches})`,
+      );
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

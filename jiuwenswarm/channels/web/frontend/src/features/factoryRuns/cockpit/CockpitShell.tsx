@@ -1028,7 +1028,7 @@ export function CockpitShell({
                   }}
                   onOpenConnectLab={() => setConnectLabOpen(true)}
                   onNotify={showToast}
-                  onPoolUpdated={(snap) => setModelPool(snap)}
+                  onPoolUpdated={setModelPool}
                 />
               </CockpitErrorBoundary>
             )}

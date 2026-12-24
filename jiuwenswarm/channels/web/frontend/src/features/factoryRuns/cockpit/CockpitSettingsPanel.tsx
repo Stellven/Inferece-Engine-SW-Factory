@@ -75,25 +75,27 @@ export function CockpitSettingsPanel({
   const [failoverEnabled, setFailoverEnabled] = useState(false);
   const [roleModels, setRoleModels] = useState<Record<string, string>>({});
 
-  const applySnapshot = useCallback(
-    (snap: ModelProvidersSnapshot) => {
-      setPool(snap);
-      setFailoverEnabled(Boolean(snap?.routing?.failover_enabled));
-      setRoleModels({ ...(snap?.routing?.role_models || {}) });
-      setSelectedModels((prev) => ({
-        codex:
-          snap?.routing?.default_provider === 'codex' && snap?.routing?.default_model
-            ? snap.routing.default_model
-            : snap?.providers?.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
-        gemini:
-          snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
-            ? snap.routing.default_model
-            : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
-      }));
-      onPoolUpdated?.(snap);
-    },
-    [onPoolUpdated],
-  );
+  const onPoolUpdatedRef = useRef(onPoolUpdated);
+  useEffect(() => {
+    onPoolUpdatedRef.current = onPoolUpdated;
+  }, [onPoolUpdated]);
+
+  const applySnapshot = useCallback((snap: ModelProvidersSnapshot) => {
+    setPool(snap);
+    setFailoverEnabled(Boolean(snap?.routing?.failover_enabled));
+    setRoleModels({ ...(snap?.routing?.role_models || {}) });
+    setSelectedModels((prev) => ({
+      codex:
+        snap?.routing?.default_provider === 'codex' && snap?.routing?.default_model
+          ? snap.routing.default_model
+          : snap?.providers?.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
+      gemini:
+        snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
+          ? snap.routing.default_model
+          : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
+    }));
+    onPoolUpdatedRef.current?.(snap);
+  }, []);
 
   const inFlightRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);

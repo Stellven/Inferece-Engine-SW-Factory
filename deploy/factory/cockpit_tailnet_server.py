@@ -37,7 +37,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from jiuwenswarm.factory.agent_runtime import read_api_key
-from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
+from jiuwenswarm.factory.cockpit_adapters import (
+    LabBridgeAdapter,
+    RsiBridgeAdapter,
+    read_deployment_provenance,
+)
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FactoryCockpitService, attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
@@ -159,6 +163,8 @@ def create_cockpit_app(
     release_gate: bool = False,
     session_operator: bool = False,
     remote_cockpit_proxy: bool = False,
+    host: str | None = None,
+    port: int | None = None,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
@@ -252,8 +258,13 @@ def create_cockpit_app(
             return await call_next(request)
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
-    if extra_roots:
-        os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
+    repo_root = Path(__file__).resolve().parents[2]
+    deployment_context = {
+        'repo_root': repo_root,
+        'host': host,
+        'port': port,
+        'read_only': read_only,
+    }
 
     if not thin_remote_proxy:
         # Pure service instances read configured FACTORY_*_ROOT directories without invoking
@@ -284,6 +295,8 @@ def create_cockpit_app(
             lab_adapter=lab_adapter,
             rsi_adapter=rsi_adapter,
             wave_executor=wave_executor,
+            extra_store_dirs=extra_roots or None,
+            deployment_context=deployment_context,
         )
         if release_gate:
             from jiuwenswarm.factory.release_gate.http import attach_release
@@ -302,6 +315,12 @@ def create_cockpit_app(
             'remote_cockpit_proxy': thin_remote_proxy,
             'dist_available': index_html.is_file(),
             'studio_socket_available': bool(resolved_socket and resolved_socket.exists()),
+            'deployment': read_deployment_provenance(
+                repo_root,
+                host=host,
+                port=port,
+                read_only=read_only,
+            ),
         }
 
     if not thin_remote_proxy:
@@ -479,6 +498,8 @@ def main() -> None:
         extra_stores=extra_store_list,
         read_only=not args.allow_writes,
         release_gate=args.release_gate,
+        host=args.host,
+        port=args.port,
     )
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)
 

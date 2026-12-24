@@ -40,6 +40,7 @@ from jiuwenswarm.factory.cockpit_adapters import (
     RsiBridgeAdapter,
     RSI_READ_HOP_HEADER,
     RSI_STATUS_PATH,
+    SAFE_REF_ID,
     public_cockpit_value,
 )
 from jiuwenswarm.factory.cockpit_slots import (
@@ -105,13 +106,20 @@ class FactoryCockpitService:
         slot_registry: SlotRegistry | None = None,
         wave_executor: Any = None,
         model_pool: Any = None,
+        extra_store_dirs: list[str | Path] | None = None,
+        deployment_context: dict[str, Any] | None = None,
     ):
+        merged_extra_dirs: list[str | Path] = []
+        if wave_executor is not None:
+            merged_extra_dirs.append(wave_executor.root)
+        if extra_store_dirs:
+            merged_extra_dirs.extend(extra_store_dirs)
         self.factory_adapter = FactoryLoopAdapter(
             intent_service=intent_service,
             planner_service=planner_service,
             scheduler_service=scheduler_service,
             factory_service=factory_service,
-            extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
+            extra_store_dirs=merged_extra_dirs or None,
         )
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
         self.slot_registry = slot_registry or default_slot_registry()
@@ -124,6 +132,7 @@ class FactoryCockpitService:
             rsi_adapter=self.rsi_adapter,
             slot_registry=self.slot_registry,
             continuous_controller=self.continuous_controller,
+            deployment_context=deployment_context,
         )
         self._model_pool = model_pool
 
@@ -297,9 +306,37 @@ class FactoryCockpitService:
             raise HTTPException(404, f'No cross-loop lineage found for {ref_id}')
         return chain
 
-    def lab_requests(self) -> dict[str, Any]:
+    def lab_requests(
+        self,
+        *,
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        for name, value in (('campaign_id', campaign_id), ('wave_id', wave_id), ('target_profile', target_profile)):
+            if value is not None:
+                cleaned = value.strip()
+                if cleaned and (not SAFE_REF_ID.fullmatch(cleaned) or '..' in cleaned):
+                    raise HTTPException(400, f'Invalid {name}')
+        scope_kwargs = {
+            k: v
+            for k, v in (
+                ('campaign_id', campaign_id),
+                ('wave_id', wave_id),
+                ('target_profile', target_profile),
+                ('scope', scope),
+            )
+            if v is not None
+        }
         factory_data = self.factory_adapter.collect()
-        lab_data = self.lab_adapter.collect(stored_lab_requests=factory_data.get('stored_lab_requests'))
+        try:
+            lab_data = self.lab_adapter.collect(
+                stored_lab_requests=factory_data.get('stored_lab_requests'),
+                **scope_kwargs,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
         return public_cockpit_value(lab_data, extra_secrets=self._secrets())
 
     def lab_request_detail(self, req_id: str) -> dict[str, Any]:
@@ -435,6 +472,14 @@ class FactoryCockpitService:
         except (OSError, ValueError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else 'Fresh Bluezone prerequisites are unavailable'
             raise HTTPException(400, public_cockpit_value(detail, extra_secrets=self._secrets())) from None
+
+    def stop_continuous_run(self, campaign_id: str) -> dict[str, Any]:
+        try:
+            res = self.continuous_controller.stop_now(campaign_id)
+            return self._public_continuous_payload(res)
+        except KeyError as exc:
+            detail = str(exc.args[0]) if exc.args else str(exc)
+            raise HTTPException(404, detail) from None
 
     def stop_continuous_run_after_current(self, campaign_id: str) -> dict[str, Any]:
         try:
@@ -658,6 +703,8 @@ def attach_cockpit_routes(
     rsi_adapter: RsiBridgeAdapter | None = None,
     slot_registry: SlotRegistry | None = None,
     wave_executor: Any = None,
+    extra_store_dirs: list[str | Path] | None = None,
+    deployment_context: dict[str, Any] | None = None,
 ) -> FactoryCockpitService:
     """Mount the 3-Loop Cockpit BFF routes under ``/api/factory/cockpit``."""
     resolved_service = service or FactoryCockpitService(
@@ -669,11 +716,13 @@ def attach_cockpit_routes(
         rsi_adapter=rsi_adapter,
         slot_registry=slot_registry,
         wave_executor=wave_executor,
+        extra_store_dirs=extra_store_dirs,
+        deployment_context=deployment_context,
     )
 
-    async def call(fn, *args):
+    async def call(fn, *args, **kwargs):
         try:
-            return await asyncio.to_thread(fn, *args)
+            return await asyncio.to_thread(fn, *args, **kwargs)
         except HTTPException:
             raise
         except SlotNotReadyError:
@@ -691,8 +740,19 @@ def attach_cockpit_routes(
         return await call(resolved_service.lineage, ref_id)
 
     @app.get(PREFIX + '/lab/requests')
-    async def cockpit_lab_requests():
-        return await call(resolved_service.lab_requests)
+    async def cockpit_lab_requests(
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+        scope: str | None = None,
+    ):
+        return await call(
+            resolved_service.lab_requests,
+            campaign_id=campaign_id,
+            wave_id=wave_id,
+            target_profile=target_profile,
+            scope=scope,
+        )
 
     @app.get(PREFIX + '/lab/requests/{req_id}')
     async def cockpit_lab_request_detail(req_id: str):
@@ -779,6 +839,11 @@ def attach_cockpit_routes(
             if header_user:
                 payload = dict(payload, submitted_by=header_user)
         return await call(resolved_service.start_fresh_bluezone, payload)
+
+    @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop')
+    async def cockpit_continuous_runs_stop_now(campaign_id: str, request: Request):
+        check_origin(request)
+        return await call(resolved_service.stop_continuous_run, campaign_id)
 
     @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
     async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):

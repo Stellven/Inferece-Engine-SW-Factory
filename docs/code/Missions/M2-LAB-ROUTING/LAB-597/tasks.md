@@ -47,7 +47,10 @@ only the external sandbox executable.
 - `test_real_backend_slow_build_deadline` checks completion and expiry, the
   worker and descendant PIDs, mailbox failure, the queue and both GPU locks.
 - `test_deadline_stops_real_worker_and_blocked_sandbox` exercises escalation
-  against a TERM-resistant child.
+  against a TERM-resistant child and checks the authenticated HTTP failure.
+- `test_profile_deadline_keeps_published_report_for_collection` checks that
+  optional profiling cannot overrun the remaining budget or discard a
+  published receipt. A retry recovers the same request and report digest.
 - `test_interrupted_reservation_rejects_keyless_writer_after_restart` and
   `test_keyless_and_candidate_writers_cannot_race_package_install` verify 409
   on conflicts, identical retries and both writer orders.

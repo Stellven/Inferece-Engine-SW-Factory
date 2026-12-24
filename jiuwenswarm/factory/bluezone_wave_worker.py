@@ -289,6 +289,13 @@ def _measure(directory, inputs, gpus, deliveries, handoff, release, fresh, seed)
     return handoff, board
 
 
+def _profile(directory, inputs, gpus, deliveries, handoff, ranked):
+    from .gui_kernel_profile import finalists
+
+    contenders = restore_contenders(directory, deliveries, handoff)
+    return finalists(directory, inputs, gpus, contenders, ranked, handoff['profiling'])
+
+
 def _main(argv):
     """Private child of dispatch. All host inputs arrive on inherited descriptors."""
     from contextlib import ExitStack
@@ -330,8 +337,13 @@ def _main(argv):
             os.environ['FACTORY_LAB_BLUEZONE_LEASE_FD'] = str(fd)
             stack.enter_context(share_gpu_locks([gpu]))
         try:
-            handoff, board = _measure(**job)
-            reply = dict(handoff=handoff, board=board)
+            if 'ranked' in job:
+                profiles = _profile(job['directory'], job['inputs'], job['gpus'], job['deliveries'],
+                                    job['handoff'], job['ranked'])
+                reply = dict(profiles=profiles)
+            else:
+                handoff, board = _measure(**job)
+                reply = dict(handoff=handoff, board=board)
         except GateError as exc:
             reply = dict(gate=[exc.state, exc.reason])
         except Exception as exc:

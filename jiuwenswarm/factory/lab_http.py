@@ -465,7 +465,7 @@ def _error_message(body):
 class RemoteMailbox:
     """``Mailbox`` methods over HTTP. Downloads are cached and checked against their digest."""
 
-    def __init__(self, url, token=None, cache=None, timeout_s=120.0, retries=5):
+    def __init__(self, url, token=None, cache=None, timeout_s=120.0, retries=5, *, remaining=None):
         parsed = urllib.parse.urlsplit(url.rstrip('/'))
         if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
             raise ValueError('The lab mailbox address must be http(s)://host:port')
@@ -478,13 +478,17 @@ class RemoteMailbox:
         self.cache = Path(cache or os.environ.get('FACTORY_LAB_CACHE')
                           or Path(tempfile.gettempdir()) / 'factory-lab-cache').expanduser()
         self.timeout_s, self.retries = timeout_s, retries
+        self.remaining = remaining
         self.root = self.url  # where the mailbox is, for messages and logs
         self._verified = set()
 
     # plumbing
+    def _budget(self, limit):
+        return min(limit, self.remaining()) if self.remaining else limit
+
     def _connection(self):
         kind = http.client.HTTPSConnection if self.scheme == 'https' else http.client.HTTPConnection
-        return kind(self.host, self.port, timeout=self.timeout_s)
+        return kind(self.host, self.port, timeout=self._budget(self.timeout_s))
 
     def _headers(self, extra=None):
         return {'Authorization': f'Bearer {self.token}', **(extra or {})}
@@ -502,13 +506,13 @@ class RemoteMailbox:
                     return json.loads(body) if body else None
                 error = RemoteError(f'{method} {path}: {response.status} {_error_message(body)}', status=response.status)
                 if method != 'POST' and error.retryable and attempt + 1 < self.retries:
-                    time.sleep(min(30, 2 ** attempt))
+                    time.sleep(self._budget(min(30, 2 ** attempt)))
                     continue
                 raise error
             except (OSError, http.client.HTTPException) as exc:
                 if attempt + 1 >= self.retries or method == 'POST':
                     raise RemoteError(f'{method} {path}: {type(exc).__name__}: {exc}') from exc
-                time.sleep(min(30, 2 ** attempt))
+                time.sleep(self._budget(min(30, 2 ** attempt)))
             finally:
                 connection.close()
         raise RemoteError(f'{method} {path}: no response')
@@ -769,7 +773,7 @@ class RemoteMailbox:
                     if isinstance(exc, RemoteError):
                         raise
                     raise RemoteError(f'upload {name}: {exc}') from exc
-                time.sleep(min(30, 2 ** failures))
+                time.sleep(self._budget(min(30, 2 ** failures)))
 
     def _download(self, kind, request_id, reference, store, progress=None):
         sha, size = reference['sha256'], reference['size']
@@ -836,7 +840,7 @@ class RemoteMailbox:
                     if isinstance(exc, RemoteError):
                         raise
                     raise RemoteError(f'download {name}: {exc}') from exc
-                time.sleep(min(30, 2 ** failures))
+                time.sleep(self._budget(min(30, 2 ** failures)))
 
     def file_path(self, request_id, reference, progress=None):
         """Download an attachment into the local blob cache (resuming, verified) and return its path."""

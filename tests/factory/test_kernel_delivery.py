@@ -23,6 +23,7 @@ from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, export_seal
 from test_bluezone_wave_dispatch import (  # noqa: F401
     isolate_wave_notifications, lock_dir, mismatch_tier, wave as dispatch_inputs,
 )
+from test_lab_http import FACTORY, LAB, server  # noqa: F401
 from test_lab_device_dispatch import PC, cluster, package as device_package, rid  # noqa: F401
 
 GPU = 'GPU-8541770f-4028-4dfb-ae75-2bfa8452646f'
@@ -303,7 +304,7 @@ def test_real_backend_slow_build_deadline(dispatch_inputs, lock_dir, monkeypatch
 
 
 @pytest.mark.parametrize('dispatch_inputs', ['subprocess'], indirect=True)
-def test_deadline_stops_real_worker_and_blocked_sandbox(dispatch_inputs, tmp_path, monkeypatch):
+def test_deadline_stops_real_worker_and_blocked_sandbox(dispatch_inputs, tmp_path, monkeypatch, server):
     import os
     from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch, gui_wave_isolation
     from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
@@ -311,6 +312,10 @@ def test_deadline_stops_real_worker_and_blocked_sandbox(dispatch_inputs, tmp_pat
 
     args, _ = dispatch_inputs
     root, _, gpus, _, _ = args
+    url, served = server
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', url)
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', FACTORY)
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_AGENT_TOKEN', LAB)
     # Keep the production Python module, runner and sandbox launch. Only the
     # external sandbox executable is replaced with a TERM-resistant sleeper.
     executable = tmp_path / 'bwrap'
@@ -327,10 +332,48 @@ exec sleep 30
         dispatch.dispatch_wave(*args)
     worker, sandbox = map(int, (root / 'sandbox.pids').read_text().split())
     assert_processes_gone(worker, sandbox)
+    box = Mailbox(served)
+    request, = box.requests()
+    assert box.thread(request)['state'] == 'failed'
+    assert 'timed out' in box.latest(request, 'failed')['body']['reason']
     assert not (root / dispatch.REPORT).exists()
     assert not default_dispatcher().status()['active_leases']
     with gui_wave_isolation.gpu_locks(gpus):
         pass
+
+
+@pytest.mark.parametrize('dispatch_inputs', ['subprocess'], indirect=True)
+def test_profile_deadline_keeps_published_report_for_collection(dispatch_inputs, monkeypatch):
+    import sys
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch, gui_wave_isolation, kernel_profile
+    from test_bluezone_wave_dispatch import _profile_tool
+    from jiuwenswarm.factory.lab_dispatcher import _job_id, default_dispatcher
+
+    args, _ = dispatch_inputs
+    root, inputs, _, _, handoff = args
+    handoff['profiling'] = kernel_profile.policy(dict(profile_tier='tier3a'))
+    inputs['model_meta'] = dict(model_id='offline')
+    script = (f'import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); '
+              'from test_bluezone_wave_dispatch import _fixture_child; _fixture_child(0)')
+    monkeypatch.setattr(dispatch, '_WORKER', (sys.executable, '-c', script))
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '4')
+    monkeypatch.setenv('PROFILE_FIXTURE', str(root / 'profiler-started'))
+    monkeypatch.setattr(gui_wave_isolation, 'lab_python', _profile_tool)
+    dispatcher = default_dispatcher()
+    with pytest.raises(TimeoutError, match='Bluezone.*timed out'):
+        dispatch.dispatch_wave(*args)
+    job = dispatcher.get_job(_job_id(dispatch.wave_task_id(root, None)))
+    assert job.state == 'failed' and job.bluezone_collection_pending
+    assert (root / 'profiler-started').exists()
+    assert not (root / 'profiler-finished').exists()
+    assert not dispatcher.status()['active_leases']
+    # Resume only collection. The existing build directory cannot be rebuilt.
+    monkeypatch.delenv('PROFILE_FIXTURE')
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '30')
+    receipt = dispatch.dispatch_wave(*args)[-1]
+    assert receipt['request_id'] == job.receipt['request_id']
+    assert receipt['report_sha256'] == job.receipt['report_sha256']
+    assert not dispatcher.status()['active_leases']
 
 
 def _source_candidate(n):

@@ -66,14 +66,16 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model, requ
                    pipeline=[], profile_sha256=sha256_file(inputs['profile']))
     from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch, bluezone_wave_worker as worker
 
-    def in_process(job):
+    def in_process(job, *, profile=None):
+        if profile is not None:
+            return worker._profile(job.directory, job.inputs, job.gpus, job.deliveries, *profile)
         return worker._measure(job.directory, job.inputs, job.gpus, job.deliveries, deepcopy(job.handoff),
                                job.release, job.fresh, job.seed)
 
     # The process tests below use a fresh interpreter. Other tests instrument
     # individual build and measurement calls in this interpreter.
     if getattr(request, 'param', None) != 'subprocess':
-        monkeypatch.setattr(dispatch, '_run_measurement', in_process)
+        monkeypatch.setattr(dispatch, '_run_native', in_process)
     calls = _install_devices(monkeypatch, inputs, gpus, handoff, lock_dir, mismatch_tier, source, bundle)
     return (directory, inputs, gpus, [delivery], handoff), calls
 
@@ -154,6 +156,15 @@ def test_dispatch_retries_only_the_busy_pair_and_restores_lab_stage(wave, monkey
     assert status['queue_depth'] == 0 and not status['active_leases']
 
 
+def _profile_tool(*args, **kwargs):
+    import os
+    if marker := os.environ.get('PROFILE_FIXTURE'):
+        Path(marker).touch()
+        time.sleep(6)
+        Path(marker).with_name('profiler-finished').touch()
+    raise RuntimeError('Offline profiler unavailable')
+
+
 def _fixture_child(delay):
     """Run the actual native worker and its build threads, with only the GPU tools replaced."""
     import os
@@ -186,6 +197,7 @@ def _fixture_child(delay):
         patch.setattr(gui_wave_executor, 'lab_python', delayed)
         return worker(**params)
 
+    gui_wave_isolation.lab_python = _profile_tool
     bluezone_wave_worker._measure = launch
     bluezone_wave_worker._main(sys.argv[1:])
 

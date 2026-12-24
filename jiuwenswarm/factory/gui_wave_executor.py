@@ -61,6 +61,208 @@ def _configured_path(name, default):
     return Path(os.environ.get(name) or default).expanduser().resolve()
 
 
+_PROFILE_SLUG_RE = re.compile(r'[^a-z0-9._-]+')
+
+
+def _normalize_profile_token(value: str | None) -> str:
+    raw = str(value or '').strip().lower()
+    if raw.startswith('model/'):
+        raw = raw[len('model/'):]
+    return _PROFILE_SLUG_RE.sub('-', raw).strip('.-_')
+
+
+def _is_granite_identity(*values: str | None) -> bool:
+    for val in values:
+        low = str(val or '').strip().lower()
+        if low and 'granite' in low:
+            return True
+    return False
+
+
+def _profile_payload_identity(data: dict) -> tuple[set[str], bool]:
+    """Return ``(normalized_identity_tokens, has_granite_or_ssm_marker)`` from an op profile JSON."""
+    tokens: set[str] = set()
+    granite_marker = False
+    for key in ('model_id', 'model', 'model_name', 'architecture', 'arch'):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_profile_token(val)
+            if norm:
+                tokens.add(norm)
+            if _is_granite_identity(val):
+                granite_marker = True
+    for key in ('command', 'model_path', 'checkpoint', 'notes'):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            low = val.lower()
+            if 'granite' in low:
+                granite_marker = True
+                tokens.add('granite')
+            for fam in ('lfm2.5', 'lfm2', 'qwen2.5', 'qwen2', 'qwen3', 'mimo', 'llama', 'deepseek'):
+                if fam in low:
+                    tokens.add(fam)
+    top_ops = data.get('top_ops')
+    if isinstance(top_ops, list):
+        for row in top_ops:
+            if isinstance(row, dict):
+                op = str(row.get('op') or '').upper()
+                if 'SSM_SCAN' in op or 'MAMBA' in op:
+                    granite_marker = True
+                    break
+    return tokens, granite_marker
+
+
+def _profile_matches_model(
+    path: Path,
+    *,
+    model_id: str,
+    arch: str,
+    quant: str,
+    allow_unlabelled_granite_default: bool,
+) -> tuple[bool, str | None]:
+    """Check whether ``path`` matches the requested model/architecture (never cross-feed another model)."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False, f'CUDA op profile {path.name} is unreadable or invalid JSON; op profile omitted.'
+    if not isinstance(data, dict):
+        return False, f'CUDA op profile {path.name} is not a JSON object; op profile omitted.'
+
+    req_slug = _normalize_profile_token(model_id)
+    req_arch = _normalize_profile_token(arch)
+    req_quant = _normalize_profile_token(quant)
+    req_is_granite = _is_granite_identity(model_id, arch)
+    tokens, has_ssm_or_granite = _profile_payload_identity(data)
+
+    # Check quant mismatch only when profile explicitly declares a quant.
+    prof_quant = _normalize_profile_token(data.get('quant'))
+    if prof_quant and req_quant and prof_quant != req_quant and prof_quant.replace('_', '-') != req_quant.replace('_', '-'):
+        return False, (
+            f'Staged CUDA op profile {path.name} is for quant {data.get("quant")!r}, '
+            f'not {quant!r}; op profile omitted.'
+        )
+
+    if tokens or has_ssm_or_granite:
+        if req_is_granite:
+            if has_ssm_or_granite or any('granite' in tok for tok in tokens) or (req_slug and req_slug in tokens):
+                return True, None
+            return False, (
+                f'Staged CUDA op profile {path.name} belongs to another model ({sorted(tokens)}); '
+                'op profile omitted.'
+            )
+        if has_ssm_or_granite and 'ssm' not in req_arch and 'mamba' not in req_arch:
+            return False, (
+                f'Skipped mismatched Granite/SSM CUDA op profile {path.name} for {model_id or arch or "selected model"}; '
+                'no model-matched op profile staged.'
+            )
+        if req_slug and any(req_slug in tok or tok in req_slug for tok in tokens):
+            return True, None
+        if req_arch and any(req_arch == tok for tok in tokens):
+            return True, None
+        return False, (
+            f'Skipped mismatched CUDA op profile {path.name} for {model_id or arch or "selected model"}; '
+            'no model-matched op profile staged.'
+        )
+
+    # Unlabelled legacy op_profile_sm89.json: only safe for Granite or unspecified legacy calls.
+    if allow_unlabelled_granite_default or req_is_granite:
+        return True, None
+    return False, (
+        f'No model-matched CUDA op profile staged for {model_id or arch or "selected model"} '
+        f'(unlabelled legacy {path.name} omitted to avoid cross-architecture pollution).'
+    )
+
+
+def _resolve_op_profile(
+    root: Path,
+    *,
+    model_meta: dict | None = None,
+    spec: dict | None = None,
+    release: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Resolve a model/quant-scoped CUDA op profile or omit it with a neutral diagnostic (#587)."""
+    spec = spec or {}
+    meta = model_meta if isinstance(model_meta, dict) else {}
+    model_id = str(meta.get('model_id') or spec.get('model_id') or '').strip()
+    arch = str(meta.get('architecture') or meta.get('arch') or '').strip()
+    quant = str(spec.get('weight_quant') or meta.get('quant') or '').strip()
+    if quant.lower() in {'auto', 'unspecified'}:
+        quant = ''
+    target = str(spec.get('target_profile') or BLUEZONE).strip() or BLUEZONE
+
+    if release:
+        p = _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json')
+        return (p if p.is_file() else None), None
+
+    env_raw = (os.environ.get('FACTORY_BLUEZONE_OP_PROFILE') or '').strip()
+    env_path = Path(env_raw).expanduser().resolve() if env_raw else None
+
+    search_dirs: list[Path] = []
+    if env_path is not None and env_path.is_dir():
+        search_dirs.append(env_path)
+    search_dirs.append(Path(root).resolve())
+
+    slug = _normalize_profile_token(model_id)
+    q_slug = _normalize_profile_token(quant)
+    q_variants = list(dict.fromkeys(v for v in (q_slug, q_slug.replace('-', '_'), q_slug.replace('_', '-')) if v))
+
+    # 1. Model(+quant)-scoped files take highest precedence.
+    if slug:
+        scoped_names: list[str] = []
+        for qv in q_variants:
+            scoped_names.extend((
+                f'op_profile_sm89.{slug}.{qv}.json',
+                f'op_profile_{slug}_{qv}_sm89.json',
+                f'op_profiles/{slug}/{qv}.json',
+            ))
+        scoped_names.extend((
+            f'op_profile_sm89.{slug}.json',
+            f'op_profile_{slug}_sm89.json',
+            f'op_profiles/{slug}.json',
+        ))
+        for base_dir in search_dirs:
+            for rel in scoped_names:
+                cand = (base_dir / rel).resolve()
+                if cand.is_file():
+                    ok, diag = _profile_matches_model(
+                        cand, model_id=model_id, arch=arch, quant=quant,
+                        allow_unlabelled_granite_default=True,
+                    )
+                    if ok:
+                        return cand, None
+                    return None, diag
+
+    # 2. Explicit env file or legacy root/op_profile_sm89.json — only if compatible with requested model.
+    legacy_candidates: list[Path] = []
+    if env_path is not None and env_path.is_file():
+        legacy_candidates.append(env_path)
+    default_legacy = (Path(root) / 'op_profile_sm89.json').resolve()
+    if default_legacy.is_file() and default_legacy not in legacy_candidates:
+        legacy_candidates.append(default_legacy)
+
+    allow_unlabelled = not slug and not arch
+    last_diag: str | None = None
+    for cand in legacy_candidates:
+        ok, diag = _profile_matches_model(
+            cand,
+            model_id=model_id,
+            arch=arch,
+            quant=quant,
+            allow_unlabelled_granite_default=allow_unlabelled,
+        )
+        if ok:
+            return cand, None
+        if diag:
+            last_diag = diag
+
+    label = model_id or arch or 'selected model'
+    q_suffix = f' ({quant})' if quant else ''
+    return None, last_diag or (
+        f'No model-matched CUDA op profile staged for {label}{q_suffix} on {target}; '
+        'op profile omitted — inspect the staged model architecture directly.'
+    )
+
+
 def _gpu_ids():
     result = subprocess.run(
         ['nvidia-smi', '--query-gpu=index,name,compute_cap,uuid', '--format=csv,noheader'],
@@ -100,16 +302,25 @@ def _inputs(root, *, release=False, spec=None):
         if isinstance(resolved_model_meta, dict) and resolved_model_meta.get('model_id'):
             resolved_model_meta['model_id'], _ = model_catalog._canonical_model_key(resolved_model_meta, '')
 
+    profile_path, profile_diagnostic = _resolve_op_profile(
+        Path(root),
+        model_meta=resolved_model_meta,
+        spec=spec,
+        release=release,
+    )
     paths = {
-        'profile': _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json'),
+        'profile': profile_path,
         'stock': _configured_path('FACTORY_BLUEZONE_STOCK_BINARY',
                                   root.parent / 'run4-granite-production/build-cuda-sm89/bin/llama-server'),
         'model': model_path,
         'cuda': _configured_path('FACTORY_BLUEZONE_CUDA_ROOT', Path.home() / 'cuda-13.2'),
     }
+    if profile_diagnostic:
+        paths['profile_diagnostic'] = profile_diagnostic
     if resolved_model_meta is not None:
         paths['model_meta'] = resolved_model_meta
-    missing = [name for name in ('profile', 'model', 'stock') if not paths[name].is_file()]
+    required_files = ('profile', 'model', 'stock') if release else ('model', 'stock')
+    missing = [name for name in required_files if not (paths[name] and paths[name].is_file())]
     if not (paths['cuda'] / 'bin/nvcc').is_file():
         missing.append('CUDA toolkit')
     if missing:
@@ -1666,6 +1877,7 @@ def _build_objective(
     managed: bool = False,
     measured: bool = False,
     feedback: dict | None = None,
+    has_cuda_profile: bool = True,
 ) -> str:
     """Build a target- and model-agnostic wave objective without hardcoded hardware or KV pins."""
     spec = spec if isinstance(spec, dict) else {}
@@ -1702,7 +1914,8 @@ def _build_objective(
     parts.append('Produce distinct, guarded inference-engine source changes with exact greedy parity.')
     if source_basis:
         parts.append(source_basis)
-    parts.append('Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource.')
+    if has_cuda_profile:
+        parts.append('Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource.')
     if timing_context:
         parts.append(timing_context)
     if capsule_advice:
@@ -1715,7 +1928,7 @@ def _build_objective(
         parts.append(f'Requested C/D/R dimensions: {shape}.')
 
     objective = f"{prompt}\n\n{' '.join(parts)}" if prompt else ' '.join(parts)
-    if managed:
+    if managed and has_cuda_profile:
         objective += (
             ' In inspect_engine, read the wave-kernel-profile artifact linked by gui-cuda-op-profile. '
             'Cite both IDs when using the cuda-op-profile document as engine_map evidence.'
@@ -1839,14 +2052,20 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         pass  # The dispatcher waits for the complete pair after source custody.
     if os.environ.get('FACTORY_GPU_LOCK_DIR'):
         bluezone_wave_dispatch.preflight(directory, gpus)
+    profile_diagnostic = inputs.get('profile_diagnostic') if isinstance(inputs, dict) else None
     if measured:
         revision = fresh.identity['seed']['commit']
     else:
-        profile_bytes = inputs['profile'].read_bytes()
-        profile = json.loads(profile_bytes)
-        if not isinstance(profile, dict):
-            raise ValueError('Bluezone CUDA profile must be a JSON object')
-        timings(profile)
+        profile_path = inputs.get('profile')
+        if profile_path is not None:
+            profile_bytes = profile_path.read_bytes()
+            profile = json.loads(profile_bytes)
+            if not isinstance(profile, dict):
+                raise ValueError('Bluezone CUDA profile must be a JSON object')
+            timings(profile)
+        else:
+            profile = None
+            profile_bytes = None
         on_stage('source')
         revision = _source_revision(spec, directory)
         on_stage('setup')
@@ -1915,6 +2134,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             shutil.copytree(source_ontology, ontology, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
             shutil.copyfile(target_spec, retained_target)
     profile_doc = directory / 'op-profile-sm89.md'
+    has_cuda_profile = bool(measured or profile is not None)
     if measured:
         on_stage('lab')
         agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit,
@@ -1923,12 +2143,14 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         profile_bytes = (json.dumps(agent_profile, indent=2, allow_nan=False) + '\n').encode()
         profile_doc.write_bytes(b'# Paired Bluezone decode profile\n\n' + profile_bytes)
         profile_bytes = profile_doc.read_bytes()
-    else:
+    elif profile is not None:
         agent_profile = {key: value for key, value in profile.items() if key != 'command'}
         profile_doc.write_text('# CUDA operation profile\n\n' + json.dumps(agent_profile, indent=2) + '\n',
                                encoding='utf-8')
         if managed:
             profile_bytes = profile_doc.read_bytes()
+    else:
+        agent_profile = None
     provenance = []
     batch_failures = []
     unsettled = None
@@ -1965,7 +2187,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured or resident else CAPSULES)
     timing_context = (
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
-        else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
+        else (
+            'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
+            if profile is not None
+            else (profile_diagnostic or 'No pre-captured CUDA op profile staged for this model.')
+        )
     )
     model_display = _objective_model_display(spec, inputs, target_document)
     objective = _build_objective(
@@ -1979,10 +2205,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         managed=managed,
         measured=measured,
         feedback=feedback,
+        has_cuda_profile=has_cuda_profile,
     )
     if managed:
         request_sha = hashlib.sha256(encoded(dict(
-            request=spec, profile_sha256=hashlib.sha256(profile_bytes).hexdigest(), enrollment=enrollment,
+            request=spec,
+            profile_sha256=hashlib.sha256(profile_bytes).hexdigest() if profile_bytes is not None else None,
+            enrollment=enrollment,
         )).encode()).hexdigest()
     ready = deque()
     batch_index = 0
@@ -2027,9 +2256,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 }
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
+                intent_docs = (
+                    [{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}]
+                    if has_cuda_profile else []
+                )
                 status = await intent_compiler.compile_intent(
                     grounding, intent_dir, target=target_id, ontology_dir=ontology,
-                    docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
+                    docs=intent_docs,
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
                     parent_tree=parent.get('head_tree'),
@@ -2169,8 +2402,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
-            _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
+            if has_cuda_profile:
+                _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
             wave_context = {}
+            if profile_diagnostic and not has_cuda_profile:
+                wave_context['op_profile_diagnostic'] = profile_diagnostic
             if model_fully_resident is not None:
                 wave_context['model_fully_resident'] = model_fully_resident
             if parent_tok_s is not None:

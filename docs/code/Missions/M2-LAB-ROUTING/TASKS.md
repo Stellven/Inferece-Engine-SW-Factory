@@ -9,6 +9,7 @@
 | [LAB-379](LAB-379/TASK.md) | [#379](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/379) · shared queue, device leases, failover and Cockpit visibility | LAB-IF-304 r1, Factory priority dispatcher, GPU locks and command workers | [LAB-IF-379 r2](LAB-379/TASK.md#lab-if-379-r2) · [plan](LAB-379/plan.md) · [evidence](LAB-379/tasks.md) |
 | [LAB-420](LAB-420/TASK.md) | [#420](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/420) · Cockpit wave build and measurement | LAB-IF-379 r2, Scheduler source custody and the Lab mailbox | LAB-IF-420 r1 · [plan](LAB-420/plan.md) · [evidence](LAB-420/tasks.md) |
 | [LAB-488](LAB-488/TASK.md) | [#488](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/488) · managed wave completion and GPU contention | Scheduler source custody, campaign history and provisioned UUID locks | [LAB-IF-488 r1](LAB-488/TASK.md#lab-if-488-r1) · [plan](LAB-488/plan.md) · [evidence](LAB-488/tasks.md) |
+| [LAB-597](LAB-597/TASK.md) | [#597](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/597) · candidate admission and Lab process ownership | [LAB-379](LAB-379/TASK.md), [LAB-420](LAB-420/TASK.md), [LAB-488](LAB-488/TASK.md) | [LAB-IF-597 r1](LAB-597/TASK.md#lab-if-597-r1) · [plan](LAB-597/plan.md) · [evidence](LAB-597/tasks.md) |
 
 LAB-379 extends the [Factory dispatcher from #403](https://github.com/Stellven/Inferece-Engine-SW-Factory/pull/403)
 with Manager scheduling. Issue #379 scope items 1–4 map to

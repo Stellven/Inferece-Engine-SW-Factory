@@ -89,15 +89,15 @@ export function CockpitShell({
   const [modelPool, setModelPool] = useState<ModelProvidersSnapshot | null>(null);
 
   useEffect(() => {
-    let active = true;
+    const ctrl = new AbortController();
     void cockpitApi
-      .getModelProviders()
+      .getModelProviders(ctrl.signal)
       .then((snap) => {
-        if (active) setModelPool(snap);
+        if (!ctrl.signal.aborted) setModelPool(snap);
       })
       .catch(() => {});
     return () => {
-      active = false;
+      ctrl.abort();
     };
   }, []);
 
@@ -1009,6 +1009,11 @@ export function CockpitShell({
               <CockpitErrorBoundary scope="Optimize My Model" resetKeys={[tab]} onNavigateHome={() => navigate('overview')}>
                 <OptimizeMyModelView
                   embedded
+                  snapshot={snapshot}
+                  loading={loading}
+                  snapshotError={error}
+                  refresh={refresh}
+                  modelPool={modelPool}
                   onOpenDevCockpit={() => navigate('overview')}
                 />
               </CockpitErrorBoundary>

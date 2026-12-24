@@ -12,8 +12,12 @@ import {
   HARDWARE_MODEL_PROFILES,
   buildContinuousRunSchedule,
   describeWaveErrorRemediation,
+  detectIntakePromptConflicts,
   formatHumanCampaignLabel,
+  formatRunLaunchError,
+  isHardwareProfileId,
   matchesBenchmarkScope,
+  resolveIntakeLaunchOverrides,
   sortModelsForTargetProfile,
   type HardwareProfileId,
 } from './cockpitModel';
@@ -68,6 +72,7 @@ export function CdrWaveIntakeCard({
 }: CdrWaveIntakeCardProps) {
   const initialPreset = PROMPT_PRESETS[defaultProfile] ?? PROMPT_PRESETS['bluezone-sm89'];
   const [prompt, setPrompt] = useState(initialPreset.prompt);
+  const [promptManuallyEdited, setPromptManuallyEdited] = useState<boolean>(false);
   const [targetProfile, setTargetProfile] = useState<HardwareProfileId>(defaultProfile);
   const [dimensionShape, setDimensionShape] = useState(initialPreset.shape);
   const [selectedParentWinner, setParentWinner] = useState(initialParentWinner);
@@ -84,6 +89,10 @@ export function CdrWaveIntakeCard({
   const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [selectedPackId, setSelectedPackId] = useState<string>('');
+  const [modelManuallySelected, setModelManuallySelected] = useState<boolean>(false);
+  const [packManuallySelected, setPackManuallySelected] = useState<boolean>(false);
+  const [followPromptAuto, setFollowPromptAuto] = useState<boolean>(false);
+  const [acknowledgedConflictKey, setAcknowledgedConflictKey] = useState<string | null>(null);
   const [showRegisterModel, setShowRegisterModel] = useState<boolean>(false);
   const [regSourceMode, setRegSourceMode] = useState<'gguf' | 'hf'>('gguf');
   const [regLocalPath, setRegLocalPath] = useState<string>('');
@@ -97,9 +106,13 @@ export function CdrWaveIntakeCard({
   const managedBluezone = continuousMode && targetProfile === 'bluezone-sm89' && weightQuant === 'auto' && kvCache === 'auto';
   const resident = managedBluezone && reuseWeights;
   const [finalists, setFinalists] = useState<1 | 3>(1);
-  const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
-    ? { profile_tier: profileTier, finalists }
-    : undefined;
+  const profiling = useMemo(
+    () =>
+      targetProfile === 'bluezone-sm89' && profileTier !== 'off'
+        ? { profile_tier: profileTier, finalists }
+        : undefined,
+    [finalists, profileTier, targetProfile],
+  );
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [stopping, setStopping] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
@@ -168,13 +181,13 @@ export function CdrWaveIntakeCard({
   }, [modelCatalog, targetProfile]);
 
   const activeModel = useMemo(() => {
-    if (compatibleModels.length === 0) return null;
+    if (followPromptAuto || compatibleModels.length === 0) return null;
     if (selectedModelId) {
       const hit = compatibleModels.find((m) => m.model_id === selectedModelId);
       if (hit) return hit;
     }
     return compatibleModels[0];
-  }, [compatibleModels, selectedModelId]);
+  }, [compatibleModels, followPromptAuto, selectedModelId]);
 
   const activePacks = useMemo(() => {
     if (!activeModel) return [];
@@ -202,13 +215,21 @@ export function CdrWaveIntakeCard({
   }, [activePacks, selectedPackId, weightQuant]);
 
   const handleSelectModel = (newModelId: string) => {
-    setSelectedModelId(newModelId);
-    const chosen = compatibleModels.find((m) => m.model_id === newModelId);
-    if (chosen) {
-      const packs = Array.isArray(chosen.packs) ? chosen.packs : [];
-      const preferred = packs.find((p) => p.staged_locally) ?? packs[0];
-      setSelectedPackId(preferred?.pack_id ?? '');
+    if (!newModelId) {
+      setFollowPromptAuto(true);
+      setModelManuallySelected(false);
+      setPackManuallySelected(false);
+      setSelectedModelId('');
+      setSelectedPackId('');
+      setAcknowledgedConflictKey(null);
+      return;
     }
+    setFollowPromptAuto(false);
+    setModelManuallySelected(true);
+    setPackManuallySelected(false);
+    setSelectedModelId(newModelId);
+    setSelectedPackId('');
+    setAcknowledgedConflictKey(null);
   };
 
   const handleRegisterModel = async () => {
@@ -230,8 +251,15 @@ export function CdrWaveIntakeCard({
       }
       const registeredId = res.entry?.model_id;
       const registeredPack = res.entry?.pack_id;
-      if (registeredId) setSelectedModelId(registeredId);
-      if (registeredPack) setSelectedPackId(registeredPack);
+      if (registeredId) {
+        setFollowPromptAuto(false);
+        setModelManuallySelected(true);
+        setSelectedModelId(registeredId);
+      }
+      if (registeredPack) {
+        setPackManuallySelected(true);
+        setSelectedPackId(registeredPack);
+      }
       const insp = res.entry?.gguf_inspection;
       const inspNote = insp
         ? ` · GGUF ${insp.architecture ?? (insp.is_moe ? 'MoE' : 'dense')}, ${insp.size_gb ?? '?'} GB${insp.groups ? ` (${insp.groups.routed_moe_experts} MoE / ${insp.groups.sensitive_core} core tensors)` : ''}`
@@ -312,15 +340,24 @@ export function CdrWaveIntakeCard({
     }
     // Also surface certified wave winners even if carryover_progression was empty
     for (const wave of cdrWaves?.waves ?? []) {
-      if (!wave.best_candidate_id || wave.best_decode_tok_s == null || !matchesTargetOrModel(wave)) continue;
+      if (
+        !wave.best_candidate_id ||
+        typeof wave.best_decode_tok_s !== 'number' ||
+        !Number.isFinite(wave.best_decode_tok_s) ||
+        !matchesTargetOrModel(wave)
+      ) {
+        continue;
+      }
       const val = `${wave.wave_id}:${wave.best_candidate_id}`;
       if (seen.has(val)) continue;
       seen.add(val);
+      const speedupLabel =
+        typeof wave.best_speedup_x === 'number' && Number.isFinite(wave.best_speedup_x) && wave.best_speedup_x > 0
+          ? ` · ${wave.best_speedup_x.toFixed(3)}×`
+          : '';
       opts.push({
         value: val,
-        label: `${wave.label || wave.wave_id} → ${wave.best_candidate_id} (${wave.best_decode_tok_s.toFixed(1)} tok/s${
-          wave.best_speedup_x ? ` · ${wave.best_speedup_x.toFixed(3)}×` : ''
-        })`,
+        label: `${wave.label || wave.wave_id} → ${wave.best_candidate_id} (${wave.best_decode_tok_s.toFixed(1)} tok/s${speedupLabel})`,
       });
     }
     return opts;
@@ -329,31 +366,56 @@ export function CdrWaveIntakeCard({
     ? selectedParentWinner
     : '';
 
-  const overrideConflicts = useMemo(() => {
-    const warnings: string[] = [];
-    const text = prompt.toLowerCase();
-    if (weightQuant !== 'auto') {
-      const mentionedQuants = (['Q4_K_M', 'Q2_K', 'IQ2_XS', 'MXFP4'] as const).filter((q) =>
-        text.includes(q.toLowerCase()),
-      );
-      if (mentionedQuants.length === 1 && mentionedQuants[0] !== weightQuant) {
-        warnings.push(
-          `Prompt mentions ${mentionedQuants[0]}, but Advanced Quantization Lock is set to ${weightQuant}.`,
-        );
+  const intakeConflicts = useMemo(
+    () =>
+      detectIntakePromptConflicts({
+        prompt,
+        targetProfile,
+        activeModel,
+        weightQuant,
+        kvCache,
+        catalogModels: modelCatalog?.models ?? compatibleModels,
+      }),
+    [activeModel, compatibleModels, kvCache, modelCatalog?.models, prompt, targetProfile, weightQuant],
+  );
+  const conflictKey = useMemo(
+    () => intakeConflicts.map((c) => `${c.kind}:${c.promptValue}=>${c.selectedValue}`).join('|'),
+    [intakeConflicts],
+  );
+  const hasUnresolvedConflict = intakeConflicts.length > 0 && acknowledgedConflictKey !== conflictKey;
+
+  const handleFollowPromptAuto = () => {
+    const targetConflict = intakeConflicts.find((c) => c.kind === 'target_profile');
+    if (targetConflict && isHardwareProfileId(targetConflict.promptValue)) {
+      setTargetProfile(targetConflict.promptValue);
+      const preset = PROMPT_PRESETS[targetConflict.promptValue];
+      if (preset) {
+        setDimensionShape(preset.shape);
+        setDeliveriesPerRun(preset.deliveriesPerRun);
+      }
+      setParentWinner('');
+    }
+    setFollowPromptAuto(true);
+    setModelManuallySelected(false);
+    setPackManuallySelected(false);
+    setSelectedModelId('');
+    setSelectedPackId('');
+    setWeightQuant('auto');
+    setKvCache('auto');
+    setAcknowledgedConflictKey(null);
+    setSubmitState({ tone: 'idle', message: '' });
+  };
+
+  const handleKeepSelectedOverrides = () => {
+    if (activeModel) {
+      setModelManuallySelected(true);
+      if (!selectedModelId) {
+        setSelectedModelId(activeModel.model_id);
       }
     }
-    if (kvCache !== 'auto') {
-      const mentionedKv = (['f16', 'q8_0', 'q4_0'] as const).filter((kv) =>
-        new RegExp(`\\b${kv}\\b`, 'i').test(prompt),
-      );
-      if (mentionedKv.length === 1 && mentionedKv[0] !== kvCache) {
-        warnings.push(
-          `Prompt mentions ${mentionedKv[0]} KV, but Advanced KV Cache Precision is set to ${kvCache}.`,
-        );
-      }
-    }
-    return warnings;
-  }, [kvCache, prompt, weightQuant]);
+    setAcknowledgedConflictKey(conflictKey);
+    setSubmitState({ tone: 'idle', message: '' });
+  };
 
   const activeAdvancedCount = useMemo(() => {
     let count = 0;
@@ -372,8 +434,33 @@ export function CdrWaveIntakeCard({
     if (profile !== targetProfile) setParentWinner('');
     setTargetProfile(profile);
     setPrompt(preset.prompt);
+    setPromptManuallyEdited(false);
+    setFollowPromptAuto(false);
+    setModelManuallySelected(false);
+    setPackManuallySelected(false);
+    setSelectedModelId('');
+    setSelectedPackId('');
+    setAcknowledgedConflictKey(null);
     setDimensionShape(preset.shape);
     setDeliveriesPerRun(preset.deliveriesPerRun);
+  };
+
+  const handleTargetProfileChange = (next: HardwareProfileId) => {
+    if (next !== targetProfile) setParentWinner('');
+    setTargetProfile(next);
+    setSelectedModelId('');
+    setSelectedPackId('');
+    setModelManuallySelected(false);
+    setPackManuallySelected(false);
+    setAcknowledgedConflictKey(null);
+    const preset = PROMPT_PRESETS[next];
+    if (preset) {
+      if (!promptManuallyEdited) {
+        setPrompt(preset.prompt);
+      }
+      setDimensionShape(preset.shape);
+      setDeliveriesPerRun(preset.deliveriesPerRun);
+    }
   };
 
   const shapeSummary = useMemo(() => {
@@ -401,13 +488,29 @@ export function CdrWaveIntakeCard({
 
   const intentPayload = useMemo(() => {
     const prof = HARDWARE_MODEL_PROFILES[targetProfile] ?? HARDWARE_MODEL_PROFILES['bluezone-sm89'];
+    const overrides = resolveIntakeLaunchOverrides({
+      prompt: prompt.trim(),
+      activeModel,
+      activePack,
+      selectedModelId,
+      selectedPackId,
+      modelManuallySelected,
+      packManuallySelected,
+      followPromptAuto,
+      promptManuallyEdited,
+      weightQuant,
+      kvCache,
+      resident,
+      freshBluezone: false,
+      catalogModels: modelCatalog?.models ?? compatibleModels,
+    });
     const base = {
       schema: continuousMode ? 'factory.continuous-run-intent/1' : 'factory.cdr-wave-intent/1',
       objective: prompt.trim(),
       target_profile: targetProfile,
-      model: activeModel?.label ?? prof.model,
-      ...(selectedModelId ? { model_id: selectedModelId } : activeModel ? { model_id: activeModel.model_id } : {}),
-      ...(activePack ? { pack_id: activePack.pack_id } : {}),
+      model: followPromptAuto ? 'auto (from prompt)' : activeModel?.label ?? prof.model,
+      ...(overrides.model_id ? { model_id: overrides.model_id } : {}),
+      ...(overrides.pack_id ? { pack_id: overrides.pack_id } : {}),
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
       hardware_guard: {
         memory_kind: prof.memoryKind,
@@ -428,15 +531,39 @@ export function CdrWaveIntakeCard({
         deliveries_per_run: deliveriesPerRun,
         total_deliveries_budget: iterationsK * deliveriesPerRun,
         ...profiling,
-        ...(resident ? { bluezone_resident: true } : {}),
+        ...(overrides.bluezone_resident ? { bluezone_resident: true } : {}),
         carry_over_best: carryOverBest,
-        ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
-        ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
+        ...(overrides.weight_quant ? { weight_quant: overrides.weight_quant } : {}),
+        ...(overrides.kv_cache ? { kv_cache: overrides.kv_cache } : {}),
         iteration_1_parent_winner: parentWinner || null,
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, resident, selectedModelId, shapeSummary, targetProfile, weightQuant]);
+  }, [
+    activeModel,
+    activePack,
+    carryOverBest,
+    compatibleModels,
+    continuousMode,
+    deliveriesPerRun,
+    dimensionShape,
+    followPromptAuto,
+    iterationsK,
+    kvCache,
+    modelCatalog?.models,
+    modelManuallySelected,
+    packManuallySelected,
+    parentWinner,
+    profiling,
+    prompt,
+    promptManuallyEdited,
+    resident,
+    selectedModelId,
+    selectedPackId,
+    shapeSummary,
+    targetProfile,
+    weightQuant,
+  ]);
 
   const handleCopyJson = async () => {
     try {
@@ -453,6 +580,13 @@ export function CdrWaveIntakeCard({
   };
 
   const handleSubmitSingleWave = async () => {
+    if (hasUnresolvedConflict) {
+      setSubmitState({
+        tone: 'err',
+        message: 'Resolve the prompt vs. override conflict above (Follow Prompt (Auto) or Keep Selected Model/Overrides) before launching.',
+      });
+      return;
+    }
     if (isTailnetCockpit()) {
       if (!shapeSummary || shapeSummary.total > 4096) {
         setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 4096 deliveries.' });
@@ -514,35 +648,47 @@ export function CdrWaveIntakeCard({
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
     }
+    if (hasUnresolvedConflict) {
+      setSubmitState({
+        tone: 'err',
+        message: 'Resolve the prompt vs. override conflict above (Follow Prompt (Auto) or Keep Selected Model/Overrides) before starting.',
+      });
+      return;
+    }
     setSubmitting(true);
     setSubmitState({
       tone: 'info',
       message: `Submitting ${iterations} × ${deliveries} deliveries to Cockpit...`,
     });
     try {
-      const selectedPrompt = freshBluezone && prompt === PROMPT_PRESETS['bluezone-sm89'].prompt
-        ? FRESH_BLUEZONE_PROMPT
-        : prompt.trim();
+      const selectedPrompt =
+        freshBluezone && !promptManuallyEdited && prompt === PROMPT_PRESETS['bluezone-sm89'].prompt
+          ? FRESH_BLUEZONE_PROMPT
+          : prompt.trim();
+      const launchOverrides = resolveIntakeLaunchOverrides({
+        prompt: selectedPrompt,
+        activeModel,
+        activePack,
+        selectedModelId,
+        selectedPackId,
+        modelManuallySelected,
+        packManuallySelected,
+        followPromptAuto,
+        promptManuallyEdited,
+        weightQuant,
+        kvCache,
+        resident,
+        freshBluezone,
+        catalogModels: modelCatalog?.models ?? compatibleModels,
+      });
       const res = await cockpitApi.startContinuousRun(
         {
           prompt: selectedPrompt,
           target_profile: targetProfile,
           iterations_k: iterations,
           deliveries_per_run: deliveries,
-          ...(freshBluezone
-            ? { weight_quant: 'Q4_K_M' as const, kv_cache: 'f16' as const }
-            : {
-                ...profiling,
-                ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
-                ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
-                ...(selectedModelId ? { model_id: selectedModelId } : {}),
-                ...(selectedPackId ? { pack_id: selectedPackId } : {}),
-                ...(resident ? {
-                  bluezone_resident: true,
-                  ...(activeModel ? { model_id: activeModel.model_id } : {}),
-                  ...(activePack ? { pack_id: activePack.pack_id } : {}),
-                } : {}),
-              }),
+          ...(!freshBluezone ? profiling : {}),
+          ...launchOverrides,
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
           initial_parent_winner: freshBluezone ? null : parentWinner || null,
@@ -558,50 +704,15 @@ export function CdrWaveIntakeCard({
         });
         return;
       }
-      if (res.status === 401 || res.status === 403) {
-        const readOnly = res.status === 403 && /read.only|disabled/i.test(res.detail ?? '');
-        setSubmitState({
-          tone: 'info',
-          message: readOnly
-            ? 'This Cockpit is read-only. Use Copy run request to export your request.'
-            : 'You need operator access to start a run. Open the operator Cockpit and sign in, then try again.',
-        });
-        return;
-      }
-      if (res.status === 400 && res.detail === 'planner_java_unavailable') {
-        setSubmitState({
-          tone: 'err',
-          message: 'Run blocked. On the worker, set FACTORY_JAVA to a Java 11+ executable or add Java 11+ to PATH.',
-        });
-        return;
-      }
-      if (res.status === 400 && res.detail === 'planner_tlc_unavailable') {
-        setSubmitState({
-          tone: 'err',
-          message:
-            'TLC failed. Set FACTORY_TLA2TOOLS to the full path of tla2tools.jar and check worker temp permissions.',
-        });
-        return;
-      }
-      if (res.status === 400 && /already running/i.test(res.detail ?? '')) {
-        setSubmitState({ tone: 'err', message: 'A run is already active. Wait for it to finish, then try again.' });
-        return;
-      }
-      if (/TURN_FAILED|18768|quota|credit/i.test(`${res.detail ?? ''} ${res.message ?? ''}`)) {
-        setSubmitState({
-          tone: 'err',
-          message:
-            'Model bridge (:18768) reported provider_error:TURN_FAILED / workspace quota depletion. Replenish credits or switch the active route in studio-route.env before retrying.',
-        });
-        return;
-      }
-      setSubmitState({
-        tone: 'err',
-        message:
-          res.status === 400 && (res.message || res.detail)
-            ? String(res.message || res.detail).slice(0, 240)
-            : 'The Cockpit could not start your run. Check the run status before trying again.',
+      const formatted = formatRunLaunchError({
+        status: res.status,
+        code: res.code,
+        detail: res.detail,
+        message: res.message,
+        conflicts: res.conflicts,
+        surface: 'intake',
       });
+      setSubmitState({ tone: formatted.tone, message: formatted.message });
     } catch {
       setSubmitState({
         tone: 'err',
@@ -954,7 +1065,11 @@ export function CdrWaveIntakeCard({
               rows={3}
               value={prompt}
               aria-label="Plain-English Optimization Prompt"
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                setPromptManuallyEdited(true);
+                setPrompt(e.target.value);
+                setAcknowledgedConflictKey(null);
+              }}
               placeholder="Maximize decode throughput with exact greedy parity (no need to repeat target hardware or model)..."
               style={{
                 width: '100%',
@@ -976,16 +1091,7 @@ export function CdrWaveIntakeCard({
               Target Profile
               <select
                 value={targetProfile}
-                onChange={(e) => {
-                  const next = e.target.value as HardwareProfileId;
-                  setSelectedModelId('');
-                  setSelectedPackId('');
-                  if (next in PROMPT_PRESETS) {
-                    applyPreset(next);
-                  } else {
-                    setTargetProfile(next);
-                  }
-                }}
+                onChange={(e) => handleTargetProfileChange(e.target.value as HardwareProfileId)}
                 style={{
                   width: '100%',
                   marginTop: 4,
@@ -1021,7 +1127,7 @@ export function CdrWaveIntakeCard({
               </div>
               <select
                 id="cdr-model-select-input"
-                value={activeModel?.model_id ?? ''}
+                value={followPromptAuto ? '' : (activeModel?.model_id ?? '')}
                 onChange={(e) => handleSelectModel(e.target.value)}
                 aria-label="Catalog Model"
                 disabled={compatibleModels.length === 0}
@@ -1038,11 +1144,14 @@ export function CdrWaveIntakeCard({
                 {compatibleModels.length === 0 ? (
                   <option value="">{HARDWARE_MODEL_PROFILES[targetProfile]?.model ?? 'Target default model'}</option>
                 ) : (
-                  compatibleModels.map((m) => (
-                    <option key={m.model_id} value={m.model_id}>
-                      {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
-                    </option>
-                  ))
+                  <>
+                    <option value="">Auto (follow prompt)</option>
+                    {compatibleModels.map((m) => (
+                      <option key={m.model_id} value={m.model_id}>
+                        {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
+                      </option>
+                    ))}
+                  </>
                 )}
               </select>
             </div>
@@ -1369,7 +1478,12 @@ export function CdrWaveIntakeCard({
                   Quantization Lock
                   <select
                     value={weightQuant}
-                    onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
+                    onChange={(e) => {
+                      const next = e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+                      setWeightQuant(next);
+                      if (next !== 'auto') setFollowPromptAuto(false);
+                      setAcknowledgedConflictKey(null);
+                    }}
                     aria-label="Weight Quant"
                     style={{
                       width: '100%',
@@ -1394,7 +1508,12 @@ export function CdrWaveIntakeCard({
                   KV Cache Precision
                   <select
                     value={kvCache}
-                    onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
+                    onChange={(e) => {
+                      const next = e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0';
+                      setKvCache(next);
+                      if (next !== 'auto') setFollowPromptAuto(false);
+                      setAcknowledgedConflictKey(null);
+                    }}
                     aria-label="KV Cache Precision"
                     style={{
                       width: '100%',
@@ -1514,38 +1633,48 @@ export function CdrWaveIntakeCard({
             </div>
           </details>
 
-          {overrideConflicts.length > 0 && (
+          {intakeConflicts.length > 0 && (
             <div
-              role="status"
+              role="alert"
               style={{
-                padding: '7px 10px',
+                padding: '9px 11px',
                 borderRadius: 8,
-                border: '1px solid #f59e0b',
-                background: '#fffbeb',
-                color: '#92400e',
+                border: `1px solid ${hasUnresolvedConflict ? '#f59e0b' : '#93c5fd'}`,
+                background: hasUnresolvedConflict ? '#fffbeb' : '#eff6ff',
+                color: hasUnresolvedConflict ? '#92400e' : '#1e3a8a',
                 fontSize: 10.8,
                 display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
+                flexDirection: 'column',
+                gap: 7,
               }}
               data-testid="cdr-override-conflict-warning"
             >
-              <span>
-                <strong>Prompt vs. Override Conflict:</strong> {overrideConflicts.join(' ')}
-              </span>
-              <button
-                type="button"
-                className="ck-sub-btn"
-                style={{ fontSize: 10.2, padding: '2px 8px' }}
-                onClick={() => {
-                  setWeightQuant('auto');
-                  setKvCache('auto');
-                }}
-              >
-                Reset Overrides to Auto
-              </button>
+              <div>
+                <strong>
+                  {hasUnresolvedConflict ? 'Prompt vs. Override Conflict (launch paused):' : 'Prompt vs. Override Conflict (keeping selected overrides):'}
+                </strong>{' '}
+                {intakeConflicts.map((c) => c.message).join(' ')}
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="ck-sub-btn on-l1"
+                  style={{ fontSize: 10.2, padding: '3px 9px' }}
+                  onClick={handleFollowPromptAuto}
+                  data-testid="cdr-conflict-follow-prompt-btn"
+                >
+                  Follow Prompt (Auto)
+                </button>
+                <button
+                  type="button"
+                  className={`ck-sub-btn ${!hasUnresolvedConflict ? 'on-l2' : ''}`}
+                  style={{ fontSize: 10.2, padding: '3px 9px' }}
+                  onClick={handleKeepSelectedOverrides}
+                  data-testid="cdr-conflict-keep-overrides-btn"
+                >
+                  Keep Selected Model/Overrides
+                </button>
+              </div>
             </div>
           )}
 
@@ -1555,8 +1684,12 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
-                title={continuousRuns?.blocker?.message}
+                disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker) || hasUnresolvedConflict}
+                title={
+                  hasUnresolvedConflict
+                    ? 'Resolve the prompt vs. override conflict above before starting.'
+                    : continuousRuns?.blocker?.message
+                }
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
               >
@@ -1568,8 +1701,16 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={(isTailnetCockpit() && (isRunningCampaign || submitting)) || Boolean(continuousRuns?.blocker)}
-                title={continuousRuns?.blocker?.message}
+                disabled={
+                  (isTailnetCockpit() && (isRunningCampaign || submitting)) ||
+                  Boolean(continuousRuns?.blocker) ||
+                  hasUnresolvedConflict
+                }
+                title={
+                  hasUnresolvedConflict
+                    ? 'Resolve the prompt vs. override conflict above before launching.'
+                    : continuousRuns?.blocker?.message
+                }
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >
@@ -1591,8 +1732,12 @@ export function CdrWaveIntakeCard({
                 <button
                   type="button"
                   className="ck-btn ck-btn-l1"
-                  disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
-                  title={continuousRuns?.blocker?.message}
+                  disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker) || hasUnresolvedConflict}
+                  title={
+                    hasUnresolvedConflict
+                      ? 'Resolve the prompt vs. override conflict above before launching.'
+                      : continuousRuns?.blocker?.message
+                  }
                   onClick={() => void startCockpitRun(1, freshMatrix.C * freshMatrix.R, false, true)}
                   data-testid="factory-runs-fresh-bluezone-submit"
                 >

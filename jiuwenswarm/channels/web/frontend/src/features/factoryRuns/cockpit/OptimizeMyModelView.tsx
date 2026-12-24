@@ -16,12 +16,13 @@ import {
   cockpitApi,
   type CockpitModelCatalogPayload,
   type CockpitModelEntry,
+  type CockpitSnapshot,
   type ContinuousRunCampaign,
   type ModelProvidersSnapshot,
 } from './cockpitApi';
 import { cockpitHref } from '../softwareFactoryNav';
 import { activePoolSummary } from './modelSettingsModel';
-import { sortModelsForTargetProfile, type HardwareProfileId } from './cockpitModel';
+import { formatRunLaunchError, sortModelsForTargetProfile, type HardwareProfileId } from './cockpitModel';
 import {
   SIMPLE_BUDGET_PRESETS,
   SIMPLE_HARDWARE_OPTIONS,
@@ -40,6 +41,21 @@ import './cockpit.css';
 interface OptimizeMyModelViewProps {
   onOpenDevCockpit: () => void;
   embedded?: boolean;
+  snapshot?: CockpitSnapshot | null;
+  loading?: boolean;
+  snapshotError?: string | null;
+  refresh?: () => Promise<void>;
+  modelPool?: ModelProvidersSnapshot | null;
+}
+
+interface OptimizeMyModelViewInnerProps {
+  onOpenDevCockpit: () => void;
+  embedded: boolean;
+  snapshot: CockpitSnapshot | null;
+  loading: boolean;
+  snapshotError: string | null;
+  refresh: () => Promise<void>;
+  modelPool: ModelProvidersSnapshot | null;
 }
 
 const PROGRESS_STEPS = [
@@ -86,25 +102,85 @@ export function resolvePlanForTargetSwitch(
   };
 }
 
-export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
+export function resolvePlanForModelSwitch(
+  prev: SimpleOptimizationPlan,
+  models: CockpitModelEntry[],
+  nextModelId: string,
+  goalManuallyEdited = false,
+  targetLabel?: string,
+): SimpleOptimizationPlan {
+  const hit = models.find((m) => m.model_id === nextModelId);
+  const label = hit?.label ?? nextModelId;
+  const hwLabel = targetLabel || SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === prev.targetProfile)?.shortLabel || prev.targetProfile;
+  return {
+    ...prev,
+    modelId: nextModelId,
+    modelLabel: label,
+    goal: goalManuallyEdited
+      ? prev.goal
+      : `Speed up ${label} on ${hwLabel} while keeping exact output accuracy.`,
+  };
+}
+
+export function OptimizeMyModelView(props: OptimizeMyModelViewProps) {
+  if (props.embedded && props.refresh) {
+    return (
+      <OptimizeMyModelViewInner
+        onOpenDevCockpit={props.onOpenDevCockpit}
+        embedded
+        snapshot={props.snapshot ?? null}
+        loading={props.loading ?? false}
+        snapshotError={props.snapshotError ?? null}
+        refresh={props.refresh}
+        modelPool={props.modelPool ?? null}
+      />
+    );
+  }
+  return <StandaloneOptimizeMyModelView {...props} />;
+}
+
+function StandaloneOptimizeMyModelView({ onOpenDevCockpit, embedded = false }: OptimizeMyModelViewProps) {
   const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
-  const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [modelPool, setModelPool] = useState<ModelProvidersSnapshot | null>(null);
-  const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
 
   useEffect(() => {
-    let active = true;
+    const ctrl = new AbortController();
     void cockpitApi
-      .getModelProviders()
+      .getModelProviders(ctrl.signal)
       .then((snap) => {
-        if (active) setModelPool(snap);
+        if (!ctrl.signal.aborted) setModelPool(snap);
       })
       .catch(() => {});
     return () => {
-      active = false;
+      ctrl.abort();
     };
   }, []);
+
+  return (
+    <OptimizeMyModelViewInner
+      onOpenDevCockpit={onOpenDevCockpit}
+      embedded={embedded}
+      snapshot={snapshot}
+      loading={loading}
+      snapshotError={snapshotError}
+      refresh={refresh}
+      modelPool={modelPool}
+    />
+  );
+}
+
+function OptimizeMyModelViewInner({
+  onOpenDevCockpit,
+  embedded,
+  snapshot,
+  loading,
+  snapshotError,
+  refresh,
+  modelPool,
+}: OptimizeMyModelViewInnerProps) {
+  const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
 
   const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
   const [modelInitialized, setModelInitialized] = useState(false);
@@ -270,15 +346,13 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
   };
 
   const handleChangeModel = (nextModelId: string) => {
-    const hit = compatibleModels.find((m) => m.model_id === nextModelId);
-    const label = hit?.label ?? nextModelId;
-    const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === plan.targetProfile)?.shortLabel ?? plan.targetProfile;
-    setPlan((prev) => ({
-      ...prev,
-      modelId: nextModelId,
-      modelLabel: label,
-      goal: `Speed up ${label} on ${hwLabel} while keeping exact output accuracy.`,
-    }));
+    const hwLabel =
+      (catalog?.targets ?? []).find((t) => t.target_profile === plan.targetProfile)?.short_name ||
+      (catalog?.targets ?? []).find((t) => t.target_profile === plan.targetProfile)?.label ||
+      undefined;
+    setPlan((prev) =>
+      resolvePlanForModelSwitch(prev, compatibleModels, nextModelId, goalManuallyEdited, hwLabel),
+    );
     setLaunchError(null);
   };
 
@@ -334,19 +408,16 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
         void refresh();
         return;
       }
-      if (res.status === 401 || res.status === 403) {
-        setLaunchNotice(null);
-        setLaunchError(
-          res.status === 403
-            ? 'This port is running in read-only preview mode. Open the operator Cockpit (:19210 or local factory-cockpit) to start optimizations.'
-            : 'Operator sign-in is required to start an optimization.',
-        );
-        return;
-      }
+      const formatted = formatRunLaunchError({
+        status: res.status,
+        code: res.code,
+        detail: res.detail,
+        message: res.message,
+        conflicts: res.conflicts,
+        surface: 'optimize',
+      });
       setLaunchNotice(null);
-      setLaunchError(
-        String(res.message || res.detail || 'Could not start optimization. Check Connect Lab and environment configuration.').slice(0, 260),
-      );
+      setLaunchError(formatted.message);
     } catch {
       setLaunchNotice(null);
       setLaunchError('Could not reach the Cockpit server. Verify the server is running and try again.');

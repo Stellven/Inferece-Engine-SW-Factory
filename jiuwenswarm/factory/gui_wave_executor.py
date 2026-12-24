@@ -772,16 +772,21 @@ def _source_quality_required(package):
     return fixture is not None and lab_quality.requires_quality(fixture.get('cdr_traits', ()), gate_policy(fixture))
 
 
-_SCORECARD_INFRA_CCS = frozenset({'factory.source_workbench'})
+_SCORECARD_INFRA_CCS = frozenset({'factory.source_workbench', 'scheduler.select_cdr_wave'})
 
 
 def _scorecard_owners(store, task, nodes, delivery, *, source_head_tree=None):
     """Attribute deliveries to every verified frozen CC owner of accepted source diffs (#594).
 
-    - Infrastructure verifiers (``factory.source_workbench``) co-bound on writable diffs are
-      excluded so single-CC Planner waves are not dropped.
+    - Infrastructure verifiers (``factory.source_workbench``, ``scheduler.select_cdr_wave``)
+      co-bound on writable diffs are excluded so single-CC Planner waves are not dropped.
+    - Host-direct CDR merge nodes (``combine_cdr``) are traversed for their upstream
+      ``integrate_*`` lanes without requiring a ``frozen_binding`` on the merge node itself.
     - Multi-CC ``combine_cdr`` waves resolve per-lane CC owners via ``cdr-composed-manifest.json``
       (when available and matching ``source_head_tree``) and each lane's ``frozen_binding``.
+      A matched manifest combo with zero active code lanes (e.g. stock + runtime flag) returns
+      ``[]`` rather than falling through to all upstream CCs, and an unowned sibling lane does
+      not poison a valid combo that excludes it.
     """
     from . import scheduler_direct
     from .final_binding import frozen_binding
@@ -791,6 +796,7 @@ def _scorecard_owners(store, task, nodes, delivery, *, source_head_tree=None):
     pending = list(delivery.get('depends_on', []))
     seen = set()
     owners_by_node = {}
+    unowned_nodes = set()
     by_id = {node['node_id']: node for node in nodes}
     try:
         while pending:
@@ -800,13 +806,16 @@ def _scorecard_owners(store, task, nodes, delivery, *, source_head_tree=None):
             seen.add(node_id)
             node = by_id[node_id]
             pending.extend(node.get('depends_on', []))
+            if scheduler_direct.is_direct_cdr_node(node):
+                continue
             diffs = {name for name, _ in accepted_groups(store, task_id, node, kind='diff')}
             if not diffs:
                 continue
             spec = effective_spec(task, node) or {}
             binding = frozen_binding(store, task_id, node_id)
             if not binding:
-                return []
+                unowned_nodes.add(node_id)
+                continue
             cc_by_diff = {name: set() for name in diffs}
             for cc in spec.get('ccs', []):
                 cc_id = cc.get('cc')
@@ -815,37 +824,51 @@ def _scorecard_owners(store, task, nodes, delivery, *, source_head_tree=None):
                 for name in diffs.intersection(cc.get('outputs', ())):
                     cc_by_diff[name].add(cc_id)
             if any(len(ccs) != 1 for ccs in cc_by_diff.values()):
-                return []
+                unowned_nodes.add(node_id)
+                continue
             node_owners = set()
+            missing_pin = False
             for cc_id in set.union(*cc_by_diff.values()):
                 pin = binding['releases'].get(cc_id)
                 if not pin:
-                    return []
+                    missing_pin = True
+                    break
                 node_owners.add((cc_id, pin['release'], node_id))
-            if node_owners:
-                owners_by_node[node_id] = sorted(node_owners)
+            if missing_pin or not node_owners:
+                unowned_nodes.add(node_id)
+                continue
+            owners_by_node[node_id] = sorted(node_owners)
     except (CheckError, ValueError, KeyError):
         return []
 
-    if not owners_by_node:
+    all_diff_nodes = set(owners_by_node) | unowned_nodes
+    if not all_diff_nodes:
         return []
 
-    selected_nodes = set(owners_by_node)
     manifest = scheduler_direct._upstream_cdr_manifest(store, task_id, delivery)
+    manifest_matched = False
+    matched_lanes = set()
     if isinstance(manifest, dict) and source_head_tree:
         sources = manifest.get('sources') or {}
-        matched_lanes = set()
         for row in manifest.get('deliveries') or ():
             if 'composition_error' in row:
                 continue
             src = sources.get(row.get('source_key'))
             if not isinstance(src, dict) or src.get('tree') != source_head_tree:
                 continue
+            manifest_matched = True
             for choice in (row.get('choices') or {}).values():
-                if isinstance(choice, str) and choice != 'stock' and choice in owners_by_node:
+                if isinstance(choice, str) and choice != 'stock' and choice in all_diff_nodes:
                     matched_lanes.add(choice)
-        if matched_lanes:
-            selected_nodes = matched_lanes
+
+    if manifest_matched:
+        if not matched_lanes or (matched_lanes & unowned_nodes):
+            return []
+        selected_nodes = matched_lanes
+    else:
+        if unowned_nodes or not owners_by_node:
+            return []
+        selected_nodes = set(owners_by_node)
 
     by_identity = {}
     for node_id in sorted(selected_nodes):
@@ -1124,7 +1147,7 @@ def _safe_update_cc_scorecard(directory, spec, deliveries, results, *,
             certified=certified, diagnostic=diagnostic, handoff=handoff, board=board,
         )
         return None
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
         warning = {
             'wave_id': directory.name,
             'campaign_id': spec.get('campaign_id'),

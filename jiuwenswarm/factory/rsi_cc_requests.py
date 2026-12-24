@@ -242,15 +242,42 @@ def pending(store, task_id, node_id):
 _ACTIVE_E2E_STATUSES = frozenset({'running', 'queued', 'starting', 'active', 'preparing', 'dispatching'})
 
 
+def _campaign_files_for_home(resolved: Path) -> list[Path]:
+    """Locate persisted Cockpit/wave campaign metadata files governing ``resolved``."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        if path.is_file() and not path.is_symlink():
+            key = path.resolve()
+            if key not in seen:
+                seen.add(key)
+                found.append(path)
+
+    if resolved.name == 'factory':
+        _add(resolved.parent / 'campaign.json')
+        # Cockpit persists active continuous-run campaigns at <waves_root>/.campaigns/<campaign_id>.json
+        # while the campaign Factory home lives at <waves_root>/<campaign_id>/factory.
+        _add(resolved.parent.parent / '.campaigns' / f'{resolved.parent.name}.json')
+    _add(resolved / 'campaign.json')
+    for camp_dir in (resolved / '.campaigns', resolved.parent / '.campaigns'):
+        if camp_dir.is_dir() and not camp_dir.is_symlink():
+            try:
+                for path in sorted(camp_dir.glob('*.json')):
+                    _add(path)
+            except OSError:
+                pass
+    return found
+
+
 def _guard_rsi_write_home(home: Path, *, task_id: str | None = None, rsi_staging: bool = False) -> None:
     """Refuse writing RSI observations into read-only or active E2E-owned Factory homes (#594).
 
-    Writing is permitted only into an explicit RSI staging workspace (``--rsi-staging`` or a
-    ``.rsi_staging`` marker) or a non-E2E enrolled staging/test home.
+    Read-only protections always apply (even when ``--rsi-staging`` is set). Active E2E
+    campaign homes are refused unless explicitly targeting an RSI staging workspace
+    (``--rsi-staging`` or a ``.rsi_staging`` marker). SQLite read/lock errors fail closed.
     """
     resolved = Path(home).resolve()
-    if rsi_staging or (resolved / '.rsi_staging').exists():
-        return
     if (
         os.environ.get('FACTORY_HOME_READ_ONLY') == '1'
         or (resolved / '.read_only').exists()
@@ -268,29 +295,36 @@ def _guard_rsi_write_home(home: Path, *, task_id: str | None = None, rsi_staging
         raise ValueError(
             f'Refusing RSI write into read-only Factory database {db_path}; target an explicit RSI staging workspace'
         )
+    if rsi_staging or (resolved / '.rsi_staging').exists():
+        return
     if (resolved / '.e2e_active').exists() or (resolved / 'e2e_owner.json').exists():
         raise ValueError(
             f'Refusing RSI write into active E2E-owned Factory home {resolved}; target an explicit RSI staging workspace'
         )
-    if resolved.name == 'factory':
-        campaign_meta = resolved.parent / 'campaign.json'
-        if campaign_meta.is_file():
-            try:
-                meta = json.loads(campaign_meta.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                meta = {}
+    for campaign_meta in _campaign_files_for_home(resolved):
+        try:
+            meta = json.loads(campaign_meta.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f'Refusing RSI write because campaign metadata {campaign_meta} cannot be read ({exc}); '
+                'target an explicit RSI staging workspace'
+            ) from None
+        if isinstance(meta, dict):
             status = str(meta.get('status') or '').strip().lower()
             if status in _ACTIVE_E2E_STATUSES:
                 raise ValueError(
-                    f'Refusing RSI write into active E2E campaign home {resolved} (status={status}); '
-                    'target an explicit RSI staging workspace'
+                    f'Refusing RSI write into active E2E campaign home {resolved} '
+                    f'({campaign_meta.name} status={status}); target an explicit RSI staging workspace'
                 )
     if db_path.is_file():
         try:
-            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as db:
                 rows = db.execute('SELECT task_id, constraints FROM tasks').fetchall()
-        except sqlite3.Error:
-            rows = []
+        except sqlite3.Error as exc:
+            raise ValueError(
+                f'Refusing RSI write into locked or unreadable Factory database {db_path} ({exc}); '
+                'target an explicit RSI staging workspace'
+            ) from None
         enrolled_target = False
         has_active_campaign = False
         for tid, raw_constraints in rows:

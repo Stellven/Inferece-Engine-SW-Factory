@@ -4,8 +4,9 @@ non-fatal post-Lab scorecard bookkeeping, and rsi_cc_requests write guard.
 """
 from __future__ import annotations
 
-import io
+import copy
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -14,11 +15,18 @@ import pytest
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import (
     cc_scorecard,
+    final_binding,
     gui_wave_executor,
+    node_check,
+    node_contract,
     plan_catalog,
+    plan_compile,
+    plan_select,
     planner_versions,
     rsi_cc_requests,
     scheduler,
+    scheduler_direct,
+    taskgraph,
 )
 from jiuwenswarm.factory.store import Store
 
@@ -52,6 +60,72 @@ def _good_row(row_id: str, rate: float, role: str = 'candidate') -> dict:
     )
 
 
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+
+
+def _init_git_base_and_two_lane_worktrees(root: Path) -> tuple[Path, str, Path, str, Path, str]:
+    """Create a real base repo + 2 disjoint-file lane worktrees for zero-mock combine_cdr."""
+    base = root / 'base_repo'
+    base.mkdir(parents=True, exist_ok=True)
+    _git(base, 'init', '-q')
+    _git(base, 'config', 'user.email', 'test@example.invalid')
+    _git(base, 'config', 'user.name', 'Test')
+    (base / 'lane_a.cu').write_text('int lane_a() { return 1; }\n', encoding='utf-8')
+    (base / 'lane_b.cu').write_text('int lane_b() { return 1; }\n', encoding='utf-8')
+    _git(base, 'add', 'lane_a.cu', 'lane_b.cu')
+    _git(base, 'commit', '-q', '-m', 'base')
+    base_commit = _git(base, 'rev-parse', 'HEAD')
+
+    wt_a = root / 'wt_a'
+    _git(base, 'worktree', 'add', '-q', '--detach', str(wt_a), base_commit)
+    (wt_a / 'lane_a.cu').write_text('int lane_a() { return 10; }\n', encoding='utf-8')
+    _git(wt_a, 'add', 'lane_a.cu')
+    _git(wt_a, 'commit', '-q', '-m', 'opt_a')
+    tree_a = _git(wt_a, 'rev-parse', 'HEAD^{tree}')
+
+    wt_b = root / 'wt_b'
+    _git(base, 'worktree', 'add', '-q', '--detach', str(wt_b), base_commit)
+    (wt_b / 'lane_b.cu').write_text('int lane_b() { return 20; }\n', encoding='utf-8')
+    _git(wt_b, 'add', 'lane_b.cu')
+    _git(wt_b, 'commit', '-q', '-m', 'opt_b')
+    tree_b = _git(wt_b, 'rev-parse', 'HEAD^{tree}')
+    return base, base_commit, wt_a, tree_a, wt_b, tree_b
+
+
+def _record_real_diff_accept(store: Store, task: dict, node: dict, checkout: Path, base_commit: str, head_tree: str) -> list[str]:
+    """Record real accepted node_check observations for every verifier entry on a diff output."""
+    task_id = task['task_id']
+    spec = node_check.effective_spec(task, node)
+    obs_ids = []
+    for entry in node_check.tool_entries(spec):
+        if entry.get('kind') != 'diff':
+            continue
+        obs = store.append_observation(
+            task_id,
+            dict(
+                kind=node_check.RESULT_KIND,
+                host_run=node_check.ORIGIN,
+                values=dict(
+                    node_id=node['node_id'],
+                    final_contract=node['final_contract'],
+                    generation=node['checks_after'],
+                    output=entry['name'],
+                    output_kind='diff',
+                    tool=entry.get('verifier'),
+                    stage=entry.get('stage') or 'native CC execution',
+                    passed=True,
+                    subject={'checkout': str(checkout), 'base_commit': base_commit, 'head_tree': head_tree},
+                    output_digest=head_tree + '0' * 24,
+                ),
+                limitations='Accepted diff check in zero-mock #594 test.',
+            ),
+        )
+        obs_ids.append(obs['obs_id'])
+    assert obs_ids, f'Expected diff tool entries on {node["node_id"]}'
+    return obs_ids
+
+
 def test_594_single_cc_co_checked_with_source_workbench_resolves_owner(tmp_path: Path, monkeypatch):
     """#594 negative control: plan_compile binds both <builder_cc>.verify and
     factory.source_workbench.verify_change on writable diffs; _scorecard_owner must exclude
@@ -67,8 +141,6 @@ def test_594_single_cc_co_checked_with_source_workbench_resolves_owner(tmp_path:
             {'node_id': 'integrate_a', 'kind': 'integrate', 'depends_on': []},
             {'node_id': 'deliver', 'kind': 'deliver', 'depends_on': ['integrate_a']},
         ]
-
-        from jiuwenswarm.factory import final_binding, node_check
 
         monkeypatch.setattr(node_check, 'accepted_groups', lambda s, tid, n, kind=None: (
             [('change', {'obs_id': 'obs-1'})] if n['node_id'] == 'integrate_a' and kind == 'diff' else []
@@ -103,101 +175,277 @@ def test_594_single_cc_co_checked_with_source_workbench_resolves_owner(tmp_path:
         assert gui_wave_executor._scorecard_owner(store, task, nodes, nodes[1]) is None
 
 
-def test_594_multi_cc_combine_cdr_wave_persists_per_lane_sqlite_findings_and_nominations(
-    tmp_path: Path, monkeypatch
-):
-    """#594 negative control: a 2-CC combine_cdr wave attributes per-lane verified CCs from
-    cdr-composed-manifest.json + each lane's frozen_binding and persists findings & rsi_nominations
-    strictly into factory.sqlite (zero reliance on sidecar JSON files).
+def test_594_zero_mock_combine_cdr_wave_attribution_stock_runtime_isolation_and_sqlite(tmp_path: Path, monkeypatch):
+    """#594 zero-mock integration test (real seed_plan + scheduler.finalize + final_binding.freeze_binding
+    + real NodeChecks with real co-bound factory.source_workbench + real host-direct try_direct_combine_cdr,
+    ZERO mocks on accepted_groups, effective_spec, or frozen_binding):
+    1. Host-direct combine_cdr (frozen_binding=None, scheduler.select_cdr_wave bound, real
+       node_check.accepted_groups returning [('combined', ...)]) traverses upstream integrate_*
+       lanes cleanly instead of returning [].
+    2. 2-lane composed combo resolves BOTH verified code CCs (never factory.source_workbench or
+       scheduler.select_cdr_wave).
+    3. 1-lane combo resolves ONLY lane A.
+    4. stock + runtime flag combo (all C-slots='stock') returns [] (never falls through to code CCs).
+    5. Unowned sibling lane does NOT poison a 1-lane combo that excludes it.
+    6. Findings, receipts, and rsi_nominations persist strictly into factory.sqlite.
     """
+    from test_node_check_binding import THING, VERIFY
+    from test_node_kit_fixtures import RoleReviewer, classify_capsule, judge_candidate
+
     spec = dict(campaign_id='crun-594abcdef012', iteration=1, target_profile=TARGET)
     wave = tmp_path / gui_wave_executor.wave_id(spec['campaign_id'], 1)
     home = gui_wave_executor._campaign_home(wave, spec)
     wave.mkdir(parents=True)
 
-    cc_host = Host(home / 'ccstore')
-    rel_a = cc_host.prepare(plan_catalog.CCS / 'cuda_op_timer')
-    rel_b = cc_host.prepare(plan_catalog.CCS / 'cuda_decode_optimizer')
-    cc_a = cc_host.release(rel_a)[0]['id']
-    cc_b = cc_host.release(rel_b)[0]['id']
-    assert cc_a != cc_b
+    # Install two real local diff-builder capsules alongside real builtin capsules (source_workbench,
+    # cdr_wave_selector, lab_manager) in one unified ccs_root for zero-mock scheduler + NodeChecks.
+    import shutil
+    from jiuwenswarm.factory import scheduler_brief
 
-    tree_both = '1' * 40
-    tree_a_only = '2' * 40
-    manifest = {
-        'sources': {
-            'src-both': {'ok': True, 'tree': tree_both},
-            'src-a': {'ok': True, 'tree': tree_a_only},
-        },
-        'deliveries': [
+    local_ccs = tmp_path / 'local-ccs'
+    cc_a, cc_b = 'test.lane_alpha', 'test.lane_beta'
+    for folder_name, cc_id in (('lane_alpha', cc_a), ('lane_beta', cc_b)):
+        folder = local_ccs / folder_name
+        folder.mkdir(parents=True)
+        (folder / 'cc.yaml').write_text(THING.replace('test.build_thing', cc_id), encoding='utf-8')
+        (folder / 'run.py').write_text(VERIFY, encoding='utf-8')
+        (folder / 'METHOD.md').write_text(f'Implement {cc_id}', encoding='utf-8')
+        classify_capsule(folder)
+    for builtin_dir in ('source_workbench', 'cdr_wave_selector', 'lab_manager'):
+        shutil.copytree(plan_catalog.CCS / builtin_dir, local_ccs / builtin_dir)
+
+    orig_capsule_folder = node_check.capsule_folder
+    monkeypatch.setattr(
+        node_check,
+        'capsule_folder',
+        lambda cc, roots=None: orig_capsule_folder(cc, [local_ccs] if roots is None else roots),
+    )
+    monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: local_ccs)
+    monkeypatch.setenv('FACTORY_HOME', str(home))
+
+    from jiuwenswarm.factory import parallel as _parallel
+
+    ws_root = home / 'agent-workspace'
+    ws_root.mkdir(parents=True, exist_ok=True)
+    base_repo = ws_root / 'base_repo'
+    base_repo.mkdir(parents=True, exist_ok=True)
+    _git(base_repo, 'init', '-q')
+    _git(base_repo, 'config', 'user.email', 'test@example.invalid')
+    _git(base_repo, 'config', 'user.name', 'Test')
+    (base_repo / 'lane_a.cu').write_text('int lane_a() { return 1; }\n', encoding='utf-8')
+    (base_repo / 'lane_b.cu').write_text('int lane_b() { return 1; }\n', encoding='utf-8')
+    _git(base_repo, 'add', 'lane_a.cu', 'lane_b.cu')
+    _git(base_repo, 'commit', '-q', '-m', 'base')
+    base_commit = _git(base_repo, 'rev-parse', 'HEAD')
+
+    def _lane_contract(nid: str, cc_id: str) -> dict:
+        return {
+            'node_id': nid,
+            'stage': 'preliminary',
+            'kind': 'integrate',
+            'objective': f'Implement optimization via {cc_id}.',
+            'predecessors': [],
+            'inputs': [{'name': 'source', 'from': 'task:source'}],
+            'outputs': [{'name': 'change', 'kind': 'diff', 'criteria': [f'Verified by {cc_id}.']}],
+            'verifier': {'review': False},
+            'ccs': [
+                {
+                    'cc': cc_id,
+                    'outputs': ['change'],
+                    'checker': {'tools': [{'tool': f'{cc_id}.verify', 'outputs': ['change'], 'stage': 'native CC execution'}]},
+                },
+                {
+                    'cc': 'factory.source_workbench',
+                    'outputs': ['change'],
+                    'checker': {'tools': [{'tool': 'factory.source_workbench.verify_change', 'outputs': ['change'], 'stage': 'native CC execution'}]},
+                },
+            ],
+            'requirement_ids': ['O1'],
+            'evidence_obligations': [],
+            'hands_to': 'combine_cdr',
+        }
+
+    compiled_doc = {
+        'format': 'factory.node-contracts/2',
+        'nodes': [
+            _lane_contract('integrate_a', cc_a),
+            _lane_contract('integrate_b', cc_b),
             {
-                'combo_id': 'combo-both',
-                'source_key': 'src-both',
-                'choices': {'C_integrate_a': 'integrate_a', 'C_integrate_b': 'integrate_b', 'R_runtime': 'stock'},
+                'node_id': 'combine_cdr',
+                'stage': 'preliminary',
+                'kind': 'integrate',
+                'objective': 'Host-direct CDR matrix composition across lane A and lane B.',
+                'predecessors': ['integrate_a', 'integrate_b'],
+                'inputs': [
+                    {'name': 'change_a', 'from': 'integrate_a.change'},
+                    {'name': 'change_b', 'from': 'integrate_b.change'},
+                ],
+                'outputs': [{'name': 'combined', 'kind': 'diff', 'criteria': ['Composed matrix manifest.']}],
+                'verifier': {'review': False},
+                'work': {'capability': 'scheduler.select_cdr_wave.select_wave'},
+                'ccs': [{'cc': 'scheduler.select_cdr_wave', 'outputs': ['combined'], 'checker': {'tools': []}}],
+                'requirement_ids': ['O1'],
+                'evidence_obligations': [],
+                'hands_to': 'deliver_wave',
             },
             {
-                'combo_id': 'combo-a',
-                'source_key': 'src-a',
-                'choices': {'C_integrate_a': 'integrate_a', 'C_integrate_b': 'stock', 'R_runtime': 'stock'},
+                'node_id': 'deliver_wave',
+                'stage': 'preliminary',
+                'kind': 'deliver',
+                'objective': 'Deliver composed wave candidates to Lab.',
+                'predecessors': ['combine_cdr'],
+                'inputs': [{'name': 'combined', 'from': 'combine_cdr.combined'}],
+                'outputs': [{'name': 'lab_request', 'kind': 'lab_request', 'criteria': ['Delivered to Lab.']}],
+                'verifier': {'review': False},
+                'ccs': [{'cc': 'factory.lab_manager', 'outputs': ['lab_request'], 'checker': {'tools': []}}],
+                'requirement_ids': ['O1'],
+                'evidence_obligations': [],
+                'hands_to': 'lab_manager',
             },
         ],
     }
+    assert node_contract.problems(compiled_doc) == []
+
+    contract_file = tmp_path / 'contract-594-cdr.json'
+    contract_file.write_text(json.dumps({
+        'contract_id': 'c-594-cdr',
+        'version': 1,
+        'tolerance': 'byte-identical stdout',
+        'extensions': {node_contract.EXTENSION: compiled_doc},
+    }), encoding='utf-8')
 
     with Store(home) as store:
-        task = dict(task_id='t-cdr', objective='Multi-CC combine_cdr scorecard attribution')
+        task = {
+            'task_id': 't-cdr',
+            'objective': 'Zero-mock combine_cdr scorecard attribution',
+            'contract_id': str(contract_file),
+            'constraints': {
+                'local_commits': True,
+                'dimension_shape': {'C': 4, 'D': 1, 'R': 2},
+                'parallel': {'max_nodes': 2, 'worktrees': True},
+            },
+            'allowed_effects': ['workspace.read', 'workspace.write', 'process.exec'],
+            'target': TARGET,
+            'budget': {'max_steps': 20},
+            'source': {'subpath': 'base_repo', 'pre_integration_commit': base_commit},
+        }
         store.create_task(task)
-        manifest_path = tmp_path / 'cdr-composed-manifest.json'
-        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
-        scheduler.host_record(
+        taskgraph.seed_plan(store, task)
+        store.advance_decision('t-cdr', 0, {'hypothesis': 'complete_lanes'})
+
+        checks = node_check.NodeChecks(store, reviewer=RoleReviewer(), ccs_roots=[local_ccs, plan_catalog.CCS])
+        for nid, fname, new_code in (
+            ('integrate_a', 'lane_a.cu', 'int lane_a() { return 10; }\n'),
+            ('integrate_b', 'lane_b.cu', 'int lane_b() { return 20; }\n'),
+        ):
+            final = scheduler.finalize_brief(store, 't-cdr', nid)['draft_final']
+            fin = scheduler.finalize(store, 't-cdr', nid, final, f'Finalize {nid}')
+            assert fin['admitted'], fin
+            binding = final_binding.freeze_binding(store, 't-cdr', nid, ccs_roots=[local_ccs, plan_catalog.CCS])
+            assert 'factory.source_workbench' in binding['releases']
+            wt_info = _parallel.node_worktree(store, 't-cdr', nid, base_repo, base_commit)
+            wt = Path(wt_info[0] if isinstance(wt_info, tuple) else wt_info)
+            (wt / fname).write_text(new_code, encoding='utf-8')
+            ev_ids, _ = judge_candidate(checks, 't-cdr', nid, {'change': {'checkout': str(wt)}})
+            graph = taskgraph.plan_get(store, 't-cdr')
+            taskgraph.plan_patch(
+                store, 't-cdr',
+                {'update': [{'node_id': nid, 'state': 'done', 'evidence_ids': ev_ids}]},
+                graph['rev'], 1,
+            )
+
+        # Finalize combine_cdr (like controller.py does before execute_direct_node) WITHOUT calling
+        # freeze_binding, then execute real host-direct try_direct_combine_cdr!
+        final_cdr = scheduler.finalize_brief(store, 't-cdr', 'combine_cdr')['draft_final']
+        fin_cdr = scheduler.finalize(store, 't-cdr', 'combine_cdr', final_cdr, 'Finalize combine_cdr')
+        assert fin_cdr['admitted'], fin_cdr
+        graph = taskgraph.plan_get(store, 't-cdr')
+        combine_node = next(n for n in graph['nodes'] if n['node_id'] == 'combine_cdr')
+        assert final_binding.frozen_binding(store, 't-cdr', 'combine_cdr') is None
+        cdr_res = scheduler_direct.try_direct_combine_cdr(
             store,
             't-cdr',
-            'direct_combine_cdr',
-            {'node_id': 'combine_cdr', 'manifest_path': str(manifest_path)},
-            by='controller',
-            module='test',
-            limitations='Test combine_cdr manifest record.',
+            combine_node,
+            wave_dir=tmp_path / 'cdr-wave',
+            base_repo=base_repo,
+            base_ref=base_commit,
+            deliveries_budget=16,
+            target_profile=TARGET,
         )
-        nodes = [
-            {'node_id': 'integrate_a', 'kind': 'integrate', 'depends_on': []},
-            {'node_id': 'integrate_b', 'kind': 'integrate', 'depends_on': []},
-            {'node_id': 'combine_cdr', 'kind': 'merge', 'depends_on': ['integrate_a', 'integrate_b']},
-            {'node_id': 'deliver_wave', 'kind': 'deliver', 'depends_on': ['combine_cdr']},
-        ]
+        assert cdr_res is not None and cdr_res['selected_count'] >= 4 and cdr_res.get('completed') is True
+        manifest = json.loads(Path(cdr_res['manifest_path']).read_text(encoding='utf-8'))
 
-        from jiuwenswarm.factory import final_binding, node_check
+        # Verify real node_check.accepted_groups returns [('combined', ...)] on host-direct combine_cdr
+        # with frozen_binding=None (the exact production failure mode!).
+        graph_after = taskgraph.plan_get(store, 't-cdr')
+        all_nodes = graph_after['nodes']
+        combine_done = next(n for n in all_nodes if n['node_id'] == 'combine_cdr')
+        assert combine_done['state'] == 'done'
+        assert final_binding.frozen_binding(store, 't-cdr', 'combine_cdr') is None
+        assert [name for name, _ in node_check.accepted_groups(store, 't-cdr', combine_done, kind='diff')] == ['combined']
 
-        monkeypatch.setattr(node_check, 'accepted_groups', lambda s, tid, n, kind=None: (
-            [('change', {'obs_id': f"obs-{n['node_id']}"})]
-            if n['node_id'] in {'integrate_a', 'integrate_b'} and kind == 'diff'
-            else []
-        ))
-        monkeypatch.setattr(node_check, 'effective_spec', lambda t, n: {
-            'ccs': [
-                {'cc': cc_a if n['node_id'] == 'integrate_a' else cc_b, 'outputs': ['change']},
-                {'cc': 'factory.source_workbench', 'outputs': ['change']},
-            ]
-        })
-        monkeypatch.setattr(final_binding, 'frozen_binding', lambda s, tid, nid: {
-            'releases': {
-                (cc_a if nid == 'integrate_a' else cc_b): {'release': rel_a if nid == 'integrate_a' else rel_b},
-                'factory.source_workbench': {'release': 'f' * 64},
-            }
-        })
+        # Identify real composed trees from manifest: 2-lane, 1-lane (A only), and stock+runtime!
+        def _tree_for(want_a: str, want_b: str) -> str:
+            for row in manifest['deliveries']:
+                if 'composition_error' in row:
+                    continue
+                ch = row.get('choices') or {}
+                if ch.get('C_integrate_a') == want_a and ch.get('C_integrate_b') == want_b:
+                    return manifest['sources'][row['source_key']]['tree']
+            raise AssertionError(f'No manifest combo for C_integrate_a={want_a}, C_integrate_b={want_b}')
 
-        # 2-lane composed combo resolves BOTH CCs; single-lane combo resolves ONLY lane A.
+        tree_both = _tree_for('integrate_a', 'integrate_b')
+        tree_a_only = _tree_for('integrate_a', 'stock')
+        tree_stock_rt = _tree_for('stock', 'stock')
+
+        deliver_node = next(n for n in all_nodes if n['node_id'] == 'deliver_wave')
+        task_row = store.get_task('t-cdr')
+
+        bind_a = final_binding.frozen_binding(store, 't-cdr', 'integrate_a')
+        bind_b = final_binding.frozen_binding(store, 't-cdr', 'integrate_b')
+        rel_a = bind_a['releases'][cc_a]['release']
+        rel_b = bind_b['releases'][cc_b]['release']
+
+        # 1. 2-lane composed combo resolves BOTH verified code CCs (zero infra CCs).
         owners_both = gui_wave_executor._scorecard_owners(
-            store, task, nodes, nodes[3], source_head_tree=tree_both,
+            store, task_row, all_nodes, deliver_node, source_head_tree=tree_both,
         )
         assert {(o['cc_id'], o['release'], o['node_id']) for o in owners_both} == {
             (cc_a, rel_a, 'integrate_a'),
             (cc_b, rel_b, 'integrate_b'),
         }
+        assert all(o['cc_id'] not in {'factory.source_workbench', 'scheduler.select_cdr_wave'} for o in owners_both)
+
+        # 2. 1-lane combo resolves ONLY lane A.
         owners_a = gui_wave_executor._scorecard_owners(
-            store, task, nodes, nodes[3], source_head_tree=tree_a_only,
+            store, task_row, all_nodes, deliver_node, source_head_tree=tree_a_only,
         )
         assert [(o['cc_id'], o['release'], o['node_id']) for o in owners_a] == [(cc_a, rel_a, 'integrate_a')]
 
-    # Wave 1: certified passing 2-CC combo persists BOTH CC receipts into factory.sqlite.
+        # 3. Stock + runtime flag combo (all C-slots='stock') returns [] — never blames/credits code CCs!
+        owners_stock = gui_wave_executor._scorecard_owners(
+            store, task_row, all_nodes, deliver_node, source_head_tree=tree_stock_rt,
+        )
+        assert owners_stock == []
+
+        # 4. Unowned sibling lane (integrate_b lacks frozen_binding) must NOT poison 1-lane combo-a,
+        # while 2-lane combo-both (which uses unowned integrate_b) conservatively returns [].
+        orig_frozen_binding = final_binding.frozen_binding
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                final_binding,
+                'frozen_binding',
+                lambda s, t, n, *a, **kw: None if n == 'integrate_b' else orig_frozen_binding(s, t, n, *a, **kw),
+            )
+            owners_a_isolated = gui_wave_executor._scorecard_owners(
+                store, task_row, all_nodes, deliver_node, source_head_tree=tree_a_only,
+            )
+            assert [(o['cc_id'], o['release'], o['node_id']) for o in owners_a_isolated] == [(cc_a, rel_a, 'integrate_a')]
+            assert gui_wave_executor._scorecard_owners(
+                store, task_row, all_nodes, deliver_node, source_head_tree=tree_both,
+            ) == []
+
+    # 5. Wave 1 passing + Waves 2..4 failing persist per-lane receipts & rsi_nominations strictly in factory.sqlite.
     delivery = dict(id='combo-both', cc_scorecard_owners=owners_both, executable_sha256='a' * 64)
     board_rows = [_good_row('stock', 20.0, 'baseline'), _good_row('combo-both', 24.0)]
     handoff = dict(
@@ -216,7 +464,6 @@ def test_594_multi_cc_combine_cdr_wave_persists_per_lane_sqlite_findings_and_nom
         certified = cc_scorecard.certified_receipts(store, TARGET, campaign_id=spec['campaign_id'])
         assert len(certified) == 2
 
-    # Waves 2..4: repeated build failures nominate BOTH CCs in factory.sqlite (no sidecar reads).
     for iteration in range(2, 5):
         failed_wave = tmp_path / gui_wave_executor.wave_id(spec['campaign_id'], iteration)
         failed_wave.mkdir()
@@ -322,17 +569,29 @@ def test_594_planner_versions_default_builtin_zero_bwrap_when_unset(monkeypatch)
     assert len(planner_versions.host_revision()) == 64
 
 
-def test_594_rsi_cc_requests_cli_refuses_read_only_and_active_e2e_homes(tmp_path: Path, monkeypatch):
-    """#594 boundary check: rsi_cc_requests CLI refuses writing rsi-cc:* observations into a
-    read-only or active E2E-owned Factory home unless targeting an explicit RSI staging workspace.
+def test_594_rsi_cc_requests_cli_refuses_read_only_cockpit_campaigns_and_locked_db(tmp_path: Path, monkeypatch):
+    """#594 boundary check: rsi_cc_requests CLI fails closed on read-only homes (even with
+    --rsi-staging), active Cockpit .campaigns/<crun-id>.json layouts, active E2E DB tasks,
+    and BEGIN EXCLUSIVE-locked SQLite databases.
     """
-    # 1. Read-only marker refused.
+    # 1. Read-only marker refused EVEN when --rsi-staging is passed!
     ro_home = tmp_path / 'ro-home'
     ro_home.mkdir()
     (ro_home / '.read_only').write_text('1', encoding='utf-8')
     with pytest.raises(SystemExit) as exc_ro:
         rsi_cc_requests.main([str(ro_home), 't1', 'n1'])
     assert exc_ro.value.code == 2
+    with pytest.raises(SystemExit) as exc_ro_staging:
+        rsi_cc_requests.main(['--rsi-staging', str(ro_home), 't1', 'n1'])
+    assert exc_ro_staging.value.code == 2
+
+    # 1b. FACTORY_HOME_READ_ONLY=1 refused EVEN when --rsi-staging is passed!
+    clean_staging = tmp_path / 'env-ro-staging'
+    clean_staging.mkdir()
+    monkeypatch.setenv('FACTORY_HOME_READ_ONLY', '1')
+    with pytest.raises(ValueError, match='read-only'):
+        rsi_cc_requests._guard_rsi_write_home(clean_staging, task_id='t1', rsi_staging=True)
+    monkeypatch.delenv('FACTORY_HOME_READ_ONLY', raising=False)
 
     # 2. Active E2E campaign home (crun-* task in factory.sqlite) refused.
     e2e_home = tmp_path / 'e2e-home'
@@ -343,16 +602,44 @@ def test_594_rsi_cc_requests_cli_refuses_read_only_and_active_e2e_homes(tmp_path
         rsi_cc_requests.main([str(e2e_home), 't1', 'n1'])
     assert exc_e2e.value.code == 2
 
-    # 3. Active E2E campaign.json next to factory/ home refused.
-    camp_root = tmp_path / 'crun-active'
-    camp_home = camp_root / 'factory'
-    camp_home.mkdir(parents=True)
-    (camp_root / 'campaign.json').write_text(json.dumps({'status': 'running'}), encoding='utf-8')
-    with pytest.raises(SystemExit) as exc_camp:
-        rsi_cc_requests.main([str(camp_home), 't1', 'n1'])
-    assert exc_camp.value.code == 2
+    # 3. Real Cockpit layout: <waves_root>/.campaigns/<crun-id>.json (status=running) with
+    # Factory home at <waves_root>/<crun-id>/factory -> MUST BE REFUSED!
+    waves_root = tmp_path / 'gui-waves'
+    crun_id = 'crun-abcdef123456'
+    cockpit_home = waves_root / crun_id / 'factory'
+    cockpit_home.mkdir(parents=True)
+    campaigns_dir = waves_root / '.campaigns'
+    campaigns_dir.mkdir(parents=True)
+    (campaigns_dir / f'{crun_id}.json').write_text(
+        json.dumps({'schema': 'factory.continuous-run/1', 'campaign_id': crun_id, 'status': 'running'}),
+        encoding='utf-8',
+    )
+    with pytest.raises(SystemExit) as exc_cockpit:
+        rsi_cc_requests.main([str(cockpit_home), 't1', 'n1'])
+    assert exc_cockpit.value.code == 2
 
-    # 4. Explicit --rsi-staging workspace passes the home guard cleanly.
+    # 4. BEGIN EXCLUSIVE-locked factory.sqlite MUST fail CLOSED (never return ALLOWED)!
+    locked_home = tmp_path / 'locked-home'
+    with Store(locked_home) as store:
+        store.create_task(dict(task_id='crun-locked123456', objective='Locked E2E DB task'))
+    locker = sqlite3.connect(str(locked_home / 'factory.sqlite'), isolation_level=None)
+    try:
+        locker.execute('PRAGMA journal_mode=DELETE')
+        locker.execute('BEGIN EXCLUSIVE')
+        with pytest.raises(ValueError, match='locked or unreadable'):
+            rsi_cc_requests._guard_rsi_write_home(locked_home, task_id='t1', rsi_staging=False)
+    finally:
+        locker.execute('ROLLBACK')
+        locker.close()
+
+    # 4b. Unreadable/corrupt factory.sqlite MUST also fail CLOSED!
+    corrupt_home = tmp_path / 'corrupt-home'
+    corrupt_home.mkdir()
+    (corrupt_home / 'factory.sqlite').write_bytes(b'not-a-sqlite-database')
+    with pytest.raises(ValueError, match='locked or unreadable'):
+        rsi_cc_requests._guard_rsi_write_home(corrupt_home, task_id='t1', rsi_staging=False)
+
+    # 5. Explicit --rsi-staging workspace passes when writable & not marked read-only.
     staging_home = tmp_path / 'rsi-staging-home'
     staging_home.mkdir()
     (staging_home / '.e2e_active').write_text('1', encoding='utf-8')

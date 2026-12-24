@@ -7,6 +7,7 @@ import type { NodeExecutionFacts } from './views/ccActivityModel';
 import { useCapsuleResource } from './cc/useCapsuleResource';
 import { DataViewer } from './views/DataViewer';
 import { PlannerNodeComparison } from './views/PlannerEvidence';
+import { safeIsoTimestamp } from './cockpit/CockpitErrorBoundary';
 import { evidenceRecord, evidenceText } from './views/nodeEvidenceModel';
 import './factoryReplayEvidence.css';
 
@@ -206,11 +207,12 @@ function recordedEvents(detail: RunDetail): RecordedEvent[] {
 
 function EventRow({ row, initiallyOpen }: { row: RecordedEvent; initiallyOpen: boolean }) {
   const [open, setOpen] = useState(initiallyOpen);
+  const timeIso = row.time !== undefined ? safeIsoTimestamp(row.time, '') : '';
   return (
     <li data-testid="factory-runs-recorded-event" data-variant={row.id}>
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary data-testid="factory-runs-recorded-event-toggle">
-          {row.time !== undefined && <time dateTime={new Date(row.time).toISOString()}>{new Date(row.time).toISOString().replace('T', ' ').replace('Z', ' UTC')}</time>}
+          {timeIso && <time dateTime={timeIso}>{timeIso.replace('T', ' ').replace('Z', ' UTC')}</time>}
           <code>{row.kind}</code>
           <span>{row.summary}</span>
         </summary>

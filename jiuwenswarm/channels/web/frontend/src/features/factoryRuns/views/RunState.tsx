@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { CircleAlert, CircleDot, GitBranch, Hourglass, Pause, Square } from 'lucide-react';
 import type { RunOperation, RunOperationResult, RunState as RunStateRecord } from '../api';
 import { StructuredData } from '../cc/CapsuleMaterial';
+import { safeIsoTimestamp } from '../cockpit/CockpitErrorBoundary';
 import { ReplayLabel } from './NodeEvidence';
 
 const stateLabels: Record<string, string> = {
@@ -60,7 +61,8 @@ function RunStateBanner({ status, live }: { status: RunStateRecord; live: boolea
     return () => window.clearInterval(timer);
   }, [waiting, live]);
   const marker = status.source ? status.markers?.[status.source] : undefined;
-  const since = timestamp(status.since ?? marker?.mtime);
+  const rawSince = status.since ?? marker?.mtime;
+  const sinceIso = safeIsoTimestamp(rawSince, '');
   const jobSince = timestamp(status.job?.since ?? status.since);
   const elapsed = live && Number.isFinite(jobSince) ? (now - jobSince) / 1000 : status.job?.elapsed_seconds;
   const stopped = status.state === 'stopped';
@@ -107,12 +109,12 @@ function RunStateBanner({ status, live }: { status: RunStateRecord; live: boolea
           {status.source}
         </code>
       )}
-      {(status.by || Number.isFinite(since)) && (
+      {(status.by || sinceIso) && (
         <p className="factory-muted" data-testid="factory-runs-state-actor">
           {status.by && <span>{status.by}</span>}
-          {status.by && Number.isFinite(since) && ' · '}
-          {Number.isFinite(since) && (
-            <time dateTime={new Date(since).toISOString()}>{new Date(since).toLocaleString()}</time>
+          {status.by && sinceIso && ' · '}
+          {sinceIso && (
+            <time dateTime={sinceIso}>{new Date(sinceIso).toLocaleString()}</time>
           )}
         </p>
       )}

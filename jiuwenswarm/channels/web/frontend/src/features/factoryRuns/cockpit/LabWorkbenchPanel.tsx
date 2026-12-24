@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Download, Eye, FileText } from 'lucide-react';
+import { safeIsoTimestamp } from './CockpitErrorBoundary';
 import { type CockpitSnapshot, type LabDevice, type LabRequestSummary, type LiveBenchmarkPoint } from './cockpitApi';
 import {
   extractArmComparisonRows,
@@ -87,9 +88,10 @@ function DeviceQueue({ devices, shared }: { devices: LabDevice[]; shared?: numbe
                   <td>{device.queue_depth}</td>
                   <td className="ck-mono">{device.lease_owner ?? (device.state === 'idle' ? 'None' : 'Unknown')}</td>
                   <td className="ck-mono">
-                    {device.observed_at
-                      ? new Date(device.observed_at).toISOString().slice(0, 19).replace('T', ' ')
-                      : 'Unknown'}
+                    {(() => {
+                      const iso = safeIsoTimestamp(device.observed_at, '');
+                      return iso ? iso.slice(0, 19).replace('T', ' ') : 'Unknown';
+                    })()}
                   </td>
                 </tr>
               ))}

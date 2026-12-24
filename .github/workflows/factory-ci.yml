@@ -44,6 +44,12 @@ jobs:
             tests/unit/test_ifbench_held_out_quality.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
             tests/factory/test_bluezone_fast_screen.py \
+            tests/factory/test_bluezone_runtime_prebuild.py \
+            tests/factory/test_lab_gpu_targets.py \
+            tests/factory/test_lab_resource_lifecycle.py \
+            tests/factory/test_lab_dispatcher.py \
+            tests/factory/test_cc_290_roi_scorecard_lifecycle.py::test_device_evidence_is_bound_to_the_target_on_replay \
+            tests/factory/test_node_check.py::test_bluezone_custody_checks_the_captured_runtime_diff_before_verification \
             tests/factory/test_kernel_profile.py \
             tests/factory/test_kernel_delivery.py \
             tests/factory/test_fresh_bluezone_kernel_profile.py \

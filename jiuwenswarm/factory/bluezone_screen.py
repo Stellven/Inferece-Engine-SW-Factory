@@ -9,8 +9,10 @@ from urllib.request import Request
 
 from .capability_capsules.cuda_op_timer.run import HTTP
 from .contract_v2 import HOST_PATH
-from .fresh_bluezone import RUNTIME_SWITCHES, runtime_launch
+from .fresh_bluezone import RUNTIME_FILE, RUNTIME_SWITCHES, speculation_launch
 from .lab_quality import requires_quality
+from .scheduler_direct import _OPT_OUT_OR_DEBUG_TOKENS
+from .targets import BLUEZONE, lab_profile
 
 SCREEN = 'screen'
 REFERENCES = 'stock-references'
@@ -24,6 +26,7 @@ ENV_KEY_RE = re.compile(r'\A[A-Z][A-Z0-9_]{1,96}\Z')
 SAFE_ENV_KEY_RE = re.compile(r'\A(?:LLAMA|GGML|AI4R|FACTORY_OPT)_[A-Z0-9_]{1,64}\Z')
 ENV_VALUE_RE = re.compile(r'\A[A-Za-z0-9._:+,-]{1,128}\Z')
 MAX_ENV_VALUE_LEN = 128
+MAX_RUNTIME_BYTES = 4096
 MAX_ACTIVATION_MARKERS = 32
 MAX_MARKER_LEN = 128
 
@@ -91,6 +94,8 @@ def _validate_env_key(key, allowed):
         raise ValueError(f'Forbidden Bluezone runtime environment variable: {key}')
     if not (SAFE_ENV_KEY_RE.fullmatch(key) or key in allowed):
         raise ValueError(f'Unsupported Bluezone runtime environment variable: {key}')
+    if any(token in key for token in _OPT_OUT_OR_DEBUG_TOKENS):
+        raise ValueError(f'Disallowed Bluezone opt-out or debug runtime environment variable: {key}')
 
 
 def _validate_env_value(key, value):
@@ -161,7 +166,7 @@ def _canonical_flags(values):
             if value not in _KV_CACHE_TYPES:
                 raise ValueError('Unsupported Bluezone runtime argument')
         else:
-            raise ValueError('Unsupported Bluezone runtime argument')
+            raise ValueError(f'Unsupported Bluezone runtime argument: {raw_flag!r}')
         canonical[flag] = value
     return canonical
 
@@ -201,7 +206,7 @@ def _speculation(flags, env):
         spec = dict(mode=mode, lookup=int(lookup), batch=int(proposals) + 1)
     if env.get('LLAMA_M6_MAMBA_SPEC_EXACT') == '1':
         spec['exact'] = True
-    args, switches = runtime_launch({'speculation': spec})
+    args, switches = speculation_launch(spec)
     for flag, value in zip(args[::2], args[1::2], strict=True):
         if flags.pop(flag, None) != value:
             raise ValueError('Bluezone ngram settings differ from the capsule')
@@ -249,17 +254,43 @@ def arm_runtime(arm, *, allowed_env_keys=None):
     return runtime
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f'Duplicate field {key!r}')
+        fields[key] = value
+    return fields
+
+
+def validate_runtime_file(blob_bytes, *, mode='managed'):
+    """Validate the exact source blob. Return the settings retained in the build receipt."""
+    if len(blob_bytes) > MAX_RUNTIME_BYTES:
+        raise ValueError(f'{RUNTIME_FILE} exceeds {MAX_RUNTIME_BYTES} bytes')
+    try:
+        runtime = json.loads(blob_bytes.decode('utf-8'), object_pairs_hook=_unique_fields)
+        launch(runtime)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f'{RUNTIME_FILE} ({mode}): {exc}') from exc
+    return runtime
+
+
 def launch(runtime, *, allowed_env_keys=None):
-    if not isinstance(runtime, dict) or runtime.keys() - _RUNTIME_KEYS:
+    if not isinstance(runtime, dict):
         raise ValueError('Invalid Bluezone runtime settings')
+    for key in runtime:
+        if key not in _RUNTIME_KEYS:
+            raise ValueError(f'Invalid Bluezone runtime settings: unknown field {key!r}')
     allowed = _normalize_allowed_env_keys(allowed_env_keys)
     flags = _flags(runtime.get('launch', {}))
     switches = runtime.get('switches', {})
-    if not isinstance(switches, dict) or any(type(v) is not bool for v in switches.values()):
+    if not isinstance(switches, dict):
         raise ValueError('Bluezone runtime switches must be booleans')
     env_map = {}
     for key, enabled in switches.items():
         _validate_env_key(key, allowed)
+        if type(enabled) is not bool:
+            raise ValueError(f'Bluezone runtime switches must be booleans: {key}')
         env_map[key] = '1' if enabled else '0'
     extra_env = runtime.get('env', {})
     validated_extra = validate_runtime_env(extra_env, allowed_env_keys=allowed_env_keys)
@@ -267,14 +298,14 @@ def launch(runtime, *, allowed_env_keys=None):
         if key in env_map and env_map[key] != value:
             raise ValueError(f'Conflicting Bluezone runtime environment variable: {key}')
         env_map[key] = value
-    if 'activation_markers' in runtime and runtime['activation_markers'] is not None:
+    if 'activation_markers' in runtime:
         validate_activation_markers(runtime['activation_markers'])
     spec_args = []
     if 'speculation' in runtime:
-        spec_args, spec_env = runtime_launch({'speculation': runtime['speculation']})
+        spec_args, spec_env = speculation_launch(runtime['speculation'])
         for key, value in spec_env.items():
             if key in env_map and env_map[key] != value:
-                raise ValueError('Conflicting Bluezone speculation environment')
+                raise ValueError(f'Conflicting Bluezone speculation environment: {key}')
             env_map[key] = value
     return spec_args + flags, env_map
 
@@ -320,11 +351,12 @@ def delivery_key(row, *, allowed_env_keys=None):
             tuple(args), tuple(sorted(env.items())))
 
 
-def verified_finalist(row, gpus):
+def verified_finalist(row, gpus, *, target_profile=BLUEZONE):
+    expected = lab_profile(target_profile).expected_gpu_count
     results = row.get('gpu_results')
     samples = results.get(SCREEN) if isinstance(results, dict) else None
     return (row.get('screen_ok') is True and row.get('status') == 'certified'
-            and isinstance(samples, list) and len(samples) == len(gpus) == 2
+            and isinstance(samples, list) and len(samples) == len(gpus) == expected
             and {s.get('gpu') for s in samples if isinstance(s, dict)
                  and s.get('parity') is True and 'error' not in s} == gpus)
 
@@ -419,13 +451,15 @@ def stock_references(measure, *, include_screen=True):
     return references
 
 
-def screen_wave(pool, measure_pair, stock, contenders, rank):
+def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=BLUEZONE):
     """Shortlist with same-device deltas. Never synthesize a Tier 1 or 2 record."""
     start = time.monotonic()
     base, refs = measure_pair(pool, stock, SCREEN)
     reference_seconds = time.monotonic() - start
-    if len(refs) != 2 or not all(row['parity'] for row in base):
-        raise RuntimeError('Incomplete two-GPU stock screen')
+    target = lab_profile(target_profile)
+    if (len(refs) != target.expected_gpu_count or len(base) != len(refs)
+            or {row['gpu'] for row in base if row['parity'] is True} != refs.keys()):
+        raise RuntimeError(f'Incomplete {target.name} stock screen')
     screens, ranking = {}, []
     for candidate in contenders:
         name = candidate['id']
@@ -442,7 +476,7 @@ def screen_wave(pool, measure_pair, stock, contenders, rank):
             ranking.append(dict(id=name, gpu_results={'screen': rows}))
         screens[name] = dict(id=name, status=status, screen_ok=ok, stage1_ok=None, parity=None,
                              gpu_results={'screen': rows})
-    selected = [row['id'] for row in rank(ranking, base, tier=SCREEN)]
+    selected = [row['id'] for row in rank(ranking, base, tier=SCREEN, target_profile=target.name)]
     for name in selected:
         screens[name]['status'] = 'shortlisted'
     summary = dict(stock=base, selected=selected, seconds=time.monotonic() - start,

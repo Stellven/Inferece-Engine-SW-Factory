@@ -1,11 +1,15 @@
 """Explicit hardware identities shared by requests, labels and admission."""
+from dataclasses import dataclass
 import os
+
+BLUEZONE = 'bluezone-sm89'
+SPARK = 'spark-gb10'
 
 PROFILES = {
     'x86-64-cpu': {'architecture': 'amd64'},
-    'bluezone-sm89': {'architecture': 'amd64', 'cuda': '12.8', 'sm': '89'},
+    BLUEZONE: {'architecture': 'amd64', 'cuda': '12.8', 'sm': '89'},
     'jetson-orin': {'architecture': 'arm64', 'cuda': '12.6', 'sm': '87'},
-    'spark-gb10': {'architecture': 'arm64', 'cuda': '13', 'sm': '121'},
+    SPARK: {'architecture': 'arm64', 'cuda': '13', 'sm': '121'},
 }
 
 def uses_native_x86(profile, engine=None):
@@ -62,7 +66,7 @@ HARDWARE_SPECS = {
         'launch_overhead_ms': 3.5,
         'cuda_graph_launch_ms': 3.5,
     },
-    'bluezone-sm89': {
+    BLUEZONE: {
         'peak_bw_gbs': 736.0,
         'usable_vram_gib': 16.0,
         'gpu_count': 2,
@@ -86,7 +90,7 @@ HARDWARE_SPECS = {
         'launch_overhead_ms': 2.8,
         'cuda_graph_launch_ms': 0.45,
     },
-    'spark-gb10': {
+    SPARK: {
         'peak_bw_gbs': 273.0,
         'usable_vram_gib': 121.69,
         'gpu_count': 1,
@@ -105,6 +109,39 @@ def hardware_spec(target) -> dict:
     """Return declarative roofline & memory specs for a registered target profile."""
     name = profile(target)
     return dict(HARDWARE_SPECS[name])
+
+
+# Provisioned memory differs from the usable budget in the roofline model.
+# Lab inventory must not become part of the signed image labels in PROFILES.
+_LAB_INVENTORY = {
+    BLUEZONE: (16376, frozenset({'granite', 'lfm2.5', 'nsys', 'ncu'})),
+    SPARK: (131072, frozenset({'mimo'})),
+}
+_MACHINES = {'amd64': ('x86_64',), 'arm64': ('aarch64', 'arm64')}
+
+
+@dataclass(frozen=True)
+class LabProfile:
+    name: str
+    machine: tuple[str, ...]
+    cuda_arch: str
+    expected_gpu_count: int
+    vram_mib_per_gpu: int
+    capabilities: frozenset[str]
+
+    def check_gpus(self, gpus):
+        if len(gpus) != self.expected_gpu_count or len(set(gpus)) != self.expected_gpu_count:
+            raise ValueError(f'{self.name} requires {self.expected_gpu_count} distinct GPUs')
+
+
+def lab_profile(target) -> LabProfile:
+    """Resolve a native GPU Lab target without guessing from the available devices."""
+    name = profile(target)
+    if name not in _LAB_INVENTORY:
+        raise ValueError(f'Unsupported GPU Lab target: {name}')
+    spec = PROFILES[name]
+    return LabProfile(name, _MACHINES[spec['architecture']], spec['sm'], HARDWARE_SPECS[name]['gpu_count'],
+                      *_LAB_INVENTORY[name])
 
 
 def _positive_float(value) -> float | None:

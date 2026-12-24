@@ -24,6 +24,20 @@ def paired_receipts(cc, deltas):
     return [receipt(cc, wave, delta) for wave, delta in enumerate(deltas, 1)]
 
 
+def test_device_evidence_is_bound_to_the_target_on_replay():
+    from jiuwenswarm.factory.cc_scorecard import compute_scorecard
+
+    spark = 'spark-gb10'
+    row = dict(receipt('test.a', 1, target=spark),
+               device_pairs=[dict(gpu='gb10', control=20, candidate=21)])
+    score = compute_scorecard([row], releases=RELEASES, target_profile=spark)
+    assert score['capsules'][RELEASES['test.a']]['best_speedup'] == 21 / 20
+    with pytest.raises(ValueError, match='device measurements'):
+        compute_scorecard([dict(row, target_profile=TARGET)], releases=RELEASES, target_profile=TARGET)
+    with pytest.raises(ValueError, match='device measurements'):
+        compute_scorecard([dict(row, candidate_tok_s=42)], releases=RELEASES, target_profile=spark)
+
+
 def test_scorecard_replays_deterministically_from_multiple_waves(tmp_path):
     from jiuwenswarm.factory.cc_scorecard import write_scorecard
 

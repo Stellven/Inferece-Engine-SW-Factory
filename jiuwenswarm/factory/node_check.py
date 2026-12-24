@@ -990,6 +990,22 @@ def working_diff(checkout, *, base=None, read_only=False):
         raise CheckError(str(exc)) from exc
 
 
+def _check_bluezone_runtime(store, request, diff, patch):
+    from .bluezone_runtime import runtime_from_patch
+    from .fresh_bluezone import RUNTIME_FILE
+
+    # Native working diffs have canonical Git paths. Explicit patches can quote paths.
+    if request['working'] and RUNTIME_FILE.encode() not in diff:
+        return
+    task = store.get_task(request['task_id'])
+    if task.get('target') != 'bluezone-sm89' or (task.get('constraints') or {}).get('lab_delivery') != 'custody':
+        return
+    try:
+        runtime_from_patch(request['checkout'], request['head'], patch)
+    except ValueError as exc:
+        raise CheckError(str(exc)) from exc
+
+
 def _diff_base(host, task, checkout):
     """Return HEAD and the candidate's preimage, including any accepted ancestor merges."""
     head = _git(checkout, 'rev-parse', 'HEAD')
@@ -3881,6 +3897,7 @@ class NodeChecks:
             if request['kind'] == 'diff':
                 artifacts.append(self.store.put_artifact(task_id, f'node-check-{request["key"][:24]}-diff', diff,
                                                          'text/x-diff', None)['artifact_id'])
+                _check_bluezone_runtime(self.store, request, diff, work / 'patch.diff')
             else:
                 values['refs'] = request['refs']
             if request['verifier']:

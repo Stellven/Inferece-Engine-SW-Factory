@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ from zipfile import BadZipFile, ZipFile
 from . import bluezone_runtime, lab_build, plan_ir, tla_check
 from .release_gate.contract import MODEL, SHAPE, SMOKE_SHAPE, TARGET, DIGEST, cells_for, matches
 from .release_gate.deployment import verify_model
+from .targets import lab_profile
 from .variant_matrix import parse_dimension_shape
 
 MODE = 'fresh_bluezone_q4'
@@ -114,24 +116,34 @@ def _object(path):
     return value
 
 
+def _seed_runtime(runtime):
+    """Old seed receipts may encode environment values as JSON scalars."""
+    if not isinstance(runtime, dict) or not isinstance(runtime.get('env'), dict):
+        return runtime
+    env = {}
+    for key, value in runtime['env'].items():
+        if isinstance(value, bool):
+            value = str(int(value))
+        elif isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
+            value = str(value)
+        env[key] = value
+    return dict(runtime, env=env)
+
+
 def runtime_launch(runtime):
+    from .bluezone_screen import launch
+
+    return launch(_seed_runtime(runtime))
+
+
+def speculation_launch(spec):
     from .capability_capsules.speculative_decode_suite.run import configuration
 
-    if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'speculation'}:
-        raise ValueError('Invalid Bluezone runtime settings')
-    switches = runtime.get('switches', {})
-    if (not isinstance(switches, dict) or switches.keys() - RUNTIME_SWITCHES
-            or any(type(value) is not bool for value in switches.values())):
-        raise ValueError('Bluezone runtime switches must be allowlisted booleans')
-    env = {name: str(int(enabled)) for name, enabled in switches.items()}
-    if 'speculation' not in runtime:
-        return [], env
-    spec = runtime['speculation']
     if (not isinstance(spec, dict) or spec.keys() - {'mode', 'batch', 'lookup', 'exact'}
             or 'batch' not in spec or spec.get('mode') not in ('ngram-mod', 'ngram-cache', 'ngram-simple', 'ngram-map-k')):
         raise ValueError('Bluezone allows bounded self-speculation through the ngram modes')
     selected = configuration(**spec)
-    return selected['argv'], dict(env, **selected['env'])
+    return selected['argv'], selected['env']
 
 
 def _build_pin(source, binary, evidence):
@@ -199,10 +211,12 @@ def inputs():
     except subprocess.SubprocessError:
         raise ValueError('Unable to validate the configured Bluezone source lineage') from None
     runtime = evidence['seed_runtime']
-    runtime_launch(runtime)
     if os.environ.get('FACTORY_BLUEZONE_SEED_RUNTIME'):
         if _object(_path('FACTORY_BLUEZONE_SEED_RUNTIME')) != runtime:
             raise ValueError('Configured Bluezone seed runtime differs from its build evidence')
+    from .bluezone_screen import launch
+    runtime = _seed_runtime(runtime)
+    launch(runtime)
     return Inputs(files, seed_source, seed_binary,
                   {'model': MODEL, 'stock': stock, 'seed': seed, 'seed_runtime': runtime,
                    'cuda_runtime_libraries': bluezone_runtime.cuda_library_manifest(files['cuda'])})
@@ -360,7 +374,7 @@ def verify_matrix(handoff, board, expected_inputs):
     gpu_ids = set(handoff['gpu_ids'])
     stock = [row for row in board['results'] if row.get('role') == 'baseline']
     measured = [row for row in results if _measured_tiers(row, gpu_ids)]
-    if (len(gpu_ids) != 2 or len(stock) != 1
+    if (len(gpu_ids) != lab_profile(TARGET).expected_gpu_count or len(stock) != 1
             or stock[0].get('parity') is not True or stock[0].get('stage1_ok') is not True
             or stock[0].get('quant') != MODEL['quant'] or not _measured_tiers(stock[0], gpu_ids)
             or not measured

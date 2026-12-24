@@ -3,12 +3,38 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import tempfile
 
 from .lab_build import sha256_file
 
 
 LIBRARY = re.compile(r'[A-Za-z0-9_+.-]+\.so(?:\.[A-Za-z0-9_+.-]+)?')
 EXECUTABLE = '@executable'
+
+
+def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
+    """Read the post-image from the sealed patch, without checking out or running candidate code."""
+    from .bluezone_screen import MAX_RUNTIME_BYTES, RUNTIME_FILE, validate_runtime_file
+    from .lab_build import _git
+
+    # Borrow the base objects without writing to the Actor's checkout or the Lab mirror.
+    with tempfile.TemporaryDirectory(prefix='bluezone-runtime-') as scratch:
+        objects = _git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+        _git(scratch, 'init', '-q', '--bare', '--template=')
+        (Path(scratch) / 'objects/info/alternates').write_text(objects + '\n')
+        _git(scratch, 'read-tree', base)
+        if patch.stat().st_size:
+            _git(scratch, 'apply', '--cached', '--whitespace=nowarn', str(patch.resolve()))
+        tree = _git(scratch, 'write-tree')
+        if expected_tree is not None and tree != expected_tree:
+            raise ValueError('Bluezone runtime source differs from the admitted tree')
+        entry = _git(scratch, 'ls-tree', '-l', tree, '--', RUNTIME_FILE)
+        if not entry:
+            return None
+        permissions, kind, oid, size = entry.split('\t', 1)[0].split()
+        if (permissions, kind) != ('100644', 'blob') or int(size) > MAX_RUNTIME_BYTES:
+            raise ValueError(f'{RUNTIME_FILE} must be a regular 100644 file of at most {MAX_RUNTIME_BYTES} bytes')
+        return validate_runtime_file(_git(scratch, 'cat-file', 'blob', oid, binary=True), mode=mode)
 
 
 def library_manifest(binary):

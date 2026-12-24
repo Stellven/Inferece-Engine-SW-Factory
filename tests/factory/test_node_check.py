@@ -105,6 +105,30 @@ def test_spec_validation():
             validate_spec(bad)
 
 
+@pytest.mark.parametrize('explicit', [True, False])
+def test_bluezone_custody_checks_the_captured_runtime_diff_before_verification(setup, monkeypatch, tmp_path, explicit):
+    from jiuwenswarm.factory.fresh_bluezone import RUNTIME_FILE
+
+    store, ccs, checkout = setup
+    task = dict(store.get_task('t'), target='bluezone-sm89', constraints={'lab_delivery': 'custody'})
+    monkeypatch.setattr(store, 'get_task', lambda task_id: task)
+    (checkout / RUNTIME_FILE).write_text('{"LLAMA_BLUEZONE_CUDA_DECODE":true}')
+    patch = None
+    if explicit:
+        patch = tmp_path / 'submitted.diff'
+        patch.write_bytes(node_check.working_diff(checkout))
+        (checkout / RUNTIME_FILE).write_text('{}')
+    index = (checkout / '.git' / 'index').read_bytes()
+    reviewer = Reviewer(PASS)
+    result = checks(store, ccs, reviewer).start('t', 'integrate', checkout=checkout, diff_path=patch, background=False)
+    assert not result['passed'] and 'LLAMA_BLUEZONE_CUDA_DECODE' in result['reason']
+    assert result['verifier'] is None and not reviewer.prompts
+    assert (checkout / '.git' / 'index').read_bytes() == index
+    (checkout / RUNTIME_FILE).write_text('{"launch":{"-fa":"on"}}')
+    (checkout / 'a.c').write_text('int a = 1; /* COMPILES */\n')
+    assert checks(store, ccs, reviewer).start('t', 'integrate', checkout=checkout, background=False)['passed']
+
+
 def test_node_needs_its_latest_passing_check(setup):
     store, ccs, checkout = setup
     with pytest.raises(ValueError, match='needs a passing node check'):

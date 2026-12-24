@@ -15,8 +15,11 @@ import time
 
 from . import bluezone_screen as screen
 from .bluezone_runtime import verify_libraries
-from .gui_wave_isolation import lab_command
+from .gui_wave_isolation import check_gpu_release, gpu_snapshot, lab_command
 from .lab_build import sha256_file
+from .lab_diagnostics import warn
+from .lab_process import exit_status, start_group, stop_group
+from .targets import BLUEZONE, lab_profile
 
 DRIVER = 'bluezone-resident'
 # Only the server's common_init_result borrows weights. The library must keep
@@ -96,15 +99,15 @@ def _close(process):
     if process is None:
         return
     try:
-        process.stdin.close()
-        code = process.wait(timeout=8)
+        try:
+            process.stdin.close()
+            exit_status(process, timeout=8)
+        finally:
+            code = stop_group(process)
         if code:
             detail = process.stderr.read(4096).decode(errors='replace')[-420:] if process.stderr else ''
             raise RuntimeError(f'Resident worker exit={code} {detail}')
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
         process.stdout.close()
         if process.stderr:
             process.stderr.close()
@@ -120,16 +123,23 @@ def validate_visit(receipt, visit):
         raise ValueError('Resident weights or context lifecycle disagrees with this visit')
 
 
-def verified_residency(candidate, row, *, screened):
+def verified_residency(candidate, row, *, screened, target_profile=BLUEZONE):
     """Require a pinned driver and a new, released context for each paired visit."""
     pin = candidate.get('resident')
     driver = pin.get('driver_sha256') if isinstance(pin, dict) else None
     if not isinstance(driver, str) or not re.fullmatch('[0-9a-f]{64}', driver):
         return False
+    expected = lab_profile(target_profile).expected_gpu_count
+    devices = None
     seen = set()
     stages = (screen.SCREEN, 'tier1', 'tier2') if screened else ('tier1', 'tier2')
     for stage in stages:
-        for sample in row['gpu_results'].get(stage, ()):
+        samples = row['gpu_results'].get(stage, ())
+        current = {sample['gpu'] for sample in samples if isinstance(sample, dict) and sample.get('gpu')}
+        if len(samples) != expected or len(current) != expected or (devices is not None and current != devices):
+            return False
+        devices = current
+        for sample in samples:
             info = sample.get('resident')
             if not isinstance(info, dict) or info.get('driver_sha256') != driver:
                 return False
@@ -141,7 +151,7 @@ def verified_residency(candidate, row, *, screened):
             except ValueError:
                 return False
             seen.add((sample['gpu'], session, visit))
-    return len(seen) == 2 * len(stages)
+    return len(seen) == expected * len(stages)
 
 
 def isolated(binary, model, cuda, gpu):
@@ -149,8 +159,6 @@ def isolated(binary, model, cuda, gpu):
     from . import gui_wave_lab as lab
 
     driver = binary.parent / DRIVER
-    host = '127.0.0.2'
-    endpoint = f'http://{host}:{lab.PORT}'
     inputs = dict(model=model, cuda=cuda)
     engine, env = None, None
     try:
@@ -159,12 +167,12 @@ def isolated(binary, model, cuda, gpu):
             tier = request['tier']
             if tier not in (screen.SCREEN, 1, 2):
                 raise ValueError('Invalid resident tier')
-            args, current = lab._server(binary, inputs, gpu, host, request['runtime'])
+            args, current, endpoint = lab.isolated_server(binary, inputs, gpu, request['runtime'])
             if any(not s or '\n' in s or '\r' in s or '\0' in s for s in args):
                 raise ValueError('Invalid resident argument')
             if engine is None:
                 env = current
-                engine = subprocess.Popen([driver, model], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                engine = start_group([driver, model], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             if current != env:
                 raise ValueError('Changing a resident environment requires a new process')
             start = time.monotonic()
@@ -191,17 +199,21 @@ class _Card:
 
     def __init__(self):
         self.process = self.key = None
+        self.device = None
         self.log = None
         self.sessions = self.visit = 0
 
     def close(self):
         process, self.process, self.key = self.process, None, None
+        device, self.device = self.device, None
         try:
             _close(process)
         finally:
             if self.log:
                 self.log.close()
                 self.log = None
+            if device is not None:
+                check_gpu_release(*device)
 
     def measure(self, candidate, inputs, gpu, device, tier):
         binary = candidate['binary']
@@ -217,9 +229,10 @@ class _Card:
                                ('resident', binary, inputs['model'], inputs['cuda'], gpu),
                                readonly=(binary.parent, inputs['model'], inputs['cuda']),
                                devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'))
+            baseline = gpu_snapshot(gpu)
             self.log = tempfile.TemporaryFile()
-            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=self.log)
+            self.process = start_group(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+            self.device = gpu, baseline
             self.key, self.visit = key, 0
             self.sessions += 1
         try:
@@ -252,8 +265,8 @@ class _Card:
             # A broken session must never contribute another sample.
             try:
                 self.close()
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                warn('close_resident', exc, gpu=gpu, session=self.sessions)
             raise
 
 

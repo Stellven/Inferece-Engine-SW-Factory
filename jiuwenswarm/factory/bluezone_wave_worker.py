@@ -43,6 +43,8 @@ def _verified_binary(builds, owner, row, build, *, resident, target_profile):
 
 def _contender(row, build, binary, *, managed, resident):
     candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
+    if 'substantive_patch_ok' in build:
+        candidate['substantive_patch_ok'] = build['substantive_patch_ok']
     if 'measurement_delivery' in row:
         fresh_bluezone.runtime_launch(build['runtime'])
     if managed or 'measurement_delivery' in row:
@@ -186,7 +188,7 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
                     candidate['binary'] = staged
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
-                       'error': str(exc)[:600]}
+                       'error': lab_build.build_diagnostic(exc)}
             if measured:
                 failure.update(cell=row['cell'], quant=delivery['quant'])
             write_json(build_path, {**failure, 'release_scope': row['release_scope']} if release else failure)

@@ -1813,6 +1813,10 @@ def dispatch(store, task_id, operation, inputs):
     else:
         host = store
     manager = LabManager(host)
+    if operation == 'lane_probe':
+        from .lab_lane_probe import request_probe
+        fields(inputs, {'arm', 'probe_id'})
+        return request_probe(manager, task_id, **inputs)
     if operation == 'source_bundle':
         fields(inputs, {'checkout', 'base', 'recipe', 'repository', 'include_base', 'worktree', 'deps', 'extra_flags',
                         'receipt', 'expected_head_tree'},

@@ -1995,8 +1995,7 @@ class FactoryLoopAdapter:
                     'parity': cand.parity,
                     'stage1': cand.stage1,
                     **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
-                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
-                       or cand.data.get('status') == 'tier1_only'
+                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.LAB_OUTCOMES
                        else {}),
                     'eligible': cand.eligible and not partial,
                     'is_pareto': is_pareto and not partial,

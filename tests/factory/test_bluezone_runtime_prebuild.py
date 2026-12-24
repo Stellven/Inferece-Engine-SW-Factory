@@ -20,7 +20,7 @@ VALID = {
 }
 
 
-def _bundle(tmp_path, content, *, base=None, executable=False, buildable=False):
+def _bundle(tmp_path, content, *, base=None, executable=False, buildable=False, code=None):
     src = tmp_path / 'source'
     src.mkdir()
 
@@ -40,6 +40,8 @@ def _bundle(tmp_path, content, *, base=None, executable=False, buildable=False):
         path.write_bytes(base)
     git('add', '-A')
     git('commit', '--allow-empty', '-qm', 'base')
+    if code is not None:
+        (src / 'kernel.cu').write_text(code)
     if content is None:
         path.unlink(missing_ok=True)
     else:
@@ -107,6 +109,45 @@ def test_build_uses_final_tree_even_when_no_cached_checkout_exists(tmp_path, mon
     assert receipt.get('runtime') == expected
     assert ('runtime' in receipt) == (expected is not None)
     assert receipt['runtime_libraries'] == {}
+
+
+@pytest.mark.parametrize('code,expected', [
+    ('static bool logged = false;\nif (!logged) {\n logged = true;\n GGML_LOG_INFO("active");\n}\n', False),
+    ('// diagnostics only\nfprintf(stderr, "active");\n', False),
+    ('if (enabled) { GGML_LOG_INFO("active"); }\n', False),
+    ('GGML_LOG_INFO("%s",\n    marker);\n', False),
+    ('GGML_LOG_INFO("active; parameters loaded");\n', False),
+    (r'GGML_LOG_INFO("active \"; // \""); /* comment; */', False),
+    ('GGML_LOG_INFO(R"msg(active "; parameters)msg");\n', False),
+    ('if (getenv("LLAMA_PRINT")) { GGML_LOG_INFO("active"); }\n', False),
+    ('if (trace && (n > 0))\n  std::cerr << "active;" << n << std::endl;\n', False),
+    ('if (getenv("LOG")) { GGML_LOG_INFO("active;"); compute(); }\n', True),
+    ('/* comment; */ output[0] = 42;\n', True),
+    ('if (enabled) {\n    compute();\n    GGML_LOG_INFO("done;");\n}\n', True),
+    ('GGML_LOG_INFO("active"); output[i] += a[i] * b[i];\n', True),
+    ('if (enabled) { compute(); }\n', True),
+    ('GGML_LOG_INFO("active");\noutput[i] += a[i] * b[i];\n', True),
+    (None, None),
+])
+def test_build_classifies_verified_changes_independently_of_runtime(tmp_path, monkeypatch, code, expected):
+    bundle = _bundle(tmp_path, json.dumps(VALID).encode(), code=code)
+    monkeypatch.setattr(lab_build, 'assemble', Mock(return_value=dict(app=str(tmp_path))))
+    receipt = gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, 'managed')
+    assert receipt['runtime'] == VALID and receipt['substantive_patch_ok'] is expected
+
+
+@pytest.mark.parametrize('substantive,runtime,eligible', [
+    (None, {}, False), (None, {'launch': {'-fa': 'on'}}, True), (False, {'launch': {'-fa': 'on'}}, False),
+    (True, {}, True),
+])
+def test_worker_distinguishes_runtime_experiments_from_trivial_patches(tmp_path, substantive, runtime, eligible):
+    from jiuwenswarm.factory import bluezone_wave_worker as worker
+
+    build = dict(executable_sha256='a' * 64, runtime_libraries={}, runtime=runtime, substantive_patch_ok=substantive)
+    arm = worker._contender({}, build, tmp_path / 'server', managed=True, resident=False)
+    row = {}
+    gui_wave_lab._activation(row, arm, [])
+    assert (row.get('status') != 'inactive') is eligible
 
 
 @pytest.mark.parametrize('base', [b'{}', b'{"env":{"LLAMA_DEBUG_KERNEL":"1"}}'], ids=['modified', 'inherited'])

@@ -4,8 +4,9 @@ import ctypes
 import json
 import math
 import os
+import re
 import socket
-from statistics import mean, median
+from statistics import mean, median, stdev
 import subprocess
 import sys
 import tempfile
@@ -85,39 +86,19 @@ WORKLOADS = [
 ]
 
 
-def _client_timings(endpoint, payload, expected, *, record_drafts=False):
-    return screening.streamed_completion(endpoint, payload, expected=expected, record_drafts=record_drafts)
-
-
-def _payload(workload, warmup=False):
+def _payload(workload):
+    # The separate kernel profiler also uses this payload to bind its workload.
     return {
-        'prompt': workload['prompt'], 'n_predict': 16 if warmup else workload['n_predict'], 'temperature': 0, 'seed': 42,
+        'prompt': workload['prompt'], 'n_predict': workload['n_predict'], 'temperature': 0, 'seed': 42,
         'cache_prompt': False, 'return_tokens': True, 'stream': False,
     }
 
 
-def _completion(endpoint, workload, *, warmup=False, single=False, record_drafts=False):
-    name = workload['id']
-    payload = _payload(workload, warmup)
-    if single and warmup:
-        payload['n_predict'] = screening.WINDOW
-    if single and not warmup:
-        sample = screening.streamed_completion(endpoint, payload)
-        if sample is not None:
-            return sample
-    report = _fetch(endpoint + '/completion', payload, timeout=110)
-    ids = report.get('tokens')
-    speed = (report.get('timings') or {}).get('predicted_per_second')
-    if (not isinstance(ids, list) or not 0 < len(ids) <= payload['n_predict']
-            or any(type(token) is not int or token < 0 for token in ids)
-            or not isinstance(report.get('content'), str) or not isinstance(report.get('stop_type'), str)
-            or report.get('stop') is not True or report.get('truncated')
-            or type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
-        raise ValueError(f'{name} returned no valid token stream or decode timing')
-    timings = {} if warmup else _client_timings(endpoint, payload, report, record_drafts=record_drafts)
-    return {'tokens': ids, 'text': report['content'], 'stop_type': report['stop_type'],
-            **({'sampling': 'legacy_fallback'} if single and not warmup else {}),
-            'decode_tok_s': timings.get('client_decode_tok_s', speed), 'server_decode_tok_s': speed, **timings}
+def _completion(endpoint, workload, *, warmup=False):
+    if warmup:
+        # Only the independent RSI experiment runner requests an explicit warmup.
+        workload = {'prompt': 'Count from one to sixteen.', 'n_predict': 16}
+    return screening.streamed_completion(endpoint, _payload(workload))
 
 
 KV = {'k': 'f16', 'v': 'f16'}
@@ -146,7 +127,7 @@ def _server(binary, inputs, gpu, host, runtime=None, *, port=0):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
-               '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(port)]
+               '-ctk', KV['k'], '-ctv', KV['v'], '-lv', '4', '--host', host, '--port', str(port)]
     if runtime:
         args, switches = screening.launch(runtime)
         command.extend(args)
@@ -154,15 +135,70 @@ def _server(binary, inputs, gpu, host, runtime=None, *, port=0):
     return command, env
 
 
+def _marker_pattern(marker):
+    """Match literal tokens, excluding 'inactive' and an explicit 'active = False'."""
+    start = r'(?<!\w)' if marker[0].isalnum() else ''
+    end = r'(?!\w)' if marker[-1].isalnum() else ''
+    return re.compile(start + re.escape(marker) + end + r'(?!\s*[:=]\s*(?i:false|off|0)\b)')
+
+
 def _server_log(path, markers):
-    hits = dict.fromkeys(markers, False)
-    if hits:
+    hits = dict.fromkeys(markers)
+    if hits and not path.is_symlink() and path.is_file():
+        # An empty log is missing evidence, including on the stock side.
+        patterns = {marker: _marker_pattern(marker) for marker in hits}
         with path.open(encoding='utf-8', errors='replace') as stream:
             for line in stream:
-                for marker in hits:
-                    if marker in line:
-                        hits[marker] = True
+                if line.strip():
+                    for marker, pattern in patterns.items():
+                        hits[marker] = hits[marker] or bool(pattern.search(line))
     return dict(file=path.name, activation_markers=hits)
+
+
+def _log_path(directory, arm, tier, gpu, repeat):
+    stage = 'screen' if tier == screening.SCREEN else f'tier{tier}'
+    suffix = '' if repeat == 1 else f'-round{repeat}'
+    return directory / f'{arm}-{stage}-{gpu}{suffix}.log'
+
+
+def _tier_log(paths, markers, *, stock=False):
+    rounds = [_server_log(path, markers) for path in paths]
+    if len(rounds) == 1:
+        return rounds[0]
+    hits = {}
+    for marker in markers:
+        values = [item['activation_markers'][marker] for item in rounds]
+        hits[marker] = None if None in values else (any(values) if stock else all(values))
+    return dict(rounds=rounds, activation_markers=hits)
+
+
+def _device_activation(markers, candidate_log, control_logs):
+    return dict(activation_markers=candidate_log.get('activation_markers'),
+                stock_activation_markers=_tier_log(control_logs, markers, stock=True)['activation_markers'],
+                stock_log=control_logs[0].name, stock_logs=[path.name for path in control_logs])
+
+
+def _activation(row, candidate, devices):
+    """Keep measured parity independent of whether the claimed code was active."""
+    runtime = candidate.get('runtime', {})
+    if 'substantive_patch_ok' in candidate:
+        row['substantive_patch_ok'] = screening.substantive_treatment(candidate)
+    markers = runtime.get('activation_markers')
+    if markers:
+        row['activation_markers'] = list(markers)
+        row['activation_markers_ok'] = (row.get('activation_markers_ok', True)
+                                        and screening.markers_observed(markers, devices))
+    if row.get('substantive_patch_ok') is False or row.get('activation_markers_ok') is False:
+        row['status'] = 'inactive'
+
+
+def _formal_verdict(row, candidate, devices):
+    """A completed mismatch and a missing device measurement have different remedies."""
+    _activation(row, candidate, devices)
+    if any('error' in device for device in devices):
+        row['status'] = 'validation_failed'
+    elif any(device['parity'] is False for device in devices):
+        row['status'] = 'parity_failed'
 
 
 def _ready(engine, endpoint, interval=0.2):
@@ -179,53 +215,46 @@ def _ready(engine, endpoint, interval=0.2):
     raise RuntimeError(f'llama-server did not become healthy on {endpoint} ({reason})')
 
 
-def _measure_stage(endpoint, stage, stream_once, observe=lambda: None, *, record_drafts=False):
-    observe()
-    _completion(endpoint, WORKLOADS[0], warmup=True, single=stream_once)
-    observe()
-    samples = {}
-    short = stage == screening.SCREEN
-    for workload in (screening.probes(WORKLOADS) if short else WORKLOADS):
-        if short or workload['tier'] <= stage:
-            repeats = samples[workload['id']] = []
-            for _ in range(1 if short else stage):
-                repeats.append(_completion(endpoint, workload, single=stream_once, record_drafts=record_drafts))
-                observe()
-    return samples
+def _workloads(stage):
+    if stage == screening.SCREEN:
+        return screening.probes(WORKLOADS)
+    if stage not in (1, 2):
+        raise ValueError('Invalid Lab measurement tier')
+    return [w for w in WORKLOADS if w['tier'] <= stage]
 
 
-def _measure(binary, inputs, gpu, tier, runtime=None, libraries=None, single=False):
+def _measure(binary, inputs, gpu, tier, runtime=None, libraries=None):
+    """One round. Each formal request gets a new server, including its ngram table."""
     from .bluezone_runtime import loaded_libraries, verify_libraries
 
     if libraries is not None:
         app_libraries = {name: digest for name, digest in libraries.items() if '/' not in name}
         verify_libraries(binary, app_libraries)
-    command, env, endpoint = isolated_server(binary, inputs, gpu, runtime)
-    # The isolated driver's stdout carries only the JSON measurement receipt.
-    with process_group(command, env=env, stdin=subprocess.DEVNULL,
-                       stdout=sys.stderr, stderr=subprocess.STDOUT) as engine:
-        _ready(engine, endpoint)
-        loaded, digests = {}, {}
+    loaded, digests, samples = {}, {}, {}
+    workloads = _workloads(tier)
+    # The advisory screen has no repeats and cannot supply a formal timing.
+    batches = [workloads] if tier == screening.SCREEN else ([w] for w in workloads)
+    for batch in batches:
+        command, env, endpoint = isolated_server(binary, inputs, gpu, runtime)
+        with process_group(command, env=env, stdin=subprocess.DEVNULL,
+                           stdout=sys.stderr, stderr=subprocess.STDOUT) as engine:
+            _ready(engine, endpoint)
 
-        def observe_mappings():
-            if libraries is not None:
-                current = loaded_libraries(engine.pid, binary, inputs['cuda'], libraries, digests=digests)
-                if any(loaded.get(name, digest) != digest for name, digest in current.items()):
-                    raise ValueError('Mapped code changed during measurement')
-                loaded.update(current)
+            def observe_mappings():
+                if libraries is not None:
+                    current = loaded_libraries(engine.pid, binary, inputs['cuda'], libraries, digests=digests)
+                    if any(loaded.get(name, digest) != digest for name, digest in current.items()):
+                        raise ValueError('Mapped code changed during measurement')
+                    loaded.update(current)
 
-        def measure_stage(stage, stream_once):
-            return _measure_stage(endpoint, stage, stream_once, observe_mappings)
-
-        if tier in (screening.REFERENCES, screening.FORMAL_REFERENCES):
-            if runtime or libraries is not None or single:
-                raise ValueError('Stock references require the unmodified managed baseline')
-            return screening.stock_references(measure_stage, include_screen=tier == screening.REFERENCES)
-        samples = measure_stage(tier, single)
-        if libraries is None:
-            return samples
-        verify_libraries(binary, app_libraries)
-        return {'samples': samples, 'loaded_runtime_libraries': loaded}
+            observe_mappings()
+            for workload in batch:
+                samples[workload['id']] = [_completion(endpoint, workload)]
+                observe_mappings()
+    if libraries is None:
+        return samples
+    verify_libraries(binary, app_libraries)
+    return {'samples': samples, 'loaded_runtime_libraries': loaded}
 
 
 def _signature(sample):
@@ -237,10 +266,18 @@ def _rates(samples):
                 for repeats in samples.values())
 
 
+def _validate_screen(samples, *, target_profile=BLUEZONE):
+    """The advisory lane probe and the shortlist require the same complete windows."""
+    expected = {item['id'] for item in screening.probes(WORKLOADS)}
+    if samples.keys() != expected or any(
+            len(repeats) != 1 or len(repeats[0]['tokens']) != screening.WINDOW for repeats in samples.values()):
+        label = target_profile.partition('-')[0].capitalize()
+        raise ValueError(f'Incomplete {label} screen windows ({target_profile})')
+
+
 def _parity(samples, control):
     return all(_signature(sample) == _signature(control[workload][0])
                for workload, repeats in samples.items() for sample in repeats)
-
 
 
 def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None, libraries=None, single=False,
@@ -274,7 +311,7 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
             args += (json.dumps(libraries),)
         if resident:
             card, candidate = resident
-            samples, visit = card.measure(candidate, inputs, gpu, device, tier)
+            samples, visits = card.measure(candidate, inputs, gpu, device, tier)
         else:
             samples = lab_python(
                 'jiuwenswarm.factory.gui_wave_lab', args,
@@ -283,7 +320,7 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
                 devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
             )
     except RuntimeError as exc:
-        if tier not in (screening.SCREEN, screening.REFERENCES, screening.FORMAL_REFERENCES):
+        if tier != screening.SCREEN:
             raise
         peak = f'{max(usage)} MiB' if usage else 'unavailable'
         raise RuntimeError(f'{exc} (observed GPU peak {peak})') from exc
@@ -295,7 +332,7 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
     if errors or len(usage) < 2 or max(usage) > vram_limit:
         raise ValueError(f'GPU {gpu} VRAM sampling failed or exceeded the target budget')
     if resident:
-        return samples, max(usage), visit
+        return samples, max(usage), visits
     if libraries is not None:
         return samples['samples'], max(usage), samples['loaded_runtime_libraries']
     return samples, max(usage)
@@ -303,7 +340,16 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
 
 def sample_result(gpu, samples, peak, control):
     observed = [sample for repeats in samples.values() for sample in repeats]
+    stats = {}
+    for name, repeats in samples.items():
+        speeds = [r['decode_tok_s'] for r in repeats]
+        stats[name] = dict(repeats_ok=sum(_signature(r) == _signature(control[name][0]) for r in repeats),
+                           mean=mean(speeds), stdev=stdev(speeds) if len(speeds) > 1 else None)
+        for key in ('draft_n', 'draft_n_accepted'):
+            if all(key in r for r in repeats):
+                stats[name][key] = sum(r[key] for r in repeats)
     return {'gpu': gpu, 'decode_tok_s': _rates(samples), 'vram_peak_mib': peak,
+            'workload_stats': stats,
             'ttft_p95_ms': sorted(s['ttft_ms'] for s in observed)[math.ceil(.95 * len(observed)) - 1],
             'itl_p95_ms': max(s['itl_p95_ms'] for s in observed), 'parity': _parity(samples, control)}
 
@@ -314,7 +360,7 @@ def validate_fresh_samples(samples, tier, peak, budget):
         raise ValueError(f'Tier-{tier} device receipt lacks the required workloads')
     if type(peak) is not int or not 0 < peak <= budget:
         raise ValueError('Device receipt has invalid peak VRAM')
-    metrics = ('decode_tok_s', 'server_decode_tok_s', 'client_decode_tok_s', 'ttft_ms', 'itl_p95_ms')
+    metrics = ('decode_tok_s', 'server_decode_tok_s', 'client_decode_tok_s', 'ttft_ms', 'itl_p95_ms', 'decode_seconds')
     for workload, repeats in samples.items():
         if not isinstance(repeats, list) or len(repeats) != tier:
             raise ValueError(f'Tier-{tier} device receipt lacks the required repeats for {workload}')
@@ -328,6 +374,12 @@ def validate_fresh_samples(samples, tier, peak, budget):
                            or sample[key] <= 0 for key in metrics)
                     or sample['decode_tok_s'] != sample['client_decode_tok_s']):
                 raise ValueError(f'Tier-{tier} device receipt has invalid native samples for {workload}')
+            first, events = sample.get('first_event_tokens'), sample.get('stream_events')
+            if (sample.get('sampling') != 'single_stream' or type(first) is not int or not 0 < first < len(tokens)
+                    or type(events) is not int or not 2 <= events <= 1 + len(tokens) - first
+                    or not math.isclose(sample['decode_tok_s'], (len(tokens) - first) / sample['decode_seconds'])):
+                raise ValueError(f'Tier-{tier} {workload} timing differs from its single stream')
+            screening.draft_counts(sample)
 
 
 class GpuLeaseWait:
@@ -397,14 +449,12 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
     fast_screen = fast_screen and release is None and fresh is None
     resident = resident and release is None and fresh is None
-    managed_runtime = fast_screen or resident
-    receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
+    receipt = {'sha256': pins, 'gpu_ids': list(gpus), 'measurement_protocol': 'cold_single_stream'}
     if not (release or fresh):
         quant = staged_quant(inputs['model'])
         receipt.update(quant=quant, kv=KV, resident=resident)
     if fast_screen:
-        receipt.update(kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
-                       screen_warmup={'workload': WORKLOADS[0]['id'], 'n_predict': screening.WINDOW})
+        receipt.update(kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST)
     if release:
         from .release_gate.contract import MODEL, campaign_id, wave_scope
         from .release_gate.deployment import check_window
@@ -426,51 +476,39 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         quant = MODEL['quant']
         receipt.update(quant=quant, kv=KV, fresh_inputs=fresh, model_size=inputs['model'].stat().st_size)
     write_json(evidence / 'inputs.json', receipt)
-    references = {}
+    stock_launches = 0
+    stock_logs = {}
 
-    def measure_pair(pool, candidate, tier, control=None):
+    def visit(pool, candidate, tier, repeat=1):
+        """Measure one round across the leased devices. Only the Lab controls repeat order."""
+        nonlocal stock_launches
         binary = candidate['binary']
         if sha256_file(binary) != candidate['executable_sha256']:
+            if repeat > 1:
+                raise ValueError(f'{target.name} executable changed during measurement')
             raise ValueError('Lab executable differs from the admitted build')
         runtime = candidate.get('runtime', {})
         if fresh:
             app_libraries = candidate['runtime_libraries']
             verify_libraries(binary, app_libraries)
-            libraries = {**app_libraries, **cuda_libraries}
-            args = (runtime, libraries)
-        elif managed_runtime:
-            # Ngram state can be warm on the second completion. Keep the formal
-            # measurement protocol identical for the baseline and all finalists.
-            args = (runtime, None, tier == screening.SCREEN)
+            args = (runtime, {**app_libraries, **cuda_libraries})
+        elif tier == screening.SCREEN:
+            args = (runtime, None, True)
         else:
             args = (runtime,) if runtime else ()
         elapsed = {}
-        suffix = 'screen' if tier == screening.SCREEN else f'tier{tier}'
-        prefix = f"{candidate['id']}-{suffix}"
-        logs = {gpu: evidence / f'{prefix}-{gpu}.log' for gpu in gpus}
+        if candidate is stock:
+            stock_launches += len(gpus) * (1 if tier == screening.SCREEN else len(_workloads(tier)))
 
         def measure(gpu):
             device = gpus[gpu]
+            if sessions and candidate is stock:
+                # Release retained candidate weights before measuring the adjacent control.
+                sessions.cards[gpu].close()
             start = time.monotonic()
-            paths = dict(inputs, server_log=logs[gpu])
-            if managed_runtime and candidate is stock:
-                initial = screening.SCREEN if fast_screen else 1
-                if tier == initial:
-                    mode = screening.REFERENCES if fast_screen else screening.FORMAL_REFERENCES
-                    series, peak = _measure_on_gpu(binary, paths, gpu, device, mode, vram_limit)
-                    for stage in (1, 2):
-                        validate_fresh_samples(series[str(stage)]['samples'], stage, peak, vram_limit)
-                    if not _parity(series['1']['samples'], series['2']['samples']):
-                        raise ValueError('Stock formal references differ across stages')
-                    # Charge startup and shutdown once. Peak VRAM covers the shared session.
-                    overhead = time.monotonic() - start - sum(row['seconds'] for row in series.values())
-                    references[gpu] = series, peak, max(0, overhead)
-                series, peak, overhead = references[gpu]
-                current = series[str(tier)]
-                elapsed[gpu] = current['seconds'] + (overhead if tier == initial else 0)
-                return current['samples'], peak
+            paths = dict(inputs, server_log=_log_path(evidence, candidate['id'], tier, gpu, repeat))
             try:
-                if sessions:
+                if sessions and candidate is not stock:
                     return _measure_on_gpu(binary, paths, gpu, device, tier, vram_limit,
                                            resident=(sessions.cards[gpu], candidate))
                 return _measure_on_gpu(binary, paths, gpu, device, tier, vram_limit, *args)
@@ -478,39 +516,67 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 elapsed[gpu] = time.monotonic() - start
 
         pending = pool(measure)
+        return pending, elapsed
+
+    def measure_pair(pool, candidate, tier, control=None, *, rounds=None):
+        binary = candidate['binary']
+        runtime = candidate.get('runtime', {})
+        if fresh:
+            app_libraries = candidate['runtime_libraries']
+            libraries = {**app_libraries, **cuda_libraries}
+        if rounds is None:
+            rounds = [visit(pool, candidate, tier)]
+        suffix = 'screen' if tier == screening.SCREEN else f'tier{tier}'
+        prefix = f"{candidate['id']}-{suffix}"
         rows, samples, loaded = [], {}, {}
-        for gpu, future in pending.items():
+        for gpu in gpus:
             try:
-                sample, peak, *trace = future.result()
-                if fresh:
-                    mappings, = trace
+                sample = {w['id']: [] for w in _workloads(tier)}
+                visits, peaks = [], []
+                for pending, _ in rounds:
+                    current, peak, *trace = pending[gpu].result()
+                    if tier == screening.SCREEN:
+                        _validate_screen(current, target_profile=target.name)
+                    if current.keys() != sample.keys() or any(len(group) != 1 for group in current.values()):
+                        raise ValueError('Expected one cold measurement per workload and round')
+                    for name, group in current.items():
+                        sample[name].extend(group)
+                    peaks.append(peak)
+                    if fresh:
+                        mappings, = trace
+                        verify_trace(mappings, libraries, candidate['executable_sha256'])
+                        loaded.setdefault(gpu, {}).update(mappings)
+                    elif sessions and candidate is not stock:
+                        round_visits, = trace
+                        visits.extend(round_visits)
+                peak = max(peaks)
+                if tier != screening.SCREEN:
                     validate_fresh_samples(sample, tier, peak, vram_limit)
-                    verify_trace(mappings, libraries, candidate['executable_sha256'])
-                    loaded[gpu] = mappings
-                elif managed_runtime and candidate is not stock and tier != screening.SCREEN:
-                    validate_fresh_samples(sample, tier, peak, vram_limit)
-                if tier == screening.SCREEN:
-                    expected = {item['id'] for item in screening.probes(WORKLOADS)}
-                    if (sample.keys() != expected or any(len(repeats) != 1 or
-                            len(repeats[0]['tokens']) != screening.WINDOW for repeats in sample.values())):
-                        raise ValueError(f'Incomplete {target.name} screen windows')
                 rows.append(sample_result(gpu, sample, peak, control[gpu] if control else sample))
-                if sessions and candidate is not stock:
-                    rows[-1]['resident'], = trace
+                if visits:
+                    rows[-1].update(resident=visits[-1], resident_visits=visits)
                 samples[gpu] = sample
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                if managed_runtime and candidate is stock:
+                if candidate is stock:
                     raise RuntimeError(f'Stock reference failed on {gpu}: {exc}') from exc
                 rows.append({'gpu': gpu, 'parity': None if tier == screening.SCREEN else False, 'error': str(exc)})
             if not (release or fresh):
-                rows[-1]['gpu_seconds'] = elapsed[gpu]
+                rows[-1]['gpu_seconds'] = sum(elapsed[gpu] for _, elapsed in rounds)
         if tier == screening.SCREEN and screening.requires_quality(
                 candidate.get('cdr_traits'), candidate.get('gate_policy')):
             for row in rows:
                 row['parity'] = None
-        # Shared stock references have only one launch across tiers.
         markers = runtime.get('activation_markers', ())
-        server_logs = {gpu: _server_log(path, markers) for gpu, path in logs.items() if path.is_file()}
+        server_logs = {}
+        for row in rows:
+            gpu = row['gpu']
+            paths = [_log_path(evidence, candidate['id'], tier, gpu, i + 1) for i in range(len(rounds))]
+            if candidate is stock:
+                stock_logs[gpu] = paths
+            if any(path.is_file() for path in paths):
+                server_logs[gpu] = _tier_log(paths, markers)
+            if markers and tier != screening.SCREEN:
+                row.update(_device_activation(markers, server_logs.get(gpu, {}), stock_logs[gpu]))
         measured = dict(results=rows, samples=samples, runtime=runtime, server_logs=server_logs)
         if release:
             measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
@@ -580,34 +646,44 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             results.append({'id': candidate['id'], 'quant': quant, 'stage1_ok': passed,
                             'gpu_results': {'tier1': rows},
                             **(dict(status='tier1_only', parity=None) if passed else dict(parity=False))})
+            _formal_verdict(results[-1], candidate, rows)
             if fresh:
                 results[-1]['cell'] = candidate.get('cell')
             if checkpoint:
                 checkpoint([*results, preliminary_stock])
         if release or fresh:
-            finalists = sorted((row for row in results if row['stage1_ok']),
+            finalists = sorted((row for row in results if row['stage1_ok'] and screening.activation_verified(row)),
                                key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))
             if release:
                 finalists = finalists[:4]
         else:
             finalists = rank_finalists(results, stock1, target_profile=target.name)
         if finalists or release or fresh:
-            stock2, reference2 = measure_pair(pool, stock, 2)
+            if sessions:
+                by_id = {row['id']: row for row in finalists}
+                finalists = [by_id[c['id']] for c in sessions.order([candidates[k] for k in by_id])]
+            # Each round starts with its own stock control before the same finalist set.
+            arms = [stock, *(candidates[row['id']] for row in finalists)]
+            rounds = {arm['id']: [] for arm in arms}
+            for repeat in (1, 2):
+                for arm in arms:
+                    rounds[arm['id']].append(visit(pool, arm, 2, repeat))
+            stock2, reference2 = measure_pair(pool, stock, 2, rounds=rounds[stock['id']])
+            if any(not _parity(reference1[gpu], reference2[gpu]) for gpu in gpus):
+                raise RuntimeError('Stock formal references differ across stages')
             if not all(row['parity'] for row in stock2):
                 raise RuntimeError(f'Tier-2 stock measurements failed on {target.name}')
             stock_rate = mean(row['decode_tok_s'] for row in stock2)
             baseline = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
                         'stage1_ok': True, 'decode_tok_s': stock_rate,
                         'gpu_results': {'tier1': stock1, 'tier2': stock2}}
-            if sessions:
-                by_id = {row['id']: row for row in finalists}
-                finalists = [by_id[c['id']] for c in sessions.order([candidates[k] for k in by_id])]
             for row in finalists:
-                pair, _ = measure_pair(pool, candidates[row['id']], 2, reference2)
+                pair, _ = measure_pair(pool, candidates[row['id']], 2, reference2, rounds=rounds[row['id']])
                 row['gpu_results']['tier2'] = pair
                 row.pop('status', None)
                 row['parity'] = all(sample['parity'] for sample in pair)
-                if row['parity']:
+                _formal_verdict(row, candidates[row['id']], pair)
+                if row['parity'] and row.get('status') != 'inactive':
                     row['decode_tok_s'] = mean(sample['decode_tok_s'] for sample in pair)
                     row['ttft_ms_p95'] = max(sample['ttft_p95_ms'] for sample in pair)
                     row['itl_ms_p95'] = max(sample['itl_p95_ms'] for sample in pair)
@@ -619,17 +695,14 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     if release is None and fresh is None:
         sweep = {
             'engine': 'cdr_fast_build.paired_gpu_sweep',
+            'measurement_protocol': 'cold_single_stream',
             'elapsed_s': round(time.monotonic() - started, 3),
             'wave_id': directory.name, 'target_profile': target.name, 'resident': resident, 'fast_screen': fast_screen,
         }
         if resident:
-            sweep.update(stock_sessions=len(references),
+            sweep.update(stock_sessions=stock_launches,
                          candidate_sessions={gpu: card.sessions for gpu, card in sessions.cards.items()})
         write_json(evidence / 'sweep.json', sweep)
-    if resident and not fast_screen:
-        for result in results:
-            if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:
-                result.update(status='tier1_only', parity=None)
     if fast_screen:
         for result in results:
             if result.get('role') == 'baseline':
@@ -638,8 +711,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             name = result['id']
             result['screen_ok'] = True
             result['gpu_results']['screen'] = screens[name]['gpu_results']['screen']
-            if result.get('status') != 'tier1_only':
-                result['status'] = 'certified' if result['parity'] else 'validation_failed'
+            if result.get('status') is None and result['parity'] is True:
+                result['status'] = 'certified'
             screens[name] = result
         results = [*screens.values(), *(row for row in results if row.get('role') == 'baseline')]
     if any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
@@ -654,7 +727,7 @@ def rank_finalists(rows, stock, *, tier='tier1', target_profile=BLUEZONE):
 
     ranked = []
     for row in rows:
-        if tier == screening.SCREEN or row['stage1_ok']:
+        if tier == screening.SCREEN or (row['stage1_ok'] and screening.activation_verified(row)):
             pairs = device_pairs(stock, row['gpu_results'][tier], target_profile=target_profile)
             delta = paired_effect(pairs, target_profile=target_profile)
             if delta is not None:
@@ -674,7 +747,7 @@ def _bundle_runtime(bundle, cache, mode):
         patch = files / source['patch']['name']
         bluezone_runtime.precheck_runtime_addition(patch, mode=mode)
         repo = lab_build._mirror(cache, source, files, {})
-        return bluezone_runtime.runtime_from_patch(
+        return bluezone_runtime.inspect_patch(
             repo, source['base_commit'], patch, expected_tree=source['head_tree'], mode=mode,
         )
 
@@ -685,7 +758,7 @@ def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None, *, tar
     target = lab_profile(target_profile)
     if mode in ('fresh', 'release') and target.name != BLUEZONE:
         raise ValueError('Fresh and release qualification require Bluezone')
-    runtime = _bundle_runtime(bundle, cache, mode or 'release')
+    runtime, substantive = _bundle_runtime(bundle, cache, mode or 'release')
     recipe = RECIPES['llama-server-cpu']
     recipe = dict(recipe, machine=target.machine, library_roots=[str(cuda)], flags=[
         *recipe['flags'], '-DGGML_CUDA=ON', f'-DCMAKE_CUDA_ARCHITECTURES={target.cuda_arch}-real',
@@ -695,6 +768,7 @@ def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None, *, tar
     if shared_ccache:
         env['CCACHE_DIR'] = shared_ccache
     record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False, jobs=jobs, build_env=env)
+    record['substantive_patch_ok'] = substantive
     if mode in ('fresh', 'managed'):
         from .bluezone_runtime import library_manifest
 
@@ -740,11 +814,10 @@ if __name__ == '__main__':
         result = isolated(*args)
     elif action in ('measure', 'measure-single'):
         binary, model, cuda, gpu, tier, *runtime = args
-        if (action, tier) not in {('measure-single', screening.SCREEN), ('measure', screening.REFERENCES),
-                                 ('measure', screening.FORMAL_REFERENCES)}:
+        if tier != screening.SCREEN:
             tier = int(tier)
         result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, tier,
-                          *(json.loads(value) for value in runtime), single=action == 'measure-single')
+                          *(json.loads(value) for value in runtime))
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

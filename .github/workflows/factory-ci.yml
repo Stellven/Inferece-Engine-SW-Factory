@@ -45,6 +45,10 @@ jobs:
             tests/unit/test_ifbench_held_out_quality.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
             tests/factory/test_bluezone_fast_screen.py \
+            tests/factory/test_lab_lane_probe.py \
+            tests/factory/test_bluezone_screening_regressions.py \
+            tests/factory/test_bluezone_wave_dispatch.py::test_known_inactive_wave_skips_probes_and_replays_build_evidence \
+            tests/factory/test_lab_build.py::test_first_nvcc_error_survives_build_tool_noise \
             tests/factory/test_bluezone_runtime_prebuild.py \
             tests/factory/test_lab_gpu_targets.py \
             tests/factory/test_lab_resource_lifecycle.py \

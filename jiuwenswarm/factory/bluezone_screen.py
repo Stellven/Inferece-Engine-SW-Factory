@@ -14,12 +14,12 @@ from .lab_quality import requires_quality
 from .targets import BLUEZONE, lab_profile
 
 SCREEN = 'screen'
-REFERENCES = 'stock-references'
-FORMAL_REFERENCES = 'formal-references'
 WINDOW = 32
 SHORTLIST = 8
-UNRANKED = frozenset({'screen_failed', 'screen_error', 'screened_out', 'quality_pending', 'tier1_only',
-                      'duplicate_runtime'})
+USAGE_ONLY = frozenset({'screen_failed', 'screen_error', 'screened_out', 'quality_pending', 'tier1_only',
+                        'duplicate_runtime', 'inactive', 'build_failed', 'validation_failed'})
+# A completed mismatch supplies negative parity evidence even though it cannot win.
+UNRANKED = USAGE_ONLY | {'parity_failed'}
 
 ENV_KEY_RE = re.compile(r'\A[A-Z][A-Z0-9_]{1,96}\Z')
 SAFE_ENV_KEY_RE = re.compile(r'\A(?:LLAMA|GGML|AI4R|FACTORY_OPT)_[A-Z0-9_]{1,64}\Z')
@@ -363,6 +363,46 @@ def delivery_key(row, *, allowed_env_keys=None):
             tuple(args), tuple(sorted(env.items())))
 
 
+def markers_observed(markers, devices):
+    """Every marker needs positive candidate and negative stock evidence on each device."""
+    return isinstance(devices, list) and bool(devices) and all(
+        isinstance(sample, dict) and isinstance(sample.get('activation_markers'), dict)
+        and isinstance(sample.get('stock_activation_markers'), dict)
+        and all(sample['activation_markers'].get(marker) is True
+                and sample['stock_activation_markers'].get(marker) is False for marker in markers)
+        for sample in devices
+    )
+
+
+def substantive_treatment(candidate):
+    """A runtime-only arm needs real launch options. A logging-only patch never qualifies."""
+    substantive = candidate['substantive_patch_ok']
+    if substantive is None and not any(launch(candidate.get('runtime', {}))):
+        return False
+    return substantive
+
+
+def activation_verified(row, delivery=None):
+    """Recheck the declared evidence at promotion, including retained leaderboards."""
+    if (row.get('status') == 'inactive' or row.get('substantive_patch_ok') is False
+            or row.get('activation_markers_ok') is False):
+        return False
+    runtime = (delivery or {}).get('runtime', {})
+    if not isinstance(runtime, dict):
+        return False
+    declared = runtime.get('activation_markers', [])
+    markers = row.get('activation_markers', [])
+    if markers == [] and declared == []:
+        return True
+    if (not isinstance(markers, list) or not markers or row.get('activation_markers_ok') is not True
+            or any(not isinstance(m, str) or not m.strip() for m in markers)
+            or (declared != [] and markers != declared)):
+        return False
+    tiers = row.get('gpu_results') or {}
+    required = ('tier1', 'tier2') if delivery is not None else ('tier1',)
+    return isinstance(tiers, dict) and all(markers_observed(markers, tiers.get(tier)) for tier in required)
+
+
 def verified_finalist(row, gpus, *, target_profile=BLUEZONE):
     expected = lab_profile(target_profile).expected_gpu_count
     results = row.get('gpu_results')
@@ -383,8 +423,8 @@ def draft_counts(timings):
     return {'draft_n': n, 'draft_n_accepted': accepted}
 
 
-def streamed_completion(endpoint, payload, *, expected=None, record_drafts=True):
-    """Verify a native stream, optionally against a paired non-streaming completion."""
+def streamed_completion(endpoint, payload):
+    """Read parity, client arrival times and native telemetry from one response."""
     request = Request(endpoint + '/completion', data=json.dumps(dict(payload, stream=True)).encode(),
                       headers={'Content-Type': 'application/json'})
     start = time.monotonic()
@@ -422,9 +462,6 @@ def streamed_completion(endpoint, payload, *, expected=None, record_drafts=True)
         if value is not None and (type(value) is not int or value != len(ids)):
             raise ValueError('Streamed token count differs from server')
     text = ''.join(pieces)
-    if expected is not None and (ids != expected['tokens'] or text != expected['content']
-                                 or final['stop_type'] != expected['stop_type']):
-        raise ValueError('Streaming timing run differs from the exact completion')
     if len(arrivals) < 2 or arrivals[-1][0] <= arrivals[0][0]:
         raise ValueError('Insufficient distinct token arrivals for client timing')
     # The measured interval begins after the entire first chunk was delivered.
@@ -435,32 +472,17 @@ def streamed_completion(endpoint, payload, *, expected=None, record_drafts=True)
     gaps = sorted((b - a) * 1000 for (a, _), (b, _) in zip(arrivals, arrivals[1:]))
     metrics = dict(client_decode_tok_s=rate, ttft_ms=(first - start) * 1000,
                    itl_p95_ms=gaps[math.ceil(.95 * len(gaps)) - 1])
-    if record_drafts:
-        metrics.update(draft_counts(timings), stream_events=len(arrivals),
-                       first_event_tokens=initial_tokens, decode_seconds=elapsed)
-    if expected is not None:
-        return metrics
+    metrics.update(draft_counts(timings), stream_events=len(arrivals),
+                   first_event_tokens=initial_tokens, decode_seconds=elapsed)
     speed = timings.get('predicted_per_second')
-    if speed is not None and (type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
-        raise ValueError('Invalid server decode speed')
-    if count is None or speed is None:
-        return None
+    if count is None or type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0:
+        raise ValueError('Incomplete or invalid server decode timing')
     return dict(tokens=ids, text=text, stop_type=final['stop_type'], sampling='single_stream',
                 decode_tok_s=rate, server_decode_tok_s=speed, **metrics)
 
 
 def probes(workloads):
     return [dict(item, n_predict=WINDOW) for item in workloads if item['tier'] == 1]
-
-
-def stock_references(measure, *, include_screen=True):
-    """Keep one unmodified server per GPU. Each tier still has its own warmup and prompts."""
-    references = {}
-    for tier in ((SCREEN, 1, 2) if include_screen else (1, 2)):
-        start = time.monotonic()
-        samples = measure(tier, tier == SCREEN)
-        references[str(tier)] = dict(samples=samples, seconds=time.monotonic() - start)
-    return references
 
 
 def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=BLUEZONE):
@@ -475,6 +497,11 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
     screens, ranking = {}, []
     for candidate in contenders:
         name = candidate['id']
+        # Known no-ops must not take a GPU probe or consume one of the shortlist slots.
+        if 'substantive_patch_ok' in candidate and substantive_treatment(candidate) is False:
+            screens[name] = dict(id=name, status='inactive', substantive_patch_ok=False, screen_ok=None,
+                                 stage1_ok=None, parity=None, gpu_results={})
+            continue
         quality = requires_quality(candidate.get('cdr_traits', ()), candidate.get('gate_policy', 'bit_exact'))
         rows, samples = measure_pair(pool, candidate, SCREEN, refs)
         if samples.keys() != refs.keys() or any('error' in row for row in rows):
@@ -493,5 +520,5 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
         screens[name]['status'] = 'shortlisted'
     summary = dict(stock=base, selected=selected, seconds=time.monotonic() - start,
                    stock_reference_seconds=reference_seconds,
-                   candidates=list(screens.values()))
+                   candidates=[row for row in screens.values() if SCREEN in row['gpu_results']])
     return screens, summary

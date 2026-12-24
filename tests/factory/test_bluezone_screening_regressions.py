@@ -17,8 +17,170 @@ from jiuwenswarm.factory import contract_v2, lab_packaging, scheduler_direct
 from jiuwenswarm.factory.lab_manager import PAIRED_VERIFICATION_EXTENSION
 from jiuwenswarm.factory.release import digest_of
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, VariantCombo, export_screening_handoff
+from test_bluezone_wave_dispatch import isolate_wave_notifications, lock_dir, mismatch_tier, wave  # noqa: F401
 from test_lab_compiled_abi import _bluezone_delivery
 from test_lab_release import oci_layout
+
+
+@pytest.mark.parametrize('runtime', [None, {'activation_markers': ['mamba_block_fuse: active']}])
+def test_formal_stock_and_candidate_enable_info_markers(tmp_path, runtime):
+    from jiuwenswarm.factory import gui_wave_lab
+    command, _ = gui_wave_lab._server(tmp_path / 'llama-server', dict(model='model', cuda=tmp_path),
+                                      'gpu', '127.0.0.1', runtime, port=5191)
+    assert command.count('-lv') == 1 and command[command.index('-lv') + 1] == '4'
+
+
+def test_formal_rate_is_first_stream_even_if_repeating_would_double_speed(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from jiuwenswarm.factory import gui_wave_lab as lab, bluezone_screen as screen
+
+    requests = []
+    # The second call would see a warm table and take half as long per token.
+    ticks = iter([0, .01, .02, .03])
+    monkeypatch.setattr(screen, 'time', SimpleNamespace(monotonic=lambda: next(ticks) / max(1, len(requests))))
+
+    def request(req, timeout):
+        requests.append(json.loads(req.data))
+        events = [dict(tokens=[1], content='a'), dict(tokens=[2], content='b'),
+                  dict(stop=True, stop_type='limit', tokens_predicted=2, timings=dict(
+                      predicted_per_second=100 * len(requests), predicted_n=2, draft_n=4, draft_n_accepted=1))]
+        return BytesIO(b''.join(b'data: ' + json.dumps(e).encode() + b'\n' for e in events))
+
+    def prime(url, data, timeout):
+        requests.append(data)
+        return dict(tokens=[1, 2], content='ab', stop=True, stop_type='limit',
+                    timings=dict(predicted_per_second=100))
+
+    monkeypatch.setattr(lab, '_fetch', prime)
+    monkeypatch.setattr(screen.HTTP, 'open', request)
+    sample = lab._completion('http://localhost', lab.WORKLOADS[0])
+    assert len(requests) == 1 and requests[0]['stream'] is requests[0]['return_tokens'] is True
+    assert requests[0]['cache_prompt'] is False and requests[0]['temperature'] == 0
+    assert sample['decode_tok_s'] == pytest.approx(100) and sample['server_decode_tok_s'] == 100
+    assert (sample['draft_n'], sample['draft_n_accepted']) == (4, 1)
+    assert lab._signature(sample) == ([1, 2], 'ab', 'limit')
+
+
+def test_statistics_preserve_cold_repeats_and_draft_totals():
+    from jiuwenswarm.factory import gui_wave_lab as lab
+
+    first = dict(tokens=[1, 2], text='ab', stop_type='limit', decode_tok_s=100,
+                 ttft_ms=2, itl_p95_ms=10, draft_n=24, draft_n_accepted=9)
+    second = dict(first, decode_tok_s=120, draft_n=20, draft_n_accepted=8)
+    row = lab.sample_result('gpu', {'a': [first, second]}, 100, {'a': [first]})
+    assert row['workload_stats']['a'] == dict(repeats_ok=2, mean=110, stdev=pytest.approx(200 ** .5),
+                                              draft_n=44, draft_n_accepted=17)
+    assert row['parity'] and row['decode_tok_s'] == 110
+    assert 'warm_repeat_tok_s' not in row
+    second['tokens'] = [1, 3]
+    row = lab.sample_result('gpu', {'a': [first, second]}, 100, {'a': [first]})
+    assert not row['parity'] and row['workload_stats']['a']['repeats_ok'] == 1
+
+
+def test_each_formal_prompt_runs_in_a_new_server_without_warming_the_measured_request(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from jiuwenswarm.factory import gui_wave_lab as lab
+
+    endpoints, calls = [], []
+
+    def launch(*args):
+        endpoints.append(str(len(endpoints)))
+        return [], {}, endpoints[-1]
+
+    def complete(endpoint, workload, **kwargs):
+        calls.append((endpoint, workload['id'], kwargs.get('warmup', False)))
+        return dict(tokens=[1], text='ok', stop_type='limit')
+
+    monkeypatch.setattr(lab, 'isolated_server', launch)
+    monkeypatch.setattr(lab, 'process_group', lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(lab, '_ready', lambda *a: None)
+    monkeypatch.setattr(lab, '_completion', complete)
+    for _ in range(2):
+        samples = lab._measure(tmp_path / 'server', {}, 'gpu', 2)
+        assert all(len(repeats) == 1 for repeats in samples.values())
+    assert [name for _, name, _ in calls] == [w['id'] for w in lab.WORKLOADS] * 2
+    assert len({endpoint for endpoint, _, _ in calls}) == 8
+    assert not any(warmup for _, _, warmup in calls)
+
+
+@pytest.mark.parametrize('screened,drift', [(False, 1), (False, 2), (True, 2)])
+def test_bad_sources_cannot_displace_a_healthy_sibling(wave, monkeypatch, screened, drift):
+    """The real dispatcher, archive, paired measurement, publication and replay run around fixture GPUs."""
+    from copy import deepcopy
+    from jiuwenswarm.factory import (
+        bluezone_runtime, bluezone_wave_dispatch as dispatch, gui_wave_executor as gui,
+        gui_wave_lab as lab, lab_build,
+    )
+    from test_bluezone_fast_screen import stage_samples
+
+    args, _ = wave
+    directory, inputs, _, deliveries, handoff = args
+    original, admitted = deliveries.pop(), handoff['deliveries'].pop()
+    builds = []
+    trees = {}
+    marker = 'mamba_block_fuse: active'
+    for index, name in enumerate(('broken', 'broken-alt', 'wrong', 'inactive', 'logging', 'healthy')):
+        tree = name.split('-')[0]
+        bundle = directory / f'{name}.tar'
+        bundle.write_text(tree)
+        trees[tree] = dict(original['source'], head_tree=sha(tree.encode())[:40])
+        runtime = dict(activation_markers=[marker])
+        if name == 'broken-alt':
+            runtime['launch'] = {'--batch-size': '16'}
+        binding = dict(source=trees[tree], runtime=runtime, arm=name, bundle_sha256=lab_build.sha256_file(bundle),
+                       package_id='package-' + name)
+        deliveries.append(dict(original, id=name, bundle=bundle, custody_id=f'custody-{index}', **binding))
+        handoff['deliveries'].append(dict(admitted, combo_id=name, **binding))
+    handoff.update(fast_screen=screened, dimension_shape=dict(C=len(deliveries), D=1, R=1))
+
+    def build(module, args, **kwargs):
+        tree = args[1].read_text()
+        builds.append(tree)
+        if tree == 'broken':
+            raise RuntimeError('isolated traceback\nlab_build.BuildError: compile failed (2): '
+                               '/private/slots/abcdef/src/kernel.cu(27): error: incomplete type')
+        app = args[2] / 'app'
+        app.mkdir()
+        binary = app / 'llama-server'
+        binary.write_text(tree)
+        binary.chmod(0o755)
+        diff = b'+GGML_LOG_INFO("active");' if tree == 'logging' else b'+kernel();'
+        return dict(trees[tree], app=str(app), executable_sha256=lab_build.sha256_file(binary),
+                    status='succeeded', image_built=False, runtime={}, runtime_libraries={},
+                    substantive_patch_ok=bluezone_runtime.substantive_patch(diff),
+                    recipe='source-only', flags=['-DGGML_CUDA=ON'], toolchain={'compiler': 'fixture'})
+
+    def measure(binary, paths, gpu, device, tier, limit, *args):
+        name = 'stock' if binary == inputs['stock'] else binary.read_text()
+        paths['server_log'].write_text('started' if name in ('stock', 'inactive') else marker)
+        speed = {'stock': 100, 'healthy': 110}.get(name, 200)
+        return stage_samples(tier, speed, token=int(name == 'wrong' and tier == drift)), 100
+
+    monkeypatch.setattr(gui, 'lab_python', build)
+    monkeypatch.setattr(lab, '_measure_on_gpu', measure)
+    bound, board, _, receipt = dispatch.dispatch_wave(*deepcopy(args))
+    rows = {row['id']: row for row in board['results']}
+    assert sorted(builds) == sorted(trees)
+    assert receipt['outcome'] == 'partial'
+    for name in ('broken', 'broken-alt'):
+        assert rows[name]['status'] == 'build_failed' and not rows[name].get('gpu_results')
+        assert rows[name]['error'] == 'compile failed (2): kernel.cu(27): error: incomplete type'
+    for name in ('inactive', 'logging'):
+        assert rows[name]['status'] == 'inactive' and 'tier2' not in rows[name]['gpu_results']
+    assert rows['logging']['substantive_patch_ok'] is False
+    if screened:
+        assert not rows['logging']['gpu_results']
+        assert not (directory / 'lab/logging-screen.json').exists()
+    assert rows['wrong']['status'] == 'parity_failed' and rows['wrong']['parity'] is False
+    assert ('tier2' in rows['wrong']['gpu_results']) == (drift == 2)
+    for device in rows['wrong']['gpu_results'][f'tier{drift}']:
+        assert len(device['workload_stats']) == 2 * drift
+        assert all(item['repeats_ok'] == 0 for item in device['workload_stats'].values())
+    assert gui._ranked(bound, board) == [rows['healthy']]
+    assert rows['healthy']['speedup_vs_same_quant'] == 1.1
+    assert dispatch.dispatch_wave(*deepcopy(args))[1] == board
+    assert sorted(builds) == sorted(trees)
 
 
 def sha(raw):

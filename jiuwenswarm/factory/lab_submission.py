@@ -93,7 +93,7 @@ def _candidate(package, task):
     extensions = task.get('extensions', {})
     tests = task.get('tests', [])
     compiled = 'factory.lab-package-v2' in extensions or package.get('origin', {}).get('v2_request_id')
-    spark = extensions.get('spark.agent-v1')
+    spark = 'spark.agent-v1' in extensions
     if sources:
         # An OCI delivery can include source purely for release provenance.
         # Use the exact same route decision as the native command adapter.
@@ -104,11 +104,16 @@ def _candidate(package, task):
             raise _arms_error() from exc
     else:
         native = None
-    if native or spark is not None:
+    if native or spark:
         if compiled or 'factory.wave-comparison' in extensions or len(arms) != 1 or (native and sources != {native}):
             raise _arms_error()
-        if spark is not None and len(spark.get('arms', [])) != 1:
-            raise _arms_error()
+        if spark:
+            # The Spark bridge indexes the list and resolves its sole ID against task arms.
+            plan = extensions['spark.agent-v1']
+            planned = plan.get('arms') if isinstance(plan, dict) else None
+            if (not isinstance(planned, list) or len(planned) != 1 or not isinstance(planned[0], dict)
+                    or planned[0].get('id') != next(iter(arms))):
+                raise _arms_error()
     elif 'factory.wave-comparison' in extensions or (compiled and len(arms) != 1):
         if not compiled:
             raise _arms_error()

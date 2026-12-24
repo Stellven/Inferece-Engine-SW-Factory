@@ -540,22 +540,23 @@ class Mailbox:
         from .lab_submission import conflict, validate_submission
 
         directory = self._dir(request_id)
-        data = (canonical(package) + '\n').encode('utf-8')
+        encoded = canonical(package).encode('utf-8')
+        data = encoded + b'\n'
         target = directory / 'package.json'
         if target.is_file() and target.read_bytes() != data:
             raise conflict()
-        key = validate_submission(package)
-        if key:
-            # Reserve the immutable identity before installing the file. A crash
-            # in between can only be resumed by an identical PUT, even after restart.
-            digest = hashlib.sha256(canonical(package).encode()).hexdigest()
-            with self._queue_transaction() as db:
-                db.execute("""CREATE TABLE IF NOT EXISTS candidate_keys (
-                    key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL)""")
-                db.execute('INSERT OR IGNORE INTO candidate_keys VALUES (?, ?, ?)', (key, request_id, digest))
-                row = db.execute('SELECT request_id, sha256 FROM candidate_keys WHERE key=?', (key,)).fetchone()
-                if row is None or tuple(row) != (request_id, digest):
-                    raise conflict()
+        # Reserve every request before the atomic install, including legacy PUTs.
+        # A labreq- ID cannot alias a candidate key (32 hex digits). Committing
+        # first lets only identical retries reach _install after a crash or race.
+        key = validate_submission(package) or request_id
+        digest = hashlib.sha256(encoded).hexdigest()
+        with self._queue_transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS candidate_keys (
+                key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL)""")
+            db.execute('INSERT OR IGNORE INTO candidate_keys VALUES (?, ?, ?)', (key, request_id, digest))
+            row = db.execute('SELECT key, sha256 FROM candidate_keys WHERE request_id=?', (request_id,)).fetchone()
+            if row is None or tuple(row) != (key, digest):
+                raise conflict()
         try:
             _install(directory, 'package.json', data)
         except FileExistsError:

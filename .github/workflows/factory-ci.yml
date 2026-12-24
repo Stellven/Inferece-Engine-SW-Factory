@@ -63,6 +63,7 @@ jobs:
             tests/factory/test_scheduler_brief_budget.py \
             tests/factory/test_cdr_matrix_pipeline.py \
             tests/factory/test_cockpit_launch_unblock.py \
+            tests/factory/test_cockpit_598_backend.py \
             tests/factory/test_cockpit_stop_persisted_campaign.py \
             tests/factory/test_cockpit_issue_448.py \
             tests/factory/test_cockpit_model_catalog.py \

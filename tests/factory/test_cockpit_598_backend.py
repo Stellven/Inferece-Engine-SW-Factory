@@ -1,0 +1,1250 @@
+"""Issue #598 backend regression tests and seeded negative controls.
+
+Covers:
+1. True mid-wave POST /api/factory/cockpit/continuous-runs/{id}/stop with process-group
+   teardown (parent + grandchild), lock release, _abandon_dispatch(..., cancelled=True),
+   persisted status='cancelled', and honest external-worker reporting.
+2. Single-source factory.sqlite wave completion stage & receipt readback without
+   cc-scorecard.json / cc-wave-receipts.json, terminal wave-stage.json writes, WAL
+   busy_timeout on Store.open_readonly, structured db_unavailable, and zero global
+   FACTORY_EXTRA_SCHEDULER_HOMES env mutation.
+3. Campaign-scoped GET /api/factory/cockpit/lab/requests filtering BEFORE N+1
+   /package /messages /diagnoses HTTP probes (zero out-of-scope probes even against
+   unfiltered Lab Manager).
+4. DEPLOYED_MANIFEST.json provenance on /healthz and /snapshot with strict allowlist,
+   zero secret leakage, and clean missing-manifest fallback.
+5. Auth & read-only middleware parity on POST /continuous-runs/{id}/stop (401 / 403).
+6. Fail-closed _summarize_report_checks() on not_run / skipped / outcome=failed.
+7. Structural AST guard forbidding raw sqlite3.connect outside _open_readonly_sqlite.
+"""
+from __future__ import annotations
+
+import ast
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from jiuwenswarm.factory import gui_wave_executor as executor
+from jiuwenswarm.factory.cockpit_adapters import (
+    ContinuousRunController,
+    FactoryLoopAdapter,
+    LabBridgeAdapter,
+    _summarize_report_checks,
+)
+from jiuwenswarm.factory.store import Store
+from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
+    FactoryCockpitService,
+    attach_cockpit_routes,
+)
+
+DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
+if str(DEPLOY_FACTORY) not in sys.path:
+    sys.path.insert(0, str(DEPLOY_FACTORY))
+
+from cockpit_tailnet_server import create_cockpit_app  # noqa: E402
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == 'nt':
+        proc = subprocess.run(
+            ['tasklist', '/FI', f'PID eq {pid}', '/NH'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return str(pid) in (proc.stdout or '')
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _kill_pid_best_effort(pid: int) -> None:
+    if pid <= 0:
+        return
+    if os.name == 'nt':
+        subprocess.run(
+            ['taskkill', '/PID', str(pid), '/T', '/F'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        import signal
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _wait_until(predicate, timeout_s: float = 5.0, interval_s: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval_s)
+    return bool(predicate())
+
+
+def _is_lock_unlocked(lock_path: Path) -> bool:
+    if os.name == 'nt':
+        if not lock_path.exists():
+            return True
+        try:
+            lock_path.unlink()
+            return True
+        except OSError:
+            return False
+    import fcntl
+    if not lock_path.exists():
+        return True
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 1: Live subprocess + grandchild /stop with lease release
+# ---------------------------------------------------------------------------
+
+def test_nc1_live_stop_kills_process_tree_releases_lock_abandons_dispatch_and_persists_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seeded negative control #1:
+    Spawn a real child + grandchild process holding .gui-wave-<wave>.lock.
+    Unpatched origin/M2 returns 405 and leaves both PIDs alive.
+    Fixed Cockpit returns 200, kills parent + grandchild within grace_s, releases
+    the lock, invokes _abandon_dispatch(directory, attempt_id, cancelled=True),
+    and persists status='cancelled' on disk.
+    """
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path))
+
+    cid = 'crun-598000000001'
+    wave_id = f'gui-wave-{cid}-iter1'
+    attempt_id = 'attempt-' + ('1' * 32)
+    wave_dir = tmp_path / wave_id
+    (wave_dir / 'wave-lab').mkdir(parents=True)
+    lock_path = tmp_path / f'.gui-wave-{wave_id}.lock'
+    grandchild_pid_file = tmp_path / 'grandchild.pid'
+    ready_file = tmp_path / 'ready.flag'
+
+    # Spawn a real child holding the wave lock and a real grandchild sleep process.
+    worker_code = (
+        'import os, pathlib, subprocess, sys, time\n'
+        f'lock_path = pathlib.Path({str(lock_path)!r})\n'
+        f'gp_file = pathlib.Path({str(grandchild_pid_file)!r})\n'
+        f'ready_file = pathlib.Path({str(ready_file)!r})\n'
+        'fh = lock_path.open("wb")\n'
+        'if os.name != "nt":\n'
+        '    import fcntl\n'
+        '    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+        'else:\n'
+        '    import msvcrt\n'
+        '    fh.write(b"lock")\n'
+        '    fh.flush()\n'
+        '    fh.seek(0)\n'
+        '    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 4)\n'
+        'gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+        'gp_file.write_text(str(gc.pid), encoding="utf-8")\n'
+        'ready_file.write_text("ready", encoding="utf-8")\n'
+        'time.sleep(60)\n'
+    )
+    popen_kwargs = (
+        {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == 'nt'
+        else {'start_new_session': True}
+    )
+    child = subprocess.Popen(
+        [sys.executable, '-c', worker_code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **popen_kwargs,
+    )
+    grandchild_pid = 0
+    try:
+        assert _wait_until(lambda: ready_file.is_file() and grandchild_pid_file.is_file(), timeout_s=5.0)
+        grandchild_pid = int(grandchild_pid_file.read_text(encoding='utf-8').strip())
+        assert _pid_alive(child.pid)
+        assert _pid_alive(grandchild_pid)
+
+        abandoned_calls: list[tuple[Path, str | None, bool]] = []
+
+        def fake_abandon(directory, att_id, *, cancelled=True):
+            abandoned_calls.append((Path(directory), att_id, bool(cancelled)))
+
+        monkeypatch.setattr(executor.WaveExecutor, '_abandon_dispatch', staticmethod(fake_abandon))
+
+        app = create_cockpit_app(
+            dist_dir=tmp_path,
+            lab_url='',
+            rsi_url='',
+            rsi_ops_dir=tmp_path / 'missing-rsi',
+            extra_stores=[tmp_path],
+            read_only=False,
+        )
+        service: FactoryCockpitService = app.state.factory_cockpit_service
+        controller = service.continuous_controller
+        wave_exec = controller._wave_executor
+        assert wave_exec is not None
+
+        # Register the live process under campaign_id if campaign-keyed mapping is present.
+        if isinstance(wave_exec._processes, dict):
+            wave_exec._processes[cid] = (child, wave_dir, attempt_id)
+        else:
+            wave_exec._processes.add(child)
+
+        now = time.time()
+        camp = {
+            'schema': 'factory.continuous-run/1',
+            'campaign_id': cid,
+            'prompt': 'Optimize Granite on Bluezone',
+            'target_profile': 'bluezone-sm89',
+            'dimension_shape': '4x1x2',
+            'iterations_k': 2,
+            'deliveries_per_run': 8,
+            'status': 'running',
+            'current_iteration': 1,
+            'completed_iterations': 0,
+            'stop_after_current': False,
+            'wave_id': wave_id,
+            'created_at': now,
+            'updated_at': now,
+            'iterations': [
+                {'iteration': 1, 'status': 'running', 'wave_id': wave_id, 'started_at': now, 'finished_at': None, 'note': ''},
+                {'iteration': 2, 'status': 'pending', 'wave_id': None, 'started_at': None, 'finished_at': None, 'note': ''},
+            ],
+            'wave_attempts': [
+                {
+                    'attempt_id': attempt_id,
+                    'campaign_id': cid,
+                    'wave_id': wave_id,
+                    'iteration': 1,
+                    'started_at': now,
+                    'source': 'recorded',
+                    'status': 'running',
+                    'stage': 'lab',
+                    'terminal': False,
+                }
+            ],
+        }
+        from jiuwenswarm.factory import gui_wave_attempts as attempts
+        hist = attempts.CampaignHistory(tmp_path, cid)
+        hist.save(camp)
+        with controller._lock:
+            controller._campaigns[cid] = camp
+            controller._order.append(cid)
+            controller._active_ids.add(cid)
+            controller._active_id = cid
+            controller._history[cid] = hist
+
+        client = TestClient(app, base_url='http://127.0.0.1')
+        resp = client.post(f'/api/factory/cockpit/continuous-runs/{cid}/stop')
+        assert resp.status_code == 200, f'Expected 200 on /stop, got {resp.status_code}: {resp.text}'
+        body = resp.json()
+        assert body['status'] == 'cancelled'
+        assert body['iterations'][0]['status'] == 'cancelled'
+        assert body['iterations'][1]['status'] == 'skipped'
+        assert body['wave_attempts'][0]['status'] == 'cancelled'
+
+        assert _wait_until(lambda: not _pid_alive(child.pid), timeout_s=3.5), 'Parent worker still alive'
+        assert _wait_until(lambda: not _pid_alive(grandchild_pid), timeout_s=3.5), 'Grandchild still alive'
+        assert _is_lock_unlocked(lock_path), 'Wave lock was not released'
+        assert abandoned_calls == [(wave_dir, attempt_id, True)]
+
+        persisted = json.loads((tmp_path / '.campaigns' / f'{cid}.json').read_text(encoding='utf-8'))
+        assert persisted['status'] == 'cancelled'
+        assert persisted['wave_attempts'][0]['status'] == 'cancelled'
+        assert cid not in controller.status()['active_campaign_ids']
+    finally:
+        _kill_pid_best_effort(child.pid)
+        _kill_pid_best_effort(grandchild_pid)
+
+
+def test_stop_persisted_external_worker_reports_worker_alive_external_honestly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When an external worker holds .gui-wave-*.lock after Cockpit restart (not in memory),
+    stop_now must NOT silently flip status to 'cancelled'; it reports worker_alive_external.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    cid = 'crun-598000000002'
+    wave_id = f'gui-wave-{cid}-iter1'
+    camp_path = tmp_path / '.campaigns' / f'{cid}.json'
+    camp_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time() - 30
+    camp = {
+        'schema': 'factory.continuous-run/1',
+        'campaign_id': cid,
+        'prompt': 'Optimize Granite',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '4x1x2',
+        'iterations_k': 2,
+        'deliveries_per_run': 8,
+        'status': 'running',
+        'current_iteration': 1,
+        'completed_iterations': 0,
+        'stop_after_current': False,
+        'wave_id': wave_id,
+        'created_at': now,
+        'updated_at': now,
+        'iterations': [
+            {'iteration': 1, 'status': 'running', 'wave_id': wave_id, 'started_at': now, 'finished_at': None, 'note': ''},
+            {'iteration': 2, 'status': 'pending', 'wave_id': None, 'started_at': None, 'finished_at': None, 'note': ''},
+        ],
+        'wave_attempts': [
+            {
+                'attempt_id': 'attempt-' + ('2' * 32),
+                'campaign_id': cid,
+                'wave_id': wave_id,
+                'iteration': 1,
+                'started_at': now,
+                'source': 'recorded',
+                'status': 'running',
+                'stage': 'lab',
+                'terminal': False,
+            }
+        ],
+    }
+    camp_path.write_text(json.dumps(camp), encoding='utf-8')
+    # Write worker-pid.json pointing to our own live PID so external worker detection works cross-platform.
+    wave_dir = tmp_path / wave_id
+    wave_dir.mkdir(parents=True, exist_ok=True)
+    (wave_dir / 'worker-pid.json').write_text(
+        json.dumps({
+            'pid': os.getpid(),
+            'pgid': os.getpid(),
+            'campaign_id': cid,
+            'wave_id': wave_id,
+            'attempt_id': 'attempt-' + ('2' * 32),
+            'started_at': now,
+        }),
+        encoding='utf-8',
+    )
+
+    controller = ContinuousRunController(
+        factory_adapter=FactoryLoopAdapter(extra_store_dirs=[tmp_path]),
+    )
+    res = controller.stop_now(cid)
+    assert res['worker_alive_external'] is True
+    assert res['cancel_state'] == 'worker_alive_external'
+    assert res['status'] == 'cancelling'
+    assert res['iterations'][1]['status'] == 'skipped'
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 2: Completed wave stage truth + factory.sqlite receipts
+# ---------------------------------------------------------------------------
+
+def test_nc2_completed_wave_stage_truth_and_sqlite_receipts_without_sidecar_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seeded negative control #2:
+    Completed campaign with stuck wave-stage.json={"stage":"lab","run_id":null},
+    8 delivered rows in factory.sqlite, and ZERO cc-scorecard.json/cc-wave-receipts.json
+    must report terminal stage='completed' and 8 SQLite receipts directly from factory.sqlite.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    cid = 'crun-8dd0589a49b7'
+    wave_id = f'gui-wave-{cid}-iter1'
+    attempt_id = 'attempt-' + ('8' * 32)
+    wave_dir = tmp_path / wave_id
+    wave_dir.mkdir(parents=True)
+    now = time.time() - 10
+
+    # Stuck wave-stage.json (the exact bug observed on Dec 23 :19216)
+    (wave_dir / 'wave-stage.json').write_text(
+        json.dumps({
+            'campaign_id': cid,
+            'wave_id': wave_id,
+            'iteration': 1,
+            'attempt_id': attempt_id,
+            'stage': 'lab',
+            'run_id': None,
+        }),
+        encoding='utf-8',
+    )
+    (wave_dir / 'wave-request.json').write_text(
+        json.dumps({
+            'campaign_id': cid,
+            'wave_id': wave_id,
+            'iteration': 1,
+            'attempt_id': attempt_id,
+            'target_profile': 'bluezone-sm89',
+            'deliveries_per_run': 8,
+        }),
+        encoding='utf-8',
+    )
+    (wave_dir / 'wave-result.json').write_text(
+        json.dumps({
+            'campaign_id': cid,
+            'wave_id': wave_id,
+            'iteration': 1,
+            'attempt_id': attempt_id,
+            'status': 'completed',
+            'terminal': True,
+            'requested_deliveries': 8,
+            'actual_deliveries': 8,
+            'unsettled_batches': [],
+            'batch_failures': [],
+        }),
+        encoding='utf-8',
+    )
+
+    # Authoritative .campaigns/<id>.json completed
+    camp_path = tmp_path / '.campaigns' / f'{cid}.json'
+    camp_path.parent.mkdir(parents=True)
+    camp_path.write_text(
+        json.dumps({
+            'schema': 'factory.continuous-run/1',
+            'campaign_id': cid,
+            'prompt': 'Optimize Granite decode',
+            'target_profile': 'bluezone-sm89',
+            'dimension_shape': '4x1x2',
+            'iterations_k': 1,
+            'deliveries_per_run': 8,
+            'status': 'completed',
+            'current_iteration': 1,
+            'completed_iterations': 1,
+            'stop_after_current': False,
+            'wave_id': wave_id,
+            'created_at': now - 60,
+            'updated_at': now,
+            'iterations': [
+                {
+                    'iteration': 1,
+                    'status': 'completed',
+                    'wave_id': wave_id,
+                    'started_at': now - 60,
+                    'finished_at': now,
+                    'note': '',
+                }
+            ],
+            'wave_attempts': [
+                {
+                    'attempt_id': attempt_id,
+                    'campaign_id': cid,
+                    'wave_id': wave_id,
+                    'iteration': 1,
+                    'started_at': now - 60,
+                    'finished_at': now,
+                    'source': 'recorded',
+                    'status': 'completed',
+                    'stage': 'lab',
+                    'terminal': True,
+                }
+            ],
+        }),
+        encoding='utf-8',
+    )
+
+    # Seed factory.sqlite with 8 delivered lab_report observations and NO cc-scorecard.json / cc-wave-receipts.json
+    campaign_home = tmp_path / cid / 'factory'
+    with Store(campaign_home) as store:
+        batch_task = f'{wave_id}-batch1'
+        store.create_task({'task_id': batch_task, 'objective': 'Deliver 8 Granite candidates'})
+        for idx in range(1, 9):
+            req_id = f'labreq-{cid}-{idx:02d}'
+            store.append_observation(batch_task, {
+                'obs_id': f'{req_id}:request',
+                'kind': 'lab_request',
+                'values': {
+                    'request_id': req_id,
+                    'package_id': f'pkg-{idx:02d}',
+                    'delivery': {'node_id': f'deliver_{idx}'},
+                    'state': 'requested',
+                },
+            })
+            store.append_observation(batch_task, {
+                'obs_id': f'{req_id}:report',
+                'kind': 'lab_report',
+                'values': {
+                    'request_id': req_id,
+                    'package_id': f'pkg-{idx:02d}',
+                    'node_id': f'deliver_{idx}',
+                    'outcome': 'completed',
+                    'verdict': 'pass',
+                    'valid': True,
+                },
+            })
+
+    assert not (wave_dir / 'cc-scorecard.json').exists()
+    assert not (wave_dir / 'cc-wave-receipts.json').exists()
+
+    controller = ContinuousRunController(
+        factory_adapter=FactoryLoopAdapter(extra_store_dirs=[tmp_path]),
+    )
+    status = controller.status()
+    assert status['campaigns']
+    camp = status['campaigns'][0]
+    assert camp['campaign_id'] == cid
+    assert camp.get('stage') == 'completed', f"Expected terminal stage='completed', got {camp.get('stage')!r}"
+    bp = camp.get('batch_progress')
+    assert isinstance(bp, dict), f'Expected sqlite-backed batch_progress, got {bp!r}'
+    assert bp.get('source') == 'factory_sqlite'
+    assert bp.get('stage') == 'completed'
+    assert bp.get('delivered_count') == 8
+    receipts = camp.get('sqlite_receipts')
+    assert isinstance(receipts, list) and len(receipts) == 8, f'Expected 8 SQLite receipts, got {receipts!r}'
+
+
+def test_gui_wave_executor_main_writes_terminal_stage_on_completed_and_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """gui_wave_executor.main() must emit terminal wave-stage.json ('completed'/'failed')
+    after execute_wave() finishes instead of leaving it stuck at 'lab'.
+    """
+    for final_status, expected_code in (('completed', 0), ('failed', 1)):
+        wave_dir = tmp_path / f'wave-{final_status}'
+        wave_dir.mkdir()
+        req = wave_dir / 'wave-request.json'
+        out = wave_dir / 'wave-result.json'
+        identity = {
+            'campaign_id': 'crun-abcdef012345',
+            'wave_id': f'gui-wave-crun-abcdef012345-iter1',
+            'iteration': 1,
+            'attempt_id': 'attempt-' + ('b' * 32),
+        }
+        req.write_text(json.dumps(identity), encoding='utf-8')
+
+        async def fake_execute(spec, directory, *, on_stage=lambda *a, **k: None):
+            on_stage('lab')
+            return {'status': final_status, 'wave_id': identity['wave_id'], 'error': 'boom' if final_status == 'failed' else None}
+
+        monkeypatch.setattr(executor, 'execute_wave', fake_execute)
+        monkeypatch.setattr(sys, 'argv', ['worker', str(req), str(out)])
+        rc = executor.main()
+        assert rc == expected_code
+        stage_doc = json.loads((wave_dir / 'wave-stage.json').read_text(encoding='utf-8'))
+        assert stage_doc['stage'] == final_status, f"wave-stage.json stuck at {stage_doc['stage']!r}"
+
+
+def test_store_open_readonly_sets_busy_timeout_and_query_only(tmp_path: Path):
+    """Store.open_readonly must set busy_timeout=5000 and query_only=ON without writing."""
+    home = tmp_path / 'factory-ro'
+    with Store(home) as rw:
+        rw.create_task({'task_id': 'task-ro-1', 'objective': 'Verify RO pragmas'})
+    with Store.open_readonly(home) as ro:
+        busy_timeout = ro._db.execute('PRAGMA busy_timeout').fetchone()[0]
+        query_only = ro._db.execute('PRAGMA query_only').fetchone()[0]
+        assert busy_timeout == 5000, f'Expected busy_timeout=5000, got {busy_timeout}'
+        assert query_only == 1
+
+
+def test_cockpit_tailnet_server_does_not_mutate_global_extra_scheduler_homes_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """create_cockpit_app(extra_stores=[...]) must pass extra_store_dirs cleanly
+    without mutating process-global os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'].
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    store_dir = tmp_path / 'cli-store'
+    with Store(store_dir) as store:
+        store.create_task({'task_id': 'task-no-env-mut', 'objective': 'Verify store discovery without env mutation'})
+
+    app = create_cockpit_app(
+        dist_dir=tmp_path,
+        lab_url='',
+        rsi_url='',
+        rsi_ops_dir=tmp_path / 'missing-rsi',
+        extra_stores=[tmp_path],
+        read_only=True,
+    )
+    assert 'FACTORY_EXTRA_SCHEDULER_HOMES' not in os.environ, (
+        f"Global env mutated: {os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES')!r}"
+    )
+    client = TestClient(app)
+    snap = client.get('/api/factory/cockpit/snapshot').json()
+    task_ids = [r['task_id'] for r in snap['loops']['factory']['scheduler_runs']]
+    assert 'task-no-env-mut' in task_ids
+
+
+def test_sqlite_error_surfaces_structured_db_unavailable_instead_of_silent_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A corrupt/unreadable factory.sqlite must surface structured db_unavailable
+    instead of silently masquerading as an empty store.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    bad_store = tmp_path / 'corrupt-store'
+    bad_store.mkdir()
+    (bad_store / 'factory.sqlite').write_bytes(b'not-a-valid-sqlite-database')
+
+    adapter = FactoryLoopAdapter(extra_store_dirs=[tmp_path])
+    data = adapter.collect()
+    unavail = data.get('db_unavailable')
+    assert isinstance(unavail, list) and len(unavail) >= 1, f'Expected structured db_unavailable, got {unavail!r}'
+    assert unavail[0]['store'] == 'corrupt-store'
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 3: Scoped /lab/requests before N+1 probes
+# ---------------------------------------------------------------------------
+
+def test_nc3_scoped_lab_requests_excludes_unrelated_runs_with_zero_n_plus_1_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seeded negative control #3:
+    Seed Lab Manager with 2 campaigns (crun-aaa on bluezone-sm89 + unrelated Muxite
+    tpc-spark-001 run). Calling GET /api/factory/cockpit/lab/requests?campaign_id=crun-aaa
+    must exclude tpc-spark-001 AND issue ZERO /package, /messages, /diagnoses HTTP probes
+    for tpc-spark-001 even when Lab Manager ignores query params.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    recorded_calls: list[tuple[str, dict[str, list[str]]]] = []
+    req_aaa = 'labreq-aaaa111122223333'
+    req_mux = 'labreq-bbbb444455556666'
+
+    class MockLabHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            parsed = urlsplit(self.path)
+            recorded_calls.append((parsed.path, parse_qs(parsed.query)))
+            path = parsed.path
+            if path == '/v1/health':
+                return self._send(200, {'status': 'ok', 'role': 'factory'})
+            if path == '/v1/targets':
+                return self._send(200, {
+                    'targets': [
+                        {'target_id': 'bluezone-01', 'profile': 'bluezone-sm89', 'enabled': True, 'readiness': {'ready': True}},
+                        {'target_id': 'tpc-spark-001', 'profile': 'spark-gb10', 'enabled': True, 'readiness': {'ready': True}},
+                    ],
+                })
+            if path == '/v1/queue':
+                return self._send(200, {'deliveries': [], 'devices': [], 'pending': []})
+            if path == '/v1/requests':
+                # Simulate an older unfiltered Lab Manager returning BOTH requests
+                return self._send(200, {'requests': [req_aaa, req_mux]})
+            if path == '/v1/runs':
+                return self._send(200, {
+                    'runs': [
+                        {
+                            'run_id': 'labrun-aaa',
+                            'task_id': 'gui-wave-crun-aaa-iter1-batch1',
+                            'factory_run_id': 'gui-wave-crun-aaa-iter1',
+                            'campaign_id': 'crun-aaa',
+                            'target_id': 'bluezone-01',
+                            'target_profile': 'bluezone-sm89',
+                            'request_id': req_aaa,
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                        {
+                            'run_id': 'labrun-muxite',
+                            'task_id': 'muxite-mimo-gen30',
+                            'factory_run_id': 'run-muxite-30',
+                            'target_id': 'tpc-spark-001',
+                            'target_profile': 'spark-gb10',
+                            'request_id': req_mux,
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                    ],
+                })
+            if path == '/v1/measurements':
+                return self._send(200, {'measurements': []})
+            if path == '/v1/retries':
+                return self._send(200, {'retries': []})
+            if path == f'/v1/requests/{req_aaa}/package':
+                return self._send(200, {
+                    'schema': 'factory.lab-package/1',
+                    'package_id': 'pkg-aaa',
+                    'origin': {'task_id': 'gui-wave-crun-aaa-iter1-batch1', 'run_id': 'gui-wave-crun-aaa-iter1'},
+                    'contract': {'document': {'target': {'profile': 'bluezone-sm89'}}},
+                    'release': {'digest': 'a' * 64},
+                })
+            if path == f'/v1/requests/{req_mux}/package':
+                return self._send(200, {
+                    'schema': 'factory.lab-package/1',
+                    'package_id': 'pkg-mux',
+                    'origin': {'task_id': 'muxite-mimo-gen30', 'run_id': 'run-muxite-30'},
+                    'contract': {'document': {'target': {'profile': 'spark-gb10'}}},
+                    'release': {'digest': 'b' * 64},
+                })
+            if path.endswith('/messages'):
+                return self._send(200, {'messages': [], 'invalid': []})
+            if path.endswith('/diagnoses'):
+                return self._send(200, {'messages': []})
+            return self._send(404, {'error': 'Not found'})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), MockLabHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+        app = FastAPI()
+        service = FactoryCockpitService(
+            lab_adapter=LabBridgeAdapter(manager_url=lab_url, token='lab-tok-598'),
+        )
+        attach_cockpit_routes(app, service)
+        client = TestClient(app)
+
+        resp = client.get('/api/factory/cockpit/lab/requests', params={'campaign_id': 'crun-aaa'})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        rids = [row['request_id'] for row in data['requests']]
+        assert rids == [req_aaa], f'Expected only [{req_aaa}], got {rids}'
+
+        # Zero N+1 detail probes for unrelated tpc-spark-001 request!
+        mux_probes = [p for p, _ in recorded_calls if req_mux in p]
+        assert mux_probes == [], f'Issued out-of-scope N+1 HTTP probes for Muxite: {mux_probes}'
+
+        # Verify scope params were forwarded upstream on /v1/requests, /v1/runs, /v1/measurements
+        forwarded = {p: qs for p, qs in recorded_calls if p in {'/v1/requests', '/v1/runs', '/v1/measurements'}}
+        for ep in ('/v1/requests', '/v1/runs', '/v1/measurements'):
+            assert forwarded.get(ep, {}).get('campaign_id') == ['crun-aaa'], (
+                f'Expected campaign_id=crun-aaa forwarded to {ep}, got {forwarded.get(ep)}'
+            )
+
+        # Explicit scope=all still returns both
+        all_resp = client.get('/api/factory/cockpit/lab/requests', params={'scope': 'all'})
+        assert all_resp.status_code == 200
+        assert set(row['request_id'] for row in all_resp.json()['requests']) == {req_aaa, req_mux}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 4: DEPLOYED_MANIFEST.json provenance & secret guard
+# ---------------------------------------------------------------------------
+
+def test_nc4_deployment_provenance_allowlist_secret_guard_and_missing_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seeded negative control #4:
+    /healthz and /snapshot must expose exact allowlisted DEPLOYED_MANIFEST.json fields,
+    strip injected secrets/tokens, and fall back cleanly when manifest is missing.
+    """
+    secret_tok = 'sk-injected-secret-token-598-never-leak'
+    env_secret = 'cockpit-env-secret-token-598-xyz'
+    monkeypatch.setenv('OPENAI_API_KEY', env_secret)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    manifest_path = tmp_path / 'DEPLOYED_MANIFEST.json'
+    manifest_path.write_text(
+        json.dumps({
+            'schema': 'e2e-deploy-manifest/1',
+            'release': '20261224-pr598',
+            'port': 19216,
+            'base_ref': 'M2',
+            'base_sha': 'd7b89baf2',
+            'tree_sha': 'feedbeef1234',
+            'merged_prs': [598, 599],
+            'deployed_at': '2026-12-24T18:00:00Z',
+            'dist_source': 'pr-build',
+            # Forbidden secret keys that MUST be stripped by allowlist
+            'api_token': secret_tok,
+            'operator_secret': env_secret,
+            'env': {'FACTORY_LAB_TOKEN': secret_tok},
+        }),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('FACTORY_DEPLOYED_MANIFEST', str(manifest_path))
+
+    app = create_cockpit_app(
+        dist_dir=tmp_path,
+        lab_url='',
+        rsi_url='',
+        rsi_ops_dir=tmp_path / 'missing-rsi',
+        read_only=True,
+    )
+    client = TestClient(app)
+
+    allowed_keys = {
+        'schema', 'release', 'port', 'base_ref', 'base_sha', 'tree_sha',
+        'merged_prs', 'deployed_at', 'dist_source', 'host', 'read_only', 'source',
+    }
+    for endpoint in ('/healthz', '/api/factory/cockpit/snapshot'):
+        resp = client.get(endpoint)
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        assert 'deployment' in payload, f'Missing deployment key on {endpoint}'
+        dep = payload['deployment']
+        assert set(dep.keys()) <= allowed_keys, f'Unexpected keys in deployment: {set(dep.keys()) - allowed_keys}'
+        assert dep['schema'] == 'e2e-deploy-manifest/1'
+        assert dep['release'] == '20261224-pr598'
+        assert dep['port'] == 19216
+        assert dep['base_sha'] == 'd7b89baf2'
+        assert dep['merged_prs'] == [598, 599]
+        assert dep['source'] == 'deployed_manifest'
+        raw_text = resp.text
+        assert secret_tok not in raw_text
+        assert env_secret not in raw_text
+
+    # Missing manifest -> clean fallback without crashing
+    monkeypatch.setenv('FACTORY_DEPLOYED_MANIFEST', str(tmp_path / 'nonexistent-manifest.json'))
+    hz_fallback = client.get('/healthz')
+    assert hz_fallback.status_code == 200
+    dep_fb = hz_fallback.json()['deployment']
+    assert dep_fb['source'] in {'git_fallback', 'fallback'}
+    assert isinstance(dep_fb['host'], str) and dep_fb['host']
+    assert env_secret not in hz_fallback.text
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 5: Auth & read-only parity on POST /continuous-runs/{id}/stop
+# ---------------------------------------------------------------------------
+
+def test_nc5_stop_endpoint_auth_and_readonly_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Seeded negative control #5:
+    POST /api/factory/cockpit/continuous-runs/{id}/stop must return 401 when operator
+    auth is enabled and missing, 403 in read-only mode, 403 on cross-origin, and 404
+    (never 405) when authenticated for an unknown campaign.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'runs'))
+    cid = 'crun-000000000598'
+
+    # 1. Read-only mode -> 403
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    ro_app = create_cockpit_app(dist_dir=tmp_path, lab_url='', rsi_url='', read_only=True)
+    ro_client = TestClient(ro_app, base_url='http://127.0.0.1')
+    ro_resp = ro_client.post(f'/api/factory/cockpit/continuous-runs/{cid}/stop')
+    assert ro_resp.status_code == 403, f'Expected 403 in read-only mode, got {ro_resp.status_code}'
+
+    # 2. Writable with operator auth -> 401 unauthenticated, 403 cross-origin, 404 authenticated unknown (never 405!)
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'operator-secret-598')
+    rw_app = create_cockpit_app(dist_dir=tmp_path, lab_url='', rsi_url='', read_only=False)
+    rw_client = TestClient(rw_app, base_url='http://127.0.0.1')
+
+    unauth = rw_client.post(f'/api/factory/cockpit/continuous-runs/{cid}/stop')
+    assert unauth.status_code == 401, f'Expected 401 unauthenticated, got {unauth.status_code}'
+
+    cross_origin = rw_client.post(
+        f'/api/factory/cockpit/continuous-runs/{cid}/stop',
+        auth=('operator', 'operator-secret-598'),
+        headers={'Origin': 'https://evil.example'},
+    )
+    assert cross_origin.status_code == 403, f'Expected 403 on cross-origin, got {cross_origin.status_code}'
+
+    authed = rw_client.post(
+        f'/api/factory/cockpit/continuous-runs/{cid}/stop',
+        auth=('operator', 'operator-secret-598'),
+    )
+    assert authed.status_code == 404, (
+        f'Expected 404 for unknown campaign when authenticated (not 405), got {authed.status_code}: {authed.text}'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Negative Control 6: Fail-closed _summarize_report_checks()
+# ---------------------------------------------------------------------------
+
+def test_nc6_summarize_report_checks_fail_closed_on_not_run_and_failed_outcome():
+    """Seeded negative control #6:
+    outcome='failed' with not_run checks MUST NOT return 'checks: all pass' and must
+    surface not_run / failed explicitly (both list and dict forms).
+    """
+    summary = _summarize_report_checks({
+        'outcome': 'failed',
+        'checks': [{'test_id': 't1', 'verdict': 'not_run'}],
+    })
+    assert summary != 'checks: all pass', 'Fail-open regression: not_run reported as all pass'
+    assert summary is not None and 'not_run' in summary and 'failed' in summary
+
+    multi_not_run = _summarize_report_checks({
+        'outcome': 'failed',
+        'checks': [
+            {'test_id': 't1', 'verdict': 'not_run'},
+            {'test_id': 't2', 'verdict': 'skipped'},
+        ],
+    })
+    assert multi_not_run is not None and '2/2 not_run' in multi_not_run and 'failed' in multi_not_run
+
+    dict_not_run = _summarize_report_checks({
+        'outcome': 'failed',
+        'checks': {'t1': 'not_run', 't2': 'pass'},
+    })
+    assert dict_not_run != 'checks: all pass'
+    assert dict_not_run is not None and 'not_run' in dict_not_run
+
+    passed_checks_failed_outcome = _summarize_report_checks({
+        'outcome': 'failed',
+        'checks': [{'test_id': 't1', 'verdict': 'pass', 'passed': True}],
+    })
+    assert passed_checks_failed_outcome != 'checks: all pass'
+    assert passed_checks_failed_outcome is not None and 'failed' in passed_checks_failed_outcome
+
+    explicit_fail = _summarize_report_checks({
+        'outcome': 'failed',
+        'checks': [{'test_id': 't1', 'verdict': 'fail'}],
+    })
+    assert explicit_fail == 'checks[t1]: fail'
+
+    empty_checks = _summarize_report_checks({'outcome': 'completed', 'checks': []})
+    assert empty_checks is None
+
+    all_pass_list = _summarize_report_checks({
+        'outcome': 'completed',
+        'checks': [{'test_id': 't1', 'verdict': 'pass'}, {'id': 't2', 'passed': True}],
+    })
+    assert all_pass_list == 'checks: all pass'
+
+    all_pass_dict = _summarize_report_checks({
+        'outcome': 'completed',
+        'checks': {'t1': True, 't2': 'pass'},
+    })
+    assert all_pass_dict == 'checks: all pass'
+
+
+# ---------------------------------------------------------------------------
+# Structural Regression Guard: Single Read-Only SQLite Helper in cockpit_adapters.py
+# ---------------------------------------------------------------------------
+
+def test_no_raw_sqlite3_connect_in_cockpit_adapters():
+    """cockpit_adapters.py must have zero raw sqlite3.connect() calls bypassing
+    the single _open_readonly_sqlite helper with busy_timeout and query_only=ON.
+    """
+    src_path = Path(__file__).resolve().parents[2] / 'jiuwenswarm' / 'factory' / 'cockpit_adapters.py'
+    tree = ast.parse(src_path.read_text(encoding='utf-8'), filename=str(src_path))
+
+    connect_calls: list[tuple[str | None, int]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.fn_stack: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.fn_stack.append(node.name)
+            self.generic_visit(node)
+            self.fn_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.fn_stack.append(node.name)
+            self.generic_visit(node)
+            self.fn_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'connect'
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == 'sqlite3'
+            ):
+                connect_calls.append((self.fn_stack[-1] if self.fn_stack else None, node.lineno))
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    assert len(connect_calls) == 1, f'Expected exactly 1 sqlite3.connect call (in helper), found: {connect_calls}'
+    assert connect_calls[0][0] == '_open_readonly_sqlite', f'Raw sqlite3.connect outside helper: {connect_calls}'
+
+
+def test_stop_now_cancels_active_thread_without_race_and_keeps_stop_after_current_graceful(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Mid-iteration stop_now must keep status='cancelled' even when the active
+    iteration thread exits/raises, while stop_after_current stays a graceful drain.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+
+    def blocking_runner(campaign, idx, spec):
+        started_evt.set()
+        release_evt.wait(timeout=5.0)
+        raise RuntimeError('worker terminated mid-wave')
+
+    ctrl = ContinuousRunController(iteration_runner=blocking_runner)
+    camp = ctrl.start_campaign({'prompt': 'Optimize Granite', 'iterations_k': 3, 'deliveries_per_run': 4})
+    cid = camp['campaign_id']
+    assert started_evt.wait(timeout=3.0)
+
+    def release_later():
+        time.sleep(0.05)
+        release_evt.set()
+
+    threading.Thread(target=release_later, daemon=True).start()
+    stopped = ctrl.stop_now(cid, grace_s=1.0)
+    assert stopped['status'] == 'cancelled'
+    assert stopped['iterations'][0]['status'] == 'cancelled'
+    assert stopped['iterations'][1]['status'] == 'skipped'
+    assert stopped['iterations'][2]['status'] == 'skipped'
+
+    # Ensure background thread exit never overwrites cancelled -> failed
+    final = ctrl.wait_for_campaign(cid, timeout=3.0)
+    assert final is not None and final['status'] == 'cancelled'
+
+    # Now verify stop_after_current still lets iteration 1 complete gracefully and skips iteration 2
+    iter1_started = threading.Event()
+    iter1_finish = threading.Event()
+
+    def graceful_runner(campaign, idx, spec):
+        if idx == 1:
+            iter1_started.set()
+            iter1_finish.wait(timeout=5.0)
+        return {'status': 'completed', 'best_candidate_id': f'cand-{idx}', 'best_decode_tok_s': 400.0 + idx}
+
+    ctrl2 = ContinuousRunController(iteration_runner=graceful_runner)
+    c2 = ctrl2.start_campaign({'prompt': 'Optimize Granite', 'iterations_k': 2, 'deliveries_per_run': 4})
+    assert iter1_started.wait(timeout=3.0)
+    draining = ctrl2.stop_after_current(c2['campaign_id'])
+    assert draining['status'] == 'stopping_after_current'
+    iter1_finish.set()
+    done = ctrl2.wait_for_campaign(c2['campaign_id'], timeout=3.0)
+    assert done is not None
+    assert done['status'] == 'stopped_gracefully'
+    assert done['iterations'][0]['status'] == 'completed'
+    assert done['iterations'][1]['status'] == 'skipped'
+
+
+def test_stop_now_cleans_persisted_dead_orphan_and_rejects_unknown_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Persisted dead orphan campaign (worker exited, no live lock/PID) is cleanly
+    cancelled via POST /stop with _abandon_dispatch(cancelled=True); unknown/bad IDs return 404.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    cid = 'crun-598000000099'
+    wave_id = f'gui-wave-{cid}-iter1'
+    attempt_id = 'attempt-' + ('9' * 32)
+    wave_dir = tmp_path / wave_id
+    (wave_dir / 'wave-lab').mkdir(parents=True)
+    camp_path = tmp_path / '.campaigns' / f'{cid}.json'
+    camp_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time() - 60
+    camp_path.write_text(
+        json.dumps({
+            'schema': 'factory.continuous-run/1',
+            'campaign_id': cid,
+            'prompt': 'Orphan cleanup',
+            'target_profile': 'bluezone-sm89',
+            'dimension_shape': '4x1x2',
+            'iterations_k': 2,
+            'deliveries_per_run': 8,
+            'status': 'running',
+            'current_iteration': 1,
+            'completed_iterations': 0,
+            'stop_after_current': False,
+            'wave_id': wave_id,
+            'created_at': now,
+            'updated_at': now,
+            'iterations': [
+                {'iteration': 1, 'status': 'running', 'wave_id': wave_id, 'started_at': now, 'finished_at': None, 'note': ''},
+                {'iteration': 2, 'status': 'pending', 'wave_id': None, 'started_at': None, 'finished_at': None, 'note': ''},
+            ],
+            'wave_attempts': [
+                {
+                    'attempt_id': attempt_id,
+                    'campaign_id': cid,
+                    'wave_id': wave_id,
+                    'iteration': 1,
+                    'started_at': now,
+                    'source': 'recorded',
+                    'status': 'running',
+                    'stage': 'lab',
+                    'terminal': False,
+                }
+            ],
+        }),
+        encoding='utf-8',
+    )
+
+    abandoned: list[tuple[Path, str | None, bool]] = []
+    monkeypatch.setattr(
+        executor.WaveExecutor,
+        '_abandon_dispatch',
+        staticmethod(lambda d, a, *, cancelled=True: abandoned.append((Path(d), a, bool(cancelled)))),
+    )
+
+    app = FastAPI()
+    service = FactoryCockpitService(extra_store_dirs=[tmp_path])
+    attach_cockpit_routes(app, service)
+    client = TestClient(app, base_url='http://127.0.0.1')
+
+    resp = client.post(f'/api/factory/cockpit/continuous-runs/{cid}/stop')
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body['status'] == 'cancelled'
+    assert body['iterations'][0]['status'] == 'cancelled'
+    assert body['iterations'][1]['status'] == 'skipped'
+    assert body['wave_attempts'][0]['status'] == 'cancelled'
+    assert abandoned == [(wave_dir, attempt_id, True)]
+
+    for bad_id in ('crun-000000000000', 'crun-NOTHEX123456', '../etc/passwd'):
+        bad_resp = client.post(f'/api/factory/cockpit/continuous-runs/{bad_id}/stop')
+        assert bad_resp.status_code == 404
+
+
+def test_scoped_lab_requests_validates_params_and_filters_readonly_runs_and_target_profile(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """GET /api/factory/cockpit/lab/requests rejects invalid params (400), filters
+    read-only /v1/runs when /v1/requests returns 401, and supports target_profile scoping.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    class ReadOnlyLabHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = urlsplit(self.path).path
+            if path == '/v1/health':
+                return self._send(200, {'status': 'ok'})
+            if path == '/v1/requests':
+                return self._send(401, {'error': 'auth required'})
+            if path == '/v1/targets':
+                return self._send(200, {
+                    'targets': [
+                        {'target_id': 'bluezone-01', 'profile': 'bluezone-sm89', 'enabled': True, 'readiness': {'ready': True}},
+                        {'target_id': 'tpc-spark-001', 'profile': 'spark-gb10', 'enabled': True, 'readiness': {'ready': True}},
+                    ],
+                })
+            if path == '/v1/runs':
+                return self._send(200, {
+                    'runs': [
+                        {
+                            'run_id': 'labrun-bz',
+                            'task_id': 'gui-wave-crun-aaa-iter1-batch1',
+                            'factory_run_id': 'gui-wave-crun-aaa-iter1',
+                            'target_id': 'bluezone-01',
+                            'request_id': 'labreq-bz-001',
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                        {
+                            'run_id': 'labrun-spark',
+                            'task_id': 'muxite-gen30',
+                            'factory_run_id': 'run-muxite-30',
+                            'target_id': 'tpc-spark-001',
+                            'request_id': 'labreq-spark-001',
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                    ],
+                })
+            if path == '/v1/measurements':
+                return self._send(200, {'measurements': []})
+            if path == '/v1/retries':
+                return self._send(200, {'retries': []})
+            return self._send(404, {'error': 'Not found'})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), ReadOnlyLabHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+        app = FastAPI()
+        service = FactoryCockpitService(lab_adapter=LabBridgeAdapter(manager_url=lab_url, token=''))
+        attach_cockpit_routes(app, service)
+        client = TestClient(app)
+
+        assert client.get('/api/factory/cockpit/lab/requests', params={'scope': 'invalid'}).status_code == 400
+        assert client.get('/api/factory/cockpit/lab/requests', params={'campaign_id': '../escape'}).status_code == 400
+
+        by_profile = client.get('/api/factory/cockpit/lab/requests', params={'target_profile': 'bluezone-sm89'})
+        assert by_profile.status_code == 200
+        assert [r['request_id'] for r in by_profile.json()['requests']] == ['labreq-bz-001']
+
+        by_wave = client.get('/api/factory/cockpit/lab/requests', params={'wave_id': 'gui-wave-crun-aaa-iter1'})
+        assert by_wave.status_code == 200
+        assert [r['request_id'] for r in by_wave.json()['requests']] == ['labreq-bz-001']
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def test_read_deployment_provenance_scrubs_embedded_secrets_and_handles_nongit_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """read_deployment_provenance reads directly from repo_root, scrubs host paths and
+    embedded token patterns even inside allowlisted fields, and handles non-git dirs.
+    """
+    from jiuwenswarm.factory.cockpit_adapters import read_deployment_provenance
+
+    monkeypatch.delenv('FACTORY_DEPLOYED_MANIFEST', raising=False)
+    (tmp_path / 'DEPLOYED_MANIFEST.json').write_text(
+        json.dumps({
+            'schema': 'e2e-deploy-manifest/1',
+            'release': 'rel-598',
+            'base_sha': 'd7b89baf2',
+            'dist_source': '/home/tcpuser01/private/dist',
+            'merged_prs': [598],
+            'secret_key': 'sk-must-not-appear-at-all',
+        }),
+        encoding='utf-8',
+    )
+    dep = read_deployment_provenance(tmp_path, host='test-host', port=19216, read_only=False)
+    assert dep['source'] == 'deployed_manifest'
+    assert dep['host'] == 'test-host'
+    assert dep['port'] == 19216
+    assert dep['read_only'] is False
+    assert '/home/tcpuser01' not in (dep['dist_source'] or '')
+    assert 'sk-must-not-appear-at-all' not in json.dumps(dep)
+
+    empty_dir = tmp_path / 'no-git-dir'
+    empty_dir.mkdir()
+    fb = read_deployment_provenance(empty_dir, host='fallback-host', port=19210, read_only=True)
+    assert fb['source'] == 'fallback'
+    assert fb['host'] == 'fallback-host'
+    assert fb['port'] == 19210
+    assert fb['read_only'] is True
+

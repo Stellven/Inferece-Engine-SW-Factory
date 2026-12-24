@@ -1,6 +1,6 @@
 # Install Software Factory and the Lab Agent
 
-Use the same checkout revision on both machines. You need Python 3.11+ with
+Use compatible revisions on the laptop, Linux Factory and Lab Agent. You need Python 3.11+ with
 `venv` and `pip`. The laptop also needs Node.js and npm if the checkout lacks
 a built frontend.
 
@@ -42,8 +42,13 @@ candidate executable packaged in that release rather than a locally staged
 ### 2. Install and configure shared GPU locks
 
 ```sh
-bash scripts/install_lab_agent.sh --host 100.64.1.23
+bash scripts/install_lab_agent.sh --host 100.64.1.23 --studio-url https://factory.example:19210
 ```
+
+Replace `https://factory.example:19210` with the laptop-reachable address of
+your Linux Factory. The installer stores this address so it can print the
+desktop command again. Supply it again on reinstall. Omit `--studio-url` to
+print a read-only mailbox connection instead.
 
 Run the start command printed by the installer and leave it running. It starts
 the authenticated Lab mailbox and the existing Bluezone command worker. The
@@ -118,27 +123,58 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_factor
 Run `.\.venv\Scripts\factory-cockpit.cmd` from the checkout. Add `-BuildExe`
 to the installer command if you want `dist\FactoryCockpit.exe`.
 
-## C. Connect and open a campaign
+## C. Launch a wave from the laptop
 
-Load only the Factory-role credential into your laptop shell over SSH. Replace
-`engineer@gpu-target` and the Lab URL with your values. Keep the Lab and RSI
-credentials on the target.
+The desktop sends the request to the Linux Factory, which dispatches work to
+the Lab Agent. The Lab installer only sets up the Agent and mailbox. The
+Factory operator must configure the model, reviewer, proof tools and Lab
+route on the Linux server.
+
+On the Lab host, reprint the command for the laptop with
 
 ```sh
-export FACTORY_LAB_TOKEN="$(ssh engineer@gpu-target cat .local/state/factory-lab-agent/tokens/factory.token)"
-factory-cockpit --lab-url http://100.64.1.23:8790 --allow-writes
+.venv/bin/python -m deploy.factory.lab_agent_bootstrap --print-connect-cmd
 ```
+
+Use the same `--state-dir` as the installer. For an older install, append
+`--studio-url https://factory.example:19210` to print a launch command
+without changing saved settings.
+
+Verify the destination before starting. Use HTTPS or a trusted private
+tunnel. If the Factory requires operator authentication, set
+`COCKPIT_OPERATOR_TOKEN_FILE` to a private file on the laptop containing
+the Factory operator credential. It takes precedence over
+`COCKPIT_OPERATOR_TOKEN`. Keep mailbox tokens on the Linux hosts.
+
+**Linux or macOS**
+
+```sh
+export COCKPIT_OPERATOR_TOKEN_FILE="$HOME/.factory-cockpit/operator.token"
+factory-cockpit --thin-client --studio-url https://factory.example:19210 --allow-writes
+```
+
+**Windows PowerShell**
 
 ```powershell
-$env:FACTORY_LAB_TOKEN = ssh engineer@gpu-target cat .local/state/factory-lab-agent/tokens/factory.token
-.\.venv\Scripts\factory-cockpit.cmd --lab-url http://100.64.1.23:8790 --allow-writes
+$env:COCKPIT_OPERATOR_TOKEN_FILE = "$HOME\.factory-cockpit\operator.token"
+.\.venv\Scripts\factory-cockpit.cmd --thin-client --studio-url https://factory.example:19210 --allow-writes
 ```
 
-Cockpit opens at `http://127.0.0.1:5175`. Open **Lab** to check the connection.
-On a configured Linux Factory coordinator, open **Software Factory → Cockpit**,
-enter a prompt in the launcher, choose the target, model and budget, and submit.
-The campaign executor needs model and reviewer endpoints, proof tooling, and
-its existing [Bluezone launch inputs](../jiuwenswarm/factory/fresh_bluezone.py).
-Windows Cockpit can connect to the Lab mailbox and inspect requests. Campaign
-execution still requires the POSIX coordinator, which the Lab Agent installer
-does not provision.
+Use the window opened by the launcher. It has a private session at
+`http://127.0.0.1:5175`. The `--thin-client` flag ignores saved and
+environment endpoints, including old Lab addresses. Choose the model and
+target in Cockpit, submit a wave and check the campaign history and Lab
+report. The laptop needs no GPU or local worker.
+
+- **HTTP 401** — Check the Factory operator credential and restart the desktop
+  with an explicit `--studio-url`. The desktop does not send the operator
+  credential to an address inherited from `config.json` or `COCKPIT_STUDIO_URL`.
+  The desktop keeps browser cookies and cached browser credentials local.
+  For read-only access, select a Factory viewer that permits unauthenticated
+  reads on your trusted network.
+- **HTTP 502, 503 or 504** — Check the Factory URL, network and service. Check run
+  history before submitting again in case only the reply was lost.
+
+For direct mailbox inspection, use `factory-cockpit --lab-url http://100.64.1.23:8790`
+with an authorized Factory-role Lab credential. This read-only command is
+separate from wave submission.

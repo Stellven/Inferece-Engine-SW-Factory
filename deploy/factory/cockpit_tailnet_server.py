@@ -31,7 +31,7 @@ import re
 import socket
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -144,6 +144,29 @@ def _collect_extra_store_dirs(
     return roots
 
 
+def _desktop_gateway_error(status: int) -> JSONResponse:
+    # A lost response does not tell the desktop whether the Factory accepted the request.
+    return JSONResponse(status_code=status, content={
+        'code': 'desktop_factory_unreachable',
+        'detail': 'Check the Factory address and network. Check run history before resubmitting.',
+    })
+
+
+def _studio_origin(studio: SplitResult) -> str:
+    """Match the Host emitted by http.client for a validated Studio URL."""
+    host = studio.hostname
+    if not host:
+        raise ValueError('Studio URL requires a hostname')
+    if ':' in host:
+        host = f'[{host}]'
+    else:
+        host = host.encode('idna').decode('ascii')
+    default_port = 443 if studio.scheme == 'https' else 80
+    if studio.port not in (None, default_port):
+        host = f'{host}:{studio.port}'
+    return f'{studio.scheme}://{host}'
+
+
 def create_cockpit_app(
     *,
     dist_dir: Path | None = None,
@@ -159,6 +182,7 @@ def create_cockpit_app(
     release_gate: bool = False,
     session_operator: bool = False,
     remote_cockpit_proxy: bool = False,
+    use_studio_credentials: bool = False,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
@@ -191,8 +215,11 @@ def create_cockpit_app(
         if not queue_token or not all('!' <= c <= '~' for c in queue_token):
             raise ValueError('Invalid Lab queue token file')
 
+    # A writable thin desktop authenticates locally with its launch cookie.
+    # Inherited endpoints may still be proxied without reading the operator token.
+    desktop_upstream = bool(session_operator and remote_cockpit_proxy and studio)
     operator_token = ''
-    if not read_only and not session_operator and (
+    if not read_only and (not session_operator or (desktop_upstream and use_studio_credentials)) and (
         os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
@@ -337,17 +364,17 @@ def create_cockpit_app(
             raise HTTPException(404, 'Production Studio is not configured for non-cockpit factory routes')
         if request.url.query:
             raw_path = f'{raw_path}?{request.url.query}'
-        fwd_headers = {
-            key: value for key, value in request.headers.items()
-            if read_only or key.lower() != 'authorization'
-        }
+        # A desktop with a local Lab still proxies Studio reads. A read-only thin
+        # desktop has no launch session. Neither may share the browser's credentials.
+        desktop_proxy = thin_remote_proxy or getattr(request.state, 'desktop_session', False)
+        excluded = set() if read_only else {'authorization'}
+        if desktop_proxy:
+            excluded.update({'authorization', 'cookie', 'origin', 'referer'})
+        fwd_headers = {key: value for key, value in request.headers.items() if key.lower() not in excluded}
         if thin_remote_proxy and studio:
-            upstream_origin = f'{studio.scheme}://{studio.netloc}'
-            fwd_headers = {
-                key: value for key, value in fwd_headers.items()
-                if key.lower() not in {'origin', 'referer'}
-            }
-            fwd_headers['origin'] = upstream_origin
+            fwd_headers['origin'] = _studio_origin(studio)
+            if desktop_upstream and expected_auth is not None:
+                fwd_headers['authorization'] = 'Basic ' + expected_auth.decode('ascii')
         try:
             if request.method.upper() == 'GET':
                 status_code, resp_headers, body = await asyncio.to_thread(
@@ -367,9 +394,26 @@ def create_cockpit_app(
                     req_body,
                 )
         except (OSError, http.client.HTTPException) as exc:
-            raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
+            if not desktop_upstream or read_only:
+                raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
+            return _desktop_gateway_error(502)
+        if (thin_remote_proxy and normalized.startswith('/api/factory/cockpit/')
+                and status_code in (502, 503, 504)):
+            return _desktop_gateway_error(status_code)
+        if desktop_proxy and status_code == 401:
+            # The upstream challenge cannot be satisfied from the browser's local session.
+            if read_only or not thin_remote_proxy:
+                return JSONResponse(status_code=401, content={
+                    'detail': 'Factory authentication required. Select a Factory with read-only viewer access.',
+                })
+            return JSONResponse(status_code=401, content={
+                'code': 'desktop_factory_auth',
+                'detail': 'Check COCKPIT_OPERATOR_TOKEN_FILE and restart with the intended --studio-url.',
+            })
         response = Response(content=body, status_code=status_code)
         for key, value in resp_headers:
+            if desktop_proxy and key.lower() == 'set-cookie':
+                continue
             response.headers.append(key, value)
         return response
 

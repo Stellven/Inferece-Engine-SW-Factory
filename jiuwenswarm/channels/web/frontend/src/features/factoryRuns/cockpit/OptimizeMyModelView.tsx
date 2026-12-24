@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   cockpitApi,
+  desktopFactoryMessage,
   type CockpitModelCatalogPayload,
   type CockpitModelEntry,
   type ContinuousRunCampaign,
@@ -153,9 +154,11 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
           setModelInitialized(true);
         }
       })
-      .catch(() => {
+      .catch((error) => {
         if (!cancelled) {
-          setCatalogError('Could not load available models from the Factory server. Check that the server is running and reachable.');
+          setCatalogError(desktopFactoryMessage(
+            error, 'Could not load available models from the Factory server. Check that the server is running and reachable.',
+          ));
         }
       });
     return () => {
@@ -347,9 +350,9 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
       setLaunchError(
         String(res.message || res.detail || 'Could not start optimization. Check Connect Lab and environment configuration.').slice(0, 260),
       );
-    } catch {
+    } catch (error) {
       setLaunchNotice(null);
-      setLaunchError('Could not reach the Cockpit server. Verify the server is running and try again.');
+      setLaunchError(desktopFactoryMessage(error, 'The Cockpit could not confirm your run. Check run history before resubmitting.'));
     } finally {
       setSubmitting(false);
     }
@@ -430,8 +433,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
       setCatalog(data);
       setCatalogError(null);
       showToast(`Catalog refreshed · ${(data.models ?? []).length} model(s) registered on server`);
-    } catch {
-      setCatalogError('Unable to refresh model catalog from server.');
+    } catch (error) {
+      setCatalogError(desktopFactoryMessage(error, 'Unable to refresh model catalog from server.'));
     } finally {
       setRescanningModels(false);
     }
@@ -682,8 +685,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit, embedded = false }: Opti
                     setModelInitialized(true);
                   }
                 })
-                .catch(() => {
-                  setCatalogError('Still unable to reach the Factory server. Verify the host URL and server status.');
+                .catch((error) => {
+                  setCatalogError(desktopFactoryMessage(error, 'Still unable to reach the Factory server. Verify the host URL and server status.'));
                 });
             }}
             style={{

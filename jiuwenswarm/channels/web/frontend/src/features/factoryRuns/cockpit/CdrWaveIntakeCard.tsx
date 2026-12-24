@@ -3,6 +3,7 @@ import { Copy, Play, Repeat, Square } from 'lucide-react';
 import { safeRenderText } from './CockpitErrorBoundary';
 import {
   cockpitApi,
+  desktopFactoryMessage,
   type CdrWavesPayload,
   type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
@@ -602,10 +603,10 @@ export function CdrWaveIntakeCard({
             ? String(res.message || res.detail).slice(0, 240)
             : 'The Cockpit could not start your run. Check the run status before trying again.',
       });
-    } catch {
+    } catch (error) {
       setSubmitState({
         tone: 'err',
-        message: 'The Cockpit could not confirm your run. Refresh the run status before trying again.',
+        message: desktopFactoryMessage(error, 'The Cockpit could not confirm your run. Check run history before resubmitting.'),
       });
     } finally {
       setSubmitting(false);

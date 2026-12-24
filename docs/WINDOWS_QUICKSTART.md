@@ -1,6 +1,23 @@
 # Software Factory Cockpit on Windows
 
-The desktop launcher serves the built Cockpit on a free `127.0.0.1` port. It opens a native window with pywebview when available and otherwise opens your default browser. On Windows the native window can use the Microsoft Edge WebView2 Runtime.
+The desktop launcher serves the built Cockpit at `127.0.0.1:5175`. It opens a native window with pywebview when available and otherwise opens your default browser. On Windows the native window can use the Microsoft Edge WebView2 Runtime.
+
+## Submit a wave to the Linux Factory
+
+Use the verified Factory address from the [installation guide](INSTALL_GUIDE.md#c-launch-a-wave-from-the-laptop).
+For a protected Factory, configure the operator token file before launch.
+Use an explicit `--studio-url` to select the Factory that may receive it.
+Addresses inherited from `config.json` or `COCKPIT_STUDIO_URL` receive no operator credential.
+
+```powershell
+$env:COCKPIT_OPERATOR_TOKEN_FILE = "$HOME\.factory-cockpit\operator.token"
+.\FactoryCockpit.exe --thin-client --studio-url https://factory.example:19210 --allow-writes
+```
+
+This mode ignores saved service URLs. The Linux Factory runs the campaign
+and contacts the Lab Agent. For read-only access, omit `--allow-writes` and
+choose a Factory viewer that allows unauthenticated reads on your trusted
+network. The proxy keeps browser cookies and cached credentials local.
 
 ## Connect to remote services
 

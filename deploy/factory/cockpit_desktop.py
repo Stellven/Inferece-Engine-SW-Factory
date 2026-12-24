@@ -67,7 +67,7 @@ def resolve_urls(
 
 def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = None,
                        studio_url: str | None = None, model_url: str | None = None,
-                       allow_writes: bool = False):
+                       allow_writes: bool = False, use_studio_credentials: bool = False):
     from starlette.datastructures import MutableHeaders
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import Request
@@ -86,6 +86,7 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
         use_lab_credentials=bool(lab_url), rsi_url='', read_only=not allow_writes,
         session_operator=allow_writes,
         remote_cockpit_proxy=bool(studio_url and not lab_url),
+        use_studio_credentials=use_studio_credentials,
     )
     launch_token = secrets.token_urlsafe(24) if lab_url or allow_writes else None
     app.state.desktop_launch_token = launch_token
@@ -120,6 +121,7 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
                             return
                     if allow_writes:
                         request.state.cockpit_operator_authenticated = True
+                    request.state.desktop_session = True
                     # Keep desktop session credentials out of Studio proxy requests.
                     cookies = [part.strip() for header in request.headers.getlist('cookie') for part in header.split(';')
                                if not part.strip().startswith(_SESSION_COOKIE_PREFIX)]
@@ -176,16 +178,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--dist', type=Path, help='Path to the built frontend dist directory.')
     for name in _URL_ENV:
         parser.add_argument('--' + name.replace('_', '-'))
+    parser.add_argument('--thin-client', action='store_true',
+                        help='Connect only to the explicit --studio-url. Ignore saved and environment endpoints.')
     parser.add_argument('--allow-writes', action='store_true', help='Enable writes for this desktop session.')
     args = parser.parse_args(argv)
     try:
-        urls = resolve_urls(args, load_config())
+        if args.thin_client:
+            if not args.studio_url or args.lab_url is not None or args.model_url is not None:
+                parser.error('--thin-client requires --studio-url alone, without --lab-url or --model-url')
+            # A saved Lab address would silently select a local Factory on the laptop.
+            urls = resolve_urls(args, {}, {})
+        else:
+            urls = resolve_urls(args, load_config())
         if urls['lab_url']:
             os.environ[_URL_ENV['lab_url']] = urls['lab_url']
-        app = create_desktop_app(dist_dir=args.dist, allow_writes=args.allow_writes, **urls)
+        # Only a Studio selected on this launch may receive the operator credential.
+        app = create_desktop_app(dist_dir=args.dist, allow_writes=args.allow_writes,
+                                 use_studio_credentials=args.studio_url is not None, **urls)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
+    return _serve(app, parser)
+
+
+def _serve(app, parser: argparse.ArgumentParser) -> int:
     import uvicorn
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:

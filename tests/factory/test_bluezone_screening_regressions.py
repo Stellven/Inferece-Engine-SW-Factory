@@ -169,6 +169,9 @@ def test_bad_sources_cannot_displace_a_healthy_sibling(wave, monkeypatch, screen
     for name in ('inactive', 'logging'):
         assert rows[name]['status'] == 'inactive' and 'tier2' not in rows[name]['gpu_results']
     assert rows['logging']['substantive_patch_ok'] is False
+    if screened:
+        assert not rows['logging']['gpu_results']
+        assert not (directory / 'lab/logging-screen.json').exists()
     assert rows['wrong']['status'] == 'parity_failed' and rows['wrong']['parity'] is False
     assert ('tier2' in rows['wrong']['gpu_results']) == (drift == 2)
     for device in rows['wrong']['gpu_results'][f'tier{drift}']:

@@ -374,6 +374,14 @@ def markers_observed(markers, devices):
     )
 
 
+def substantive_treatment(candidate):
+    """A runtime-only arm needs real launch options. A logging-only patch never qualifies."""
+    substantive = candidate['substantive_patch_ok']
+    if substantive is None and not any(launch(candidate.get('runtime', {}))):
+        return False
+    return substantive
+
+
 def activation_verified(row, delivery=None):
     """Recheck the declared evidence at promotion, including retained leaderboards."""
     if (row.get('status') == 'inactive' or row.get('substantive_patch_ok') is False
@@ -489,6 +497,11 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
     screens, ranking = {}, []
     for candidate in contenders:
         name = candidate['id']
+        # Known no-ops must not take a GPU probe or consume one of the shortlist slots.
+        if 'substantive_patch_ok' in candidate and substantive_treatment(candidate) is False:
+            screens[name] = dict(id=name, status='inactive', substantive_patch_ok=False, screen_ok=None,
+                                 stage1_ok=None, parity=None, gpu_results={})
+            continue
         quality = requires_quality(candidate.get('cdr_traits', ()), candidate.get('gate_policy', 'bit_exact'))
         rows, samples = measure_pair(pool, candidate, SCREEN, refs)
         if samples.keys() != refs.keys() or any('error' in row for row in rows):
@@ -507,5 +520,5 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
         screens[name]['status'] = 'shortlisted'
     summary = dict(stock=base, selected=selected, seconds=time.monotonic() - start,
                    stock_reference_seconds=reference_seconds,
-                   candidates=list(screens.values()))
+                   candidates=[row for row in screens.values() if SCREEN in row['gpu_results']])
     return screens, summary

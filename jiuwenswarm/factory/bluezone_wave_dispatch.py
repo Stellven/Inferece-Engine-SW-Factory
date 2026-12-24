@@ -161,8 +161,8 @@ def _fields(package, board):
     if not any(result['arm'] != 'stock' for result in results):
         outcome = 'failed'
         summary = ('No paired candidate measurements; see device receipts'
-                   if any(arm != 'stock' and (row.get('gpu_results') or row.get('status') == 'quality_pending')
-                          for arm, row in rows.items())
+                   if any(row.get('gpu_results') or row.get('status') in ('quality_pending', 'inactive')
+                          for arm, row in rows.items() if arm != 'stock')
                    else 'No admitted candidate built successfully; see build receipts')
     return dict(outcome=outcome, summary=summary,
                 results=results, checks=checks, not_run=skipped)
@@ -235,6 +235,11 @@ def _check_managed(directory, handoff, board, measured):
             if row.get('status') != 'duplicate_runtime' or row.get('duplicate_of') != owner or pairs:
                 raise ValueError('Duplicate Bluezone runtime cannot supply another measurement')
             continue
+        if handoff.get('fast_screen') and not pairs and 'substantive_patch_ok' in build:
+            # An unmeasured arm is legitimate only when its sealed build already ruled it out.
+            if (bluezone_screen.substantive_treatment(build) is False and row.get('status') == 'inactive'
+                    and row.get('substantive_patch_ok') is False and row.get('screen_ok') is None):
+                continue
         if row.get('status') == 'duplicate_runtime' or ('screen' in pairs) != bool(handoff.get('fast_screen')):
             raise ValueError('Bluezone measurements lack the required paired control')
         if (handoff.get('resident') and 'tier2' in pairs

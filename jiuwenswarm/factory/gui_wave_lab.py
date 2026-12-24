@@ -182,9 +182,7 @@ def _activation(row, candidate, devices):
     """Keep measured parity independent of whether the claimed code was active."""
     runtime = candidate.get('runtime', {})
     if 'substantive_patch_ok' in candidate:
-        substantive = candidate['substantive_patch_ok']
-        # An unchanged source needs an actual runtime treatment for a comparison.
-        row['substantive_patch_ok'] = False if substantive is None and not any(screening.launch(runtime)) else substantive
+        row['substantive_patch_ok'] = screening.substantive_treatment(candidate)
     markers = runtime.get('activation_markers')
     if markers:
         row['activation_markers'] = list(markers)

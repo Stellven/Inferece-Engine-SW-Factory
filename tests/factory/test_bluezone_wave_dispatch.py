@@ -329,6 +329,26 @@ def test_managed_dispatch_rejects_unmetered_formal_sample(managed_wave, monkeypa
     assert default_dispatcher().status()['active_leases'] == {}
 
 
+def test_known_inactive_wave_skips_probes_and_replays_build_evidence(managed_wave, monkeypatch):
+    args, calls = managed_wave
+    directory, _, _, _, handoff = args
+    handoff['fast_screen'] = True
+    build = gui_wave_executor.lab_python
+    monkeypatch.setattr(gui_wave_executor, 'lab_python',
+                        lambda *a, **kw: dict(build(*a, **kw), substantive_patch_ok=False))
+    for _ in range(2):
+        with pytest.raises(WaveMeasurementError) as failed:
+            dispatch_wave(*deepcopy(args))
+        rows = failed.value.board['results']
+        inactive = [row for row in rows if row.get('status') == 'inactive']
+        assert len(inactive) == 2 and all(not row['gpu_results'] for row in inactive)
+        assert not gui_wave_executor._ranked(handoff, failed.value.board, allow_empty=True)
+    assert calls.count('build') == 1
+    assert [call[2] for call in calls if isinstance(call, tuple)] == ['stock', 'stock']
+    assert not list((directory / 'lab').glob('*-tier*.json'))
+    assert default_dispatcher().status()['active_leases'] == {}
+
+
 def test_screen_without_finalists_returns_diagnostics_and_no_formal_measurements(managed_wave):
     args, calls = managed_wave
     directory, _, _, deliveries, handoff = args

@@ -1895,13 +1895,17 @@ class FactoryLoopAdapter:
         raw_status = str(campaign.get('status') or '').strip().lower()
         is_terminal = cls._is_terminal_campaign_status(raw_status)
         if is_terminal:
-            stage = raw_status
+            stage = 'lab' if (raw_status == 'completed' or has_cc_commit or reported_count > 0 or delivered_count > 0) else 'factory'
+            stage_status = 'succeeded' if raw_status == 'completed' else 'failed'
         elif has_cc_commit:
-            stage = 'completed'
+            stage = 'lab'
+            stage_status = 'succeeded'
         elif reported_count > 0 or delivered_count > 0:
             stage = 'lab'
+            stage_status = 'running'
         else:
             stage = 'factory'
+            stage_status = 'running'
 
         batch_tasks = [t for t in task_ids_seen if '-batch' in t]
         planning_total = len(batch_tasks) or (1 if task_ids_seen else 0)
@@ -1909,7 +1913,7 @@ class FactoryLoopAdapter:
         tier_total = max(build_total, reported_count)
 
         if is_terminal:
-            stage_label = f'{stage.title()} · {delivered_count}/{build_total} delivered (factory.sqlite)'
+            stage_label = f'{raw_status.title()} · {delivered_count}/{build_total} delivered (factory.sqlite)'
         else:
             parts: list[str] = []
             if planning_total:
@@ -1923,6 +1927,7 @@ class FactoryLoopAdapter:
         return {
             'source': 'factory_sqlite',
             'stage': stage,
+            'stage_status': stage_status,
             'delivered_count': delivered_count,
             'reported_count': reported_count,
             'receipt_count': len(receipts),
@@ -1935,7 +1940,7 @@ class FactoryLoopAdapter:
             'warm_build_cache_hits': 0,
             'tier1_completed': reported_count,
             'tier1_total': tier_total,
-            'tier2_completed': reported_count if stage == 'completed' else 0,
+            'tier2_completed': reported_count if (raw_status == 'completed' or stage_status == 'succeeded') else 0,
             'tier2_total': tier_total,
             'stage_label': stage_label,
         }
@@ -1992,7 +1997,8 @@ class FactoryLoopAdapter:
                 total = max(target, delivered)
                 return {
                     'source': 'campaign_ledger',
-                    'stage': status,
+                    'stage': 'lab' if status == 'completed' else 'worker',
+                    'stage_status': 'succeeded' if status == 'completed' else 'failed',
                     'delivered_count': delivered,
                     'reported_count': delivered if status == 'completed' else 0,
                     'receipt_count': delivered,
@@ -2208,11 +2214,26 @@ class FactoryLoopAdapter:
                     )
                     bridge_diag = self._detect_bridge_diagnostic(wave_root, campaign)
                     terminal_status = campaign['status'] if self._is_terminal_campaign_status(campaign['status']) else None
-                    resolved_stage = terminal_status or (sqlite_state.get('stage') if sqlite_state else None)
+                    resolved_stage = (
+                        sqlite_state.get('stage')
+                        if sqlite_state and sqlite_state.get('stage') in attempts.STAGES
+                        else ('lab' if terminal_status == 'completed' else None)
+                    )
+                    resolved_stage_status = (
+                        sqlite_state.get('stage_status')
+                        if sqlite_state and sqlite_state.get('stage_status') in attempts.STAGE_STATUSES
+                        else (
+                            'succeeded'
+                            if terminal_status == 'completed'
+                            else ('failed' if terminal_status else None)
+                        )
+                    )
                     sqlite_receipts = (sqlite_state.get('receipts') or []) if sqlite_state else None
                     extra_fields: dict[str, Any] = {}
                     if resolved_stage:
                         extra_fields['stage'] = resolved_stage
+                    if resolved_stage_status:
+                        extra_fields['stage_status'] = resolved_stage_status
                     if batch_progress:
                         extra_fields['batch_progress'] = batch_progress
                     if sqlite_receipts is not None:
@@ -2236,58 +2257,7 @@ class FactoryLoopAdapter:
         active = next((row for row in ordered if row['status'] in {'running', 'stopping_after_current', 'cancelling'}), None)
         if active and active not in recent:
             recent[-1] = active
-        return [self._overlay_campaign_history(roots[row['campaign_id']], row) for row in recent]
-
-    @classmethod
-    def _overlay_campaign_history(
-        cls,
-        root: Path,
-        campaign: dict[str, Any],
-        *,
-        managed: bool = False,
-    ) -> dict[str, Any]:
-        view = attempts.with_history(root, campaign, managed=managed)
-        raw_attempts = campaign.get('wave_attempts')
-        if isinstance(raw_attempts, list):
-            existing_ids = {
-                (r.get('wave_id'), r.get('attempt_id'))
-                for r in (view.get('wave_attempts') or [])
-                if isinstance(r, dict)
-            }
-            preserved_cancelled: list[dict[str, Any]] = []
-            for row in raw_attempts:
-                if not isinstance(row, dict) or row.get('status') != 'cancelled':
-                    continue
-                aid = row.get('attempt_id')
-                wid = row.get('wave_id')
-                number = row.get('iteration')
-                if (
-                    row.get('source') == 'recorded'
-                    and row.get('campaign_id') == campaign.get('campaign_id')
-                    and type(number) is int
-                    and isinstance(aid, str)
-                    and re.fullmatch(r'attempt-[a-f0-9]{32}', aid)
-                    and isinstance(wid, str)
-                    and (wid, aid) not in existing_ids
-                ):
-                    preserved_cancelled.append({
-                        key: row[key]
-                        for key in ('campaign_id', 'wave_id', 'iteration', 'attempt_id', 'started_at',
-                                    'finished_at', 'status', 'stage', 'source', 'terminal')
-                        if key in row
-                    })
-            if preserved_cancelled:
-                view['wave_attempts'] = [*(view.get('wave_attempts') or []), *preserved_cancelled]
-        if cls._is_terminal_campaign_status(view.get('status')) and isinstance(view.get('wave_attempts'), list):
-            term = str(view['status']).strip().lower()
-            updated_attempts = []
-            for row in view['wave_attempts']:
-                if isinstance(row, dict) and row.get('status') == term and row.get('stage') == 'lab':
-                    updated_attempts.append(dict(row, stage=term))
-                else:
-                    updated_attempts.append(row)
-            view['wave_attempts'] = updated_attempts
-        return view
+        return [attempts.with_history(roots[row['campaign_id']], row) for row in recent]
 
     @staticmethod
     def _result_wave_target(path: Path) -> str | None:
@@ -5718,6 +5688,23 @@ class ContinuousRunController:
             self._launch_campaign_thread_locked(campaign_id, command, None, start=index, latest_winner=latest)
             return self._snapshot_campaign(campaign)
 
+    @staticmethod
+    def _mark_attempts_abandoned(campaign: dict[str, Any], now: float) -> str | None:
+        active_attempt_id: str | None = None
+        for att in campaign.get('wave_attempts') or ():
+            if isinstance(att, dict) and att.get('status') in {'running', 'awaiting_lifecycle'}:
+                active_attempt_id = att.get('attempt_id') or active_attempt_id
+                legal_stage = att.get('stage') if att.get('stage') in attempts.STAGES else 'worker'
+                att.update(
+                    attempts.diagnostic('worker_exited', legal_stage, -15),
+                    status='abandoned',
+                    stage=legal_stage,
+                    stage_status='failed',
+                    terminal=False,
+                    finished_at=now,
+                )
+        return active_attempt_id
+
     def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
         try:
             self._execute_campaign(campaign_id, command, start, latest_winner)
@@ -5735,9 +5722,7 @@ class ContinuousRunController:
                             it['status'] = 'cancelled'
                             it['finished_at'] = now
                             it['note'] = 'Cancelled mid-wave by operator'
-                    for att in campaign.get('wave_attempts') or ():
-                        if att.get('status') in {'running', 'awaiting_lifecycle'}:
-                            att.update(status='cancelled', terminal=True, finished_at=now)
+                    self._mark_attempts_abandoned(campaign, now)
                     campaign.update(status='cancelled', stop_after_current=True, updated_at=now, updated_at_iso=iso_utc(now))
                     self._save_campaign(campaign)
                 else:
@@ -5883,9 +5868,7 @@ class ContinuousRunController:
                                     rem['status'] = 'cancelled'
                                     rem['finished_at'] = now
                                     rem['note'] = 'Cancelled mid-wave by operator'
-                            for att in camp.get('wave_attempts') or ():
-                                if att.get('status') in {'running', 'awaiting_lifecycle'}:
-                                    att.update(status='cancelled', terminal=True, finished_at=now)
+                            self._mark_attempts_abandoned(camp, now)
                             camp.update(status='cancelled', stop_after_current=True, updated_at=now, updated_at_iso=iso_utc(now))
                             self._save_campaign(camp)
                             return
@@ -5942,7 +5925,13 @@ class ContinuousRunController:
                     it['note'] = str(outcome.get('note') or it['note'])[:240]
                 it['finished_at'] = time.time()
                 if command:
-                    attempt.update(status='completed', terminal=True, stage='lab', finished_at=it['finished_at'])
+                    attempt.update(
+                        status='completed',
+                        terminal=True,
+                        stage='lab',
+                        stage_status='succeeded',
+                        finished_at=it['finished_at'],
+                    )
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
@@ -6175,11 +6164,7 @@ class ContinuousRunController:
             else:
                 from .gui_wave_executor import WaveExecutor
 
-                active_attempt_id: str | None = None
-                for row in camp.get('wave_attempts') or ():
-                    if isinstance(row, dict) and row.get('status') in {'running', 'awaiting_lifecycle'}:
-                        active_attempt_id = row.get('attempt_id') or active_attempt_id
-                        row.update(status='cancelled', terminal=True, finished_at=now)
+                active_attempt_id = self._mark_attempts_abandoned(camp, now)
                 for wid in running_wave_ids:
                     wave_dir = wave_root / wid
                     if wave_dir.is_dir() and not wave_dir.is_symlink():
@@ -6263,9 +6248,7 @@ class ContinuousRunController:
                     rem['status'] = 'cancelled'
                     rem['finished_at'] = now
                     rem['note'] = 'Cancelled mid-wave by operator'
-            for att in camp.get('wave_attempts') or ():
-                if isinstance(att, dict) and att.get('status') in {'running', 'awaiting_lifecycle'}:
-                    att.update(status='cancelled', terminal=True, finished_at=now)
+            self._mark_attempts_abandoned(camp, now)
             camp['status'] = 'cancelled'
             camp['stop_after_current'] = True
             camp['updated_at'] = now
@@ -6345,7 +6328,7 @@ class ContinuousRunController:
             max_concurrent = self.max_concurrent_runs()
             managed_ids = set(self._campaigns)
         if self._wave_executor is not None:
-            campaigns = [FactoryLoopAdapter._overlay_campaign_history(self._wave_executor.root, row, managed=True)
+            campaigns = [attempts.with_history(self._wave_executor.root, row, managed=True)
                          if row.get('wave_attempts') else row for row in campaigns]
         wave_root_for_managed = self._wave_executor.root if self._wave_executor is not None else None
         for row in campaigns:

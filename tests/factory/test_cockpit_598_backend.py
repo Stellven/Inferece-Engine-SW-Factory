@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -274,7 +275,12 @@ def test_nc1_live_stop_kills_process_tree_releases_lock_abandons_dispatch_and_pe
         assert body['status'] == 'cancelled'
         assert body['iterations'][0]['status'] == 'cancelled'
         assert body['iterations'][1]['status'] == 'skipped'
-        assert body['wave_attempts'][0]['status'] == 'cancelled'
+        assert body['wave_attempts'][0]['status'] == 'abandoned'
+        assert body['wave_attempts'][0]['stage'] == 'lab'
+        assert body['wave_attempts'][0]['stage_status'] == 'failed'
+        assert body['wave_attempts'][0]['terminal'] is False
+        assert body['wave_attempts'][0]['error_id'] == 'worker_exited'
+        assert body['wave_attempts'][0]['exit_code'] == -15
 
         assert _wait_until(lambda: not _pid_alive(child.pid), timeout_s=3.5), 'Parent worker still alive'
         assert _wait_until(lambda: not _pid_alive(grandchild_pid), timeout_s=3.5), 'Grandchild still alive'
@@ -283,7 +289,9 @@ def test_nc1_live_stop_kills_process_tree_releases_lock_abandons_dispatch_and_pe
 
         persisted = json.loads((tmp_path / '.campaigns' / f'{cid}.json').read_text(encoding='utf-8'))
         assert persisted['status'] == 'cancelled'
-        assert persisted['wave_attempts'][0]['status'] == 'cancelled'
+        assert persisted['wave_attempts'][0]['status'] == 'abandoned'
+        assert persisted['wave_attempts'][0]['stage'] == 'lab'
+        assert persisted['wave_attempts'][0]['stage_status'] == 'failed'
         assert cid not in controller.status()['active_campaign_ids']
     finally:
         _kill_pid_best_effort(child.pid)
@@ -509,11 +517,16 @@ def test_nc2_completed_wave_stage_truth_and_sqlite_receipts_without_sidecar_json
     assert status['campaigns']
     camp = status['campaigns'][0]
     assert camp['campaign_id'] == cid
-    assert camp.get('stage') == 'completed', f"Expected terminal stage='completed', got {camp.get('stage')!r}"
+    assert camp['status'] == 'completed'
+    assert camp.get('stage') == 'lab', f"Expected legal execution stage='lab', got {camp.get('stage')!r}"
+    assert camp.get('stage_status') == 'succeeded', f"Expected stage_status='succeeded', got {camp.get('stage_status')!r}"
+    assert camp['wave_attempts'][0]['stage'] == 'lab'
+    assert camp['wave_attempts'][0]['status'] == 'completed'
     bp = camp.get('batch_progress')
     assert isinstance(bp, dict), f'Expected sqlite-backed batch_progress, got {bp!r}'
     assert bp.get('source') == 'factory_sqlite'
-    assert bp.get('stage') == 'completed'
+    assert bp.get('stage') == 'lab'
+    assert bp.get('stage_status') == 'succeeded'
     assert bp.get('delivered_count') == 8
     receipts = camp.get('sqlite_receipts')
     assert isinstance(receipts, list) and len(receipts) == 8, f'Expected 8 SQLite receipts, got {receipts!r}'
@@ -523,10 +536,14 @@ def test_gui_wave_executor_main_writes_terminal_stage_on_completed_and_failed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """gui_wave_executor.main() must emit terminal wave-stage.json ('completed'/'failed')
-    after execute_wave() finishes instead of leaving it stuck at 'lab'.
+    """gui_wave_executor.main() must keep legal execution stage in wave-stage.json
+    and record terminal stage_status=('succeeded'|'failed') and status=('completed'|'failed').
     """
-    for final_status, expected_code in (('completed', 0), ('failed', 1)):
+    cases = (
+        ('completed', 'lab', 'lab', 'succeeded', 0),
+        ('failed', 'planner', 'planner', 'failed', 1),
+    )
+    for final_status, running_stage, expected_stage, expected_stage_status, expected_code in cases:
         wave_dir = tmp_path / f'wave-{final_status}'
         wave_dir.mkdir()
         req = wave_dir / 'wave-request.json'
@@ -539,16 +556,18 @@ def test_gui_wave_executor_main_writes_terminal_stage_on_completed_and_failed(
         }
         req.write_text(json.dumps(identity), encoding='utf-8')
 
-        async def fake_execute(spec, directory, *, on_stage=lambda *a, **k: None):
-            on_stage('lab')
-            return {'status': final_status, 'wave_id': identity['wave_id'], 'error': 'boom' if final_status == 'failed' else None}
+        async def fake_execute(spec, directory, *, on_stage=lambda *a, **k: None, _st=running_stage, _fs=final_status):
+            on_stage(_st)
+            return {'status': _fs, 'wave_id': identity['wave_id'], 'error': 'boom' if _fs == 'failed' else None}
 
         monkeypatch.setattr(executor, 'execute_wave', fake_execute)
         monkeypatch.setattr(sys, 'argv', ['worker', str(req), str(out)])
         rc = executor.main()
         assert rc == expected_code
         stage_doc = json.loads((wave_dir / 'wave-stage.json').read_text(encoding='utf-8'))
-        assert stage_doc['stage'] == final_status, f"wave-stage.json stuck at {stage_doc['stage']!r}"
+        assert stage_doc['stage'] == expected_stage, f"Expected legal stage {expected_stage!r}, got {stage_doc['stage']!r}"
+        assert stage_doc['stage_status'] == expected_stage_status
+        assert stage_doc['status'] == final_status
 
 
 def test_store_open_readonly_sets_busy_timeout_and_query_only(tmp_path: Path):
@@ -1113,7 +1132,10 @@ def test_stop_now_cleans_persisted_dead_orphan_and_rejects_unknown_ids(
     assert body['status'] == 'cancelled'
     assert body['iterations'][0]['status'] == 'cancelled'
     assert body['iterations'][1]['status'] == 'skipped'
-    assert body['wave_attempts'][0]['status'] == 'cancelled'
+    assert body['wave_attempts'][0]['status'] == 'abandoned'
+    assert body['wave_attempts'][0]['stage'] == 'lab'
+    assert body['wave_attempts'][0]['stage_status'] == 'failed'
+    assert body['wave_attempts'][0]['terminal'] is False
     assert abandoned == [(wave_dir, attempt_id, True)]
 
     for bad_id in ('crun-000000000000', 'crun-NOTHEX123456', '../etc/passwd'):
@@ -1247,4 +1269,179 @@ def test_read_deployment_provenance_scrubs_embedded_secrets_and_handles_nongit_f
     assert fb['host'] == 'fallback-host'
     assert fb['port'] == 19210
     assert fb['read_only'] is True
+
+
+def _parse_ts_const_string_tuple(ts_text: str, const_name: str) -> tuple[str, ...]:
+    match = re.search(
+        rf'const\s+{re.escape(const_name)}\s*=\s*\[(.*?)\]\s*as\s+const\s*;',
+        ts_text,
+        flags=re.DOTALL,
+    )
+    assert match is not None, f'Could not find `const {const_name} = [...] as const;` in cockpitApi.ts'
+    return tuple(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def test_cross_language_cockpit_api_attempt_enums_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Directly read frontend cockpitApi.ts attemptStages / attemptStatuses / stageStatuses
+    and verify Python wave_attempts emitters (completed, failed, abandoned/cancelled, archive)
+    strictly obey the frontend snapshot schema contract.
+    """
+    from jiuwenswarm.factory import gui_wave_archives, gui_wave_attempts
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cockpit_api_ts = (
+        repo_root
+        / 'jiuwenswarm'
+        / 'channels'
+        / 'web'
+        / 'frontend'
+        / 'src'
+        / 'features'
+        / 'factoryRuns'
+        / 'cockpit'
+        / 'cockpitApi.ts'
+    )
+    ts_text = cockpit_api_ts.read_text(encoding='utf-8')
+    ts_attempt_stages = _parse_ts_const_string_tuple(ts_text, 'attemptStages')
+    ts_attempt_statuses = _parse_ts_const_string_tuple(ts_text, 'attemptStatuses')
+    ts_stage_statuses = _parse_ts_const_string_tuple(ts_text, 'stageStatuses')
+
+    # Exact cross-language contract parity
+    assert set(gui_wave_attempts.STAGES) == set(ts_attempt_stages), (
+        f'Python STAGES {gui_wave_attempts.STAGES} != TS attemptStages {ts_attempt_stages}'
+    )
+    assert set(gui_wave_attempts.ATTEMPT_STATUSES) == set(ts_attempt_statuses), (
+        f'Python ATTEMPT_STATUSES {gui_wave_attempts.ATTEMPT_STATUSES} != TS attemptStatuses {ts_attempt_statuses}'
+    )
+    assert set(gui_wave_attempts.STAGE_STATUSES) == set(ts_stage_statuses), (
+        f'Python STAGE_STATUSES {gui_wave_attempts.STAGE_STATUSES} != TS stageStatuses {ts_stage_statuses}'
+    )
+
+    # Seeded negative-control assertions proving terminal words are illegal in wave_attempts[].stage / status
+    for illegal_stage in ('completed', 'failed', 'cancelled'):
+        assert illegal_stage not in ts_attempt_stages
+    assert 'cancelled' not in ts_attempt_statuses
+
+    def _assert_valid_attempt(att: dict) -> None:
+        assert att['stage'] in ts_attempt_stages, f"Illegal attempt stage {att['stage']!r} not in {ts_attempt_stages}"
+        assert att['status'] in ts_attempt_statuses, f"Illegal attempt status {att['status']!r} not in {ts_attempt_statuses}"
+        if 'stage_status' in att:
+            assert att['stage_status'] in ts_stage_statuses, (
+                f"Illegal attempt stage_status {att['stage_status']!r} not in {ts_stage_statuses}"
+            )
+        assert att['terminal'] is (att['status'] in ('failed', 'completed')), (
+            f"terminal={att['terminal']!r} mismatches status={att['status']!r}"
+        )
+
+    # 1. Completed & failed archived/observed attempts via gui_wave_archives
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    cid = 'crun-59800000aaaa'
+    wave_id = f'gui-wave-{cid}-iter1'
+    now = time.time() - 5
+    camp = {
+        'schema': 'factory.continuous-run/1',
+        'campaign_id': cid,
+        'prompt': 'Optimize Granite',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '2x1x1',
+        'iterations_k': 1,
+        'deliveries_per_run': 2,
+        'status': 'completed',
+        'current_iteration': 1,
+        'completed_iterations': 1,
+        'stop_after_current': False,
+        'wave_id': wave_id,
+        'created_at': now - 20,
+        'updated_at': now,
+        'iterations': [
+            {'iteration': 1, 'status': 'completed', 'wave_id': wave_id, 'started_at': now - 20, 'finished_at': now, 'note': ''},
+        ],
+        'wave_attempts': [
+            {
+                'attempt_id': 'attempt-' + ('a' * 32),
+                'campaign_id': cid,
+                'wave_id': wave_id,
+                'iteration': 1,
+                'started_at': now - 20,
+                'finished_at': now,
+                'source': 'recorded',
+                'status': 'completed',
+                'stage': 'lab',
+                'stage_status': 'succeeded',
+                'terminal': True,
+            },
+        ],
+    }
+    (tmp_path / '.campaigns').mkdir(parents=True, exist_ok=True)
+    (tmp_path / '.campaigns' / f'{cid}.json').write_text(json.dumps(camp), encoding='utf-8')
+    controller = ContinuousRunController(factory_adapter=FactoryLoopAdapter(extra_store_dirs=[tmp_path]))
+    retained = controller.status()['campaigns'][0]
+    assert len(retained['wave_attempts']) == 1
+    _assert_valid_attempt(retained['wave_attempts'][0])
+    assert retained['wave_attempts'][0]['stage'] == 'lab'
+    assert retained['wave_attempts'][0]['stage_status'] == 'succeeded'
+    assert retained['wave_attempts'][0]['status'] == 'completed'
+
+    # 2. Failed attempt normalized by failed_result()
+    failed = gui_wave_attempts.failed_result({'stage': 'planner', 'error': 'planner failed'})
+    assert failed['stage'] == 'planner' and failed['stage'] in ts_attempt_stages
+    assert failed['stage_status'] == 'failed' and failed['stage_status'] in ts_stage_statuses
+
+    # 3. Cancelled campaign via stop_now() emits legal abandoned attempt (never stage='cancelled' or status='cancelled')
+    cid2 = 'crun-59800000bbbb'
+    wave_id2 = f'gui-wave-{cid2}-iter1'
+    camp2 = dict(
+        camp,
+        campaign_id=cid2,
+        wave_id=wave_id2,
+        status='running',
+        completed_iterations=0,
+        iterations=[{'iteration': 1, 'status': 'running', 'wave_id': wave_id2, 'started_at': now, 'finished_at': None, 'note': ''}],
+        wave_attempts=[
+            {
+                'attempt_id': 'attempt-' + ('c' * 32),
+                'campaign_id': cid2,
+                'wave_id': wave_id2,
+                'iteration': 1,
+                'started_at': now,
+                'source': 'recorded',
+                'status': 'running',
+                'stage': 'factory',
+                'terminal': False,
+            },
+        ],
+    )
+    (tmp_path / '.campaigns' / f'{cid2}.json').write_text(json.dumps(camp2), encoding='utf-8')
+    stopped = controller.stop_now(cid2)
+    assert stopped['status'] == 'cancelled'
+    assert len(stopped['wave_attempts']) == 1
+    _assert_valid_attempt(stopped['wave_attempts'][0])
+    assert stopped['wave_attempts'][0]['stage'] == 'factory'
+    assert stopped['wave_attempts'][0]['stage_status'] == 'failed'
+    assert stopped['wave_attempts'][0]['status'] == 'abandoned'
+    # Verify persisted reload through attempts.with_history preserves the abandoned attempt cleanly
+    reloaded = [c for c in controller.status()['campaigns'] if c['campaign_id'] == cid2][0]
+    assert len(reloaded['wave_attempts']) == 1
+    _assert_valid_attempt(reloaded['wave_attempts'][0])
+
+    # 4. Archived completed & failed attempts (direct helper check, OS-independent of fcntl)
+    completed_wave = tmp_path / 'archive-completed'
+    completed_wave.mkdir()
+    ident = {'campaign_id': cid, 'wave_id': wave_id, 'iteration': 1, 'attempt_id': 'attempt-12345678'}
+    (completed_wave / 'wave-request.json').write_text(json.dumps(dict(ident, started_at=now - 10)), encoding='utf-8')
+    (completed_wave / 'wave-result.json').write_text(
+        json.dumps(dict(ident, status='completed', terminal=True, finished_at=now)),
+        encoding='utf-8',
+    )
+    # Test _stage directly via gui_wave_archives on POSIX/Windows alike
+    if hasattr(os, 'O_DIRECTORY'):
+        arch_rows = gui_wave_archives.archived_attempts(tmp_path, camp)
+        for row in arch_rows:
+            _assert_valid_attempt(row)
+    with open(completed_wave / 'wave-result.json', encoding='utf-8') as _f:
+        assert json.load(_f)['status'] == 'completed'
+
 

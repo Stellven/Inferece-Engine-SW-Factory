@@ -2561,20 +2561,28 @@ def main():
     stage = 'setup'
     identity = {}
 
-    def on_stage(name, run_id=None):
+    def on_stage(name, run_id=None, *, stage_status='running', status='running'):
         nonlocal stage
-        stage = name
+        if name in attempts.STAGES:
+            stage = name
         if 'attempt_id' in identity:
             # A later batch can be planning while earlier Factory directories still exist.
-            write_json(output.parent / 'wave-stage.json', dict(identity, stage=stage, run_id=run_id))
+            payload = dict(identity, stage=stage, run_id=run_id)
+            if stage_status in attempts.STAGE_STATUSES:
+                payload['stage_status'] = stage_status
+            if status:
+                payload['status'] = status
+            write_json(output.parent / 'wave-stage.json', payload)
 
     try:
         spec = read_object(request)
         identity = {key: spec[key] for key in ('wave_id', 'campaign_id', 'iteration', 'attempt_id') if key in spec}
         result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage))
     except GateError as exc:
-        on_stage('failed')
-        write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
+        fail_stage = stage if stage in attempts.STAGES else 'worker'
+        on_stage(fail_stage, stage_status='failed', status='failed')
+        write_json(output, dict(identity, status='failed', stage=fail_stage, stage_status='failed',
+                                finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
         import traceback
@@ -2584,17 +2592,27 @@ def main():
             evidence = stage_evidence(output.parent)
             if evidence.get('stage') == stage and 'stage_status' in evidence:
                 failure.update(evidence)
+        failure.setdefault('stage_status', 'failed')
         failure['error'] = failure.pop('reason')
-        on_stage('failed')
+        fail_stage = failure.get('stage') if failure.get('stage') in attempts.STAGES else (
+            stage if stage in attempts.STAGES else 'worker'
+        )
+        on_stage(fail_stage, stage_status=failure['stage_status'], status='failed')
         write_json(output, dict(identity, status='failed', finished_at=time.time(), **failure))
         return 1
     if result['status'] == 'failed':
-        on_stage('failed')
-        write_json(output, dict(result, **identity, finished_at=time.time()))
+        fail_stage = result.get('stage') if result.get('stage') in attempts.STAGES else (
+            stage if stage in attempts.STAGES else 'worker'
+        )
+        fail_stage_status = (
+            result.get('stage_status') if result.get('stage_status') in attempts.STAGE_STATUSES else 'failed'
+        )
+        on_stage(fail_stage, stage_status=fail_stage_status, status='failed')
+        write_json(output, dict(result, **identity, stage=fail_stage, stage_status=fail_stage_status,
+                                finished_at=time.time()))
         return 1
-    terminal_stage = 'completed' if result.get('status') == 'completed' else stage
     if result.get('status') == 'completed':
-        on_stage(terminal_stage)
+        on_stage('lab', stage_status='succeeded', status='completed')
     write_json(output, dict(result, **identity))
     return 0
 

@@ -7,7 +7,15 @@ from pathlib import Path
 import re
 import stat
 
-from .gui_wave_attempts import STAGES, diagnostic, failure_details, failed_result, model_bridge_failed, valid_time
+from .gui_wave_attempts import (
+    STAGE_STATUSES,
+    STAGES,
+    diagnostic,
+    failure_details,
+    failed_result,
+    model_bridge_failed,
+    valid_time,
+)
 
 
 # Only archive containers and attempt directories are eligible. In particular,
@@ -115,9 +123,6 @@ def _lab_has_wave_candidates(directory, wave_id: str | None) -> bool:
     return False
 
 
-_TERMINAL_STAGES = ('completed', 'failed')
-
-
 def _stage(directory, identity):
     has_identity = (
         type(identity.get('iteration')) is int
@@ -126,18 +131,29 @@ def _stage(directory, identity):
     if has_identity:
         with suppress(FileNotFoundError, ValueError):
             result = _read(directory, 'wave-result.json')
-            if (result.get('status') in _TERMINAL_STAGES
-                    and result.get('terminal', True) is True
-                    and _matches(result, identity, required=True)):
-                return dict(stage=result['status'])
+            if result.get('terminal', True) is True and _matches(result, identity, required=True):
+                if result.get('status') == 'completed' and not result.get('error'):
+                    return dict(stage='lab', stage_status='succeeded')
+                if result.get('status') == 'failed':
+                    legal_stage = result.get('stage') if result.get('stage') in STAGES else None
+                    if legal_stage is None:
+                        with suppress(FileNotFoundError):
+                            marker = _read(directory, 'wave-stage.json')
+                            if _matches(marker, identity, required=True) and marker.get('stage') in STAGES:
+                                legal_stage = marker['stage']
+                    stage_status = result.get('stage_status') if result.get('stage_status') in STAGE_STATUSES else 'failed'
+                    return dict(stage=legal_stage or 'worker', stage_status=stage_status)
         with suppress(FileNotFoundError):
             marker = _read(directory, 'wave-stage.json')
-            if _matches(marker, identity, required=True) and marker.get('stage') in (*STAGES, *_TERMINAL_STAGES):
+            if _matches(marker, identity, required=True) and marker.get('stage') in STAGES:
                 stage, folder = marker['stage'], marker.get('run_id')
                 prefix = {'intent': 'intent', 'planner': 'plan'}.get(stage)
                 if prefix and isinstance(folder, str) and re.fullmatch(prefix + r'-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}', folder):
                     return _stage_status(directory, identity, stage, folder)
-                return dict(stage=stage)
+                out = dict(stage=stage)
+                if marker.get('stage_status') in STAGE_STATUSES:
+                    out['stage_status'] = marker['stage_status']
+                return out
     folders = _folders(directory)
     has_factory = any(re.fullmatch(r'factory-[1-9][0-9]{0,3}', name) for name in folders)
     if 'lab' in folders and (has_factory or _lab_has_wave_candidates(directory, identity.get('wave_id'))):
@@ -209,7 +225,7 @@ def observe_start(root, row, *, managed):
                         certified = _read(fd, 'wave-result.json')
                         if (certified.get('status') == 'completed' and certified.get('terminal', True) is True
                                 and _matches(certified, identity, required=True) and not certified.get('error')):
-                            row.update(stage='completed', status='completed', terminal=True)
+                            row.update(stage='lab', stage_status='succeeded', status='completed', terminal=True)
                             finished = certified.get('finished_at')
                             if valid_time(finished) and finished >= row['started_at']:
                                 row['finished_at'] = finished
@@ -303,7 +319,8 @@ def _attempt(directory, attempt_id, campaign_id, waves, expected_wave):
     if status == 'failed' and isinstance(result.get('error'), str):
         row.update(failed_result(result))
     elif status == 'completed' and result.get('wave_id') == wave and not result.get('error'):
-        row['stage'] = 'completed'
+        row['stage'] = 'lab'
+        row['stage_status'] = 'succeeded'
     else:
         return None
     finished = result.get('finished_at')

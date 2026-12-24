@@ -65,6 +65,7 @@ jobs:
             tests/factory/test_cockpit_model_catalog.py \
             tests/factory/test_gui_wave_objective_model_binding.py \
             tests/factory/test_gemini_model_pool_and_auth_api.py \
+            tests/factory/test_rsi_594_nonblocking_boundary_scorecard.py \
             tests/factory/test_openjiuwen_deep_agent_architecture_guard.py
 
   deterministic-agent-replay:

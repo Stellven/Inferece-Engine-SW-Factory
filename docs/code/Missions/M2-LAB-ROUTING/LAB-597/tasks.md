@@ -32,6 +32,31 @@ and `tests/factory/test_bluezone_e2e_handoff_239.py`. Separate overlapping
 checks passed for the Lab regression selection (173 tests and five subtests), the GUI
 and deployment selection (185 tests) and delivery and restart (21 tests).
 
+## Round 2 controls
+
+At `fa9d42b9c`, the real synchronous dispatcher accepted a 2.5-second build
+delay under a two-second deadline and completed the job. A keyless writer
+could replace an interrupted reservation. A string of length one was accepted
+as a Spark arm list.
+
+The following tests in `test_kernel_delivery.py` exercise those cases in the
+existing Factory CI selection. The slow build runs in the native interpreter
+with fixture devices. A second test uses the production module and replaces
+only the external sandbox executable.
+
+- `test_real_backend_slow_build_deadline` checks completion and expiry, the
+  worker and descendant PIDs, mailbox failure, the queue and both GPU locks.
+- `test_deadline_stops_real_worker_and_blocked_sandbox` exercises escalation
+  against a TERM-resistant child.
+- `test_interrupted_reservation_rejects_keyless_writer_after_restart` and
+  `test_keyless_and_candidate_writers_cannot_race_package_install` verify 409
+  on conflicts, identical retries and both writer orders.
+- `test_spark_requires_one_matching_arm_before_queueing` checks 400 and
+  empty queues for malformed plans, including one-character strings.
+
+The fresh-runtime negative control now uses `--batch-size 0`. The runtime
+policy in #602 permits a positive batch size of 16.
+
 ## Wider checks
 
 Fourteen failures or setup errors also occurred on unchanged M2.

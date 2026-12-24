@@ -14,4 +14,5 @@
 4. Release unreferenced asset pins only after successful ownership checks.
    Keep ambiguous evidence, scratch or container state quarantined.
 5. Reject incompatible runtime settings before dispatch. Stop waiting on
-   a stuck wave and abandon its reservation without stealing active locks.
+   a stuck wave, including synchronous builds and measurements. Stop owned
+   work before freeing the reservation. Never steal another worker’s locks.

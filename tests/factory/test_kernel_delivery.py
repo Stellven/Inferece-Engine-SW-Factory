@@ -20,6 +20,9 @@ from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, export_sealed_wave_bundle, plan_dimensional_wave
 
+from test_bluezone_wave_dispatch import (  # noqa: F401
+    isolate_wave_notifications, lock_dir, mismatch_tier, wave as dispatch_inputs,
+)
 from test_lab_device_dispatch import PC, cluster, package as device_package, rid  # noqa: F401
 
 GPU = 'GPU-8541770f-4028-4dfb-ae75-2bfa8452646f'
@@ -260,6 +263,76 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, work
         _profile_decode(dict(payload, profile_context=dict(spec['context'], parent_sha256='9'*64)))
 
 
+@pytest.mark.parametrize('dispatch_inputs', ['subprocess'], indirect=True)
+@pytest.mark.parametrize('delay', [0, 2.5])
+def test_real_backend_slow_build_deadline(dispatch_inputs, lock_dir, monkeypatch, delay):
+    import sys
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch
+    from jiuwenswarm.factory import gui_wave_isolation
+    from jiuwenswarm.factory.lab_dispatcher import _job_id, default_dispatcher
+    from test_lab_build import assert_processes_gone
+
+    args, _ = dispatch_inputs
+    root, inputs, gpus, _, _ = args
+    inputs['model_meta'] = dict(model_id='offline')
+    script = (f'import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); '
+              f'from test_bluezone_wave_dispatch import _fixture_child; _fixture_child({delay})')
+    monkeypatch.setattr(dispatch, '_WORKER', (sys.executable, '-c', script))
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '2' if delay else '30')
+    dispatcher = default_dispatcher()
+    if delay:
+        with pytest.raises(TimeoutError, match='Bluezone.*timed out'):
+            dispatch.dispatch_wave(*args)
+        job = dispatcher.get_job(_job_id(dispatch.wave_task_id(root, None)))
+        assert job.state == 'failed' and 'timed out' in job.error and job.receipt is None
+        assert not (root / 'build-finished').exists()
+        assert not (root / dispatch.REPORT).exists()
+        mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
+        rid, = mailbox.requests()
+        assert mailbox.thread(rid)['state'] == 'failed'
+    else:
+        receipt = dispatch.dispatch_wave(*args)[-1]
+        assert dispatcher.get_job(receipt['job_id']).state == 'completed'
+        assert (root / 'build-finished').exists()
+    assert_processes_gone(int((root / 'worker.pid').read_text()))
+    if delay:
+        assert_processes_gone(int((root / 'descendant.pid').read_text()))
+    assert not dispatcher.status()['active_leases']
+    with gui_wave_isolation.gpu_locks(gpus, lock_dir=lock_dir):
+        pass
+
+
+@pytest.mark.parametrize('dispatch_inputs', ['subprocess'], indirect=True)
+def test_deadline_stops_real_worker_and_blocked_sandbox(dispatch_inputs, tmp_path, monkeypatch):
+    import os
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch, gui_wave_isolation
+    from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+    from test_lab_build import assert_processes_gone
+
+    args, _ = dispatch_inputs
+    root, _, gpus, _, _ = args
+    # Keep the production Python module, runner and sandbox launch. Only the
+    # external sandbox executable is replaced with a TERM-resistant sleeper.
+    executable = tmp_path / 'bwrap'
+    executable.write_text('''#!/bin/sh
+trap '' TERM
+echo "$PPID $$" > "$PID_FILE"
+exec sleep 30
+''')
+    executable.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('PID_FILE', str(root / 'sandbox.pids'))
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '2')
+    with pytest.raises(TimeoutError, match='Bluezone.*timed out'):
+        dispatch.dispatch_wave(*args)
+    worker, sandbox = map(int, (root / 'sandbox.pids').read_text().split())
+    assert_processes_gone(worker, sandbox)
+    assert not (root / dispatch.REPORT).exists()
+    assert not default_dispatcher().status()['active_leases']
+    with gui_wave_isolation.gpu_locks(gpus):
+        pass
+
+
 def _source_candidate(n):
     pkg = device_package(n, PC)
     pkg.update(schema='factory.lab-package/1', runtime={})
@@ -295,6 +368,18 @@ def test_invalid_source_never_reaches_dispatch(cluster, arms):
     pkg['lab_task']['arms'] = {f'cand-{i}': {'subject': 'patch'} for i in range(arms)}
     status, error = _submit_to_manager(api, 1, pkg)
     assert status == 400 and error['code'] == 'invalid_arm_count'
+    assert not manager.dispatcher.inbox.requests()
+    assert not manager.dispatcher.queue.pending()
+    assert all(not box.requests() for box in workers.values())
+
+
+def test_spark_requires_one_matching_arm_before_queueing(cluster):
+    manager, api, workers = cluster
+    pkg = _source_candidate(1)
+    for arms in ('x', {'candidate': {}}, None, [], [{}, {}], ['candidate'], [{'id': 'other'}]):
+        pkg['lab_task']['extensions'] = {'spark.agent-v1': {'arms': arms}}
+        status, error = _submit_to_manager(api, 1, pkg)
+        assert (status, error.get('code')) == (400, 'invalid_arm_count')
     assert not manager.dispatcher.inbox.requests()
     assert not manager.dispatcher.queue.pending()
     assert all(not box.requests() for box in workers.values())
@@ -400,6 +485,66 @@ def test_key_and_message_replay_survive_mailbox_restart(tmp_path):
         box.open_request(rid(2), pkg)
     with pytest.raises(ValueError, match='idempotency_conflict'):
         box.post(rid(1), 'factory', 'request', dict(body, changed=True))
+
+
+def test_interrupted_reservation_rejects_keyless_writer_after_restart(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import lab_mailbox
+    from jiuwenswarm.factory.lab_submission import SubmissionError
+
+    original = _source_candidate(1)
+    legacy = _source_candidate(2)
+    legacy['origin'] = {'task_id': 'task-2'}
+    del legacy['runtime'], legacy['idempotency_key']
+
+    def interrupt_install(directory, name, data):
+        assert name == 'package.json'
+        raise OSError('interrupted install')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab_mailbox, '_install', interrupt_install)
+        with pytest.raises(OSError, match='interrupted install'):
+            Mailbox(tmp_path).open_request(rid(1), original)
+
+    restarted = Mailbox(tmp_path)
+    with pytest.raises(SubmissionError) as exc:
+        restarted.open_request(rid(1), legacy)
+    assert (exc.value.status, exc.value.code) == (409, 'idempotency_conflict')
+    assert not restarted.requests()
+    assert restarted.open_request(rid(1), original)
+    assert not restarted.open_request(rid(1), original)
+    assert restarted.package(rid(1)) == original
+    assert restarted.open_request(rid(2), legacy)
+
+
+@pytest.mark.parametrize('candidate_first', [True, False])
+def test_keyless_and_candidate_writers_cannot_race_package_install(tmp_path, monkeypatch, candidate_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from jiuwenswarm.factory import lab_mailbox
+    from jiuwenswarm.factory.lab_submission import SubmissionError
+
+    reserved, resume = threading.Event(), threading.Event()
+    install = lab_mailbox._install
+    original, contender = _source_candidate(1), device_package(2, PC)
+    if not candidate_first:
+        original, contender = contender, original
+
+    def pause_install(directory, name, data):
+        if name == 'package.json' and json.loads(data) == original:
+            reserved.set()
+            assert resume.wait(5)
+        return install(directory, name, data)
+
+    monkeypatch.setattr(lab_mailbox, '_install', pause_install)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(Mailbox(tmp_path).open_request, rid(1), original)
+        try:
+            assert reserved.wait(5)
+            with pytest.raises(SubmissionError, match='idempotency_conflict'):
+                Mailbox(tmp_path).open_request(rid(1), contender)
+        finally:
+            resume.set()
+        assert first.result()
+    assert Mailbox(tmp_path).package(rid(1)) == original
 
 
 def test_device_queue_saturation_is_retryable(cluster):

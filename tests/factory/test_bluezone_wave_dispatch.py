@@ -36,7 +36,7 @@ def mismatch_tier():
 
 
 @pytest.fixture
-def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
+def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model, request):
     for name in ('MAILBOX_URL', 'FACTORY_TOKEN', 'AGENT_TOKEN', 'FACTORY_TOKEN_FILE', 'AGENT_TOKEN_FILE'):
         monkeypatch.delenv('FACTORY_BLUEZONE_LAB_' + name, raising=False)
     monkeypatch.setenv('FACTORY_HOME', str(tmp_path / 'factory'))
@@ -64,6 +64,21 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
                    model=inputs['model'].name, gpu_ids=list(gpus), vram_limit_mib=16376,
                    deliveries=[dict(metadata, combo_id=name, quant='Q2_K', executable_sha256=None)],
                    pipeline=[], profile_sha256=sha256_file(inputs['profile']))
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch, bluezone_wave_worker as worker
+
+    def in_process(job):
+        return worker._measure(job.directory, job.inputs, job.gpus, job.deliveries, deepcopy(job.handoff),
+                               job.release, job.fresh, job.seed)
+
+    # The process tests below use a fresh interpreter. Other tests instrument
+    # individual build and measurement calls in this interpreter.
+    if getattr(request, 'param', None) != 'subprocess':
+        monkeypatch.setattr(dispatch, '_run_measurement', in_process)
+    calls = _install_devices(monkeypatch, inputs, gpus, handoff, lock_dir, mismatch_tier, source, bundle)
+    return (directory, inputs, gpus, [delivery], handoff), calls
+
+
+def _install_devices(monkeypatch, inputs, gpus, handoff, lock_dir, mismatch_tier, source, bundle):
     calls = []
 
     def build(module, args, **kwargs):
@@ -98,7 +113,7 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
 
     monkeypatch.setattr(gui_wave_executor, 'lab_python', build)
     monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', measure)
-    return (directory, inputs, gpus, [delivery], handoff), calls
+    return calls
 
 
 @pytest.mark.parametrize('release_at_deadline', [True, False])
@@ -137,6 +152,42 @@ def test_dispatch_retries_only_the_busy_pair_and_restores_lab_stage(wave, monkey
     assert sum(sleeps) == 60 and stages == ['lab_queued', 'lab']
     status = dispatcher.status()
     assert status['queue_depth'] == 0 and not status['active_leases']
+
+
+def _fixture_child(delay):
+    """Run the actual native worker and its build threads, with only the GPU tools replaced."""
+    import os
+    import sys
+    from jiuwenswarm.factory import bluezone_wave_worker
+
+    worker = bluezone_wave_worker._measure
+
+    def launch(**params):
+        root = params['directory']
+        locks = Path(os.environ['FACTORY_GPU_LOCK_DIR'])
+        patch = pytest.MonkeyPatch()
+        assert params['inputs']['model_meta']['model_id'] == 'offline'
+        _install_devices(patch, params['inputs'], params['gpus'], params['handoff'], locks, None,
+                         params['deliveries'][0]['source'], params['deliveries'][0]['bundle'])
+        build = gui_wave_executor.lab_python
+
+        def delayed(*args, **kwargs):
+            _assert_pair_held(locks)
+            (root / 'worker.pid').write_text(str(os.getpid()))
+            if delay:
+                import subprocess
+                # A compiler grandchild can ignore the worker's graceful termination.
+                child = subprocess.Popen(['sh', '-c', "trap '' TERM; exec sleep 30"])
+                (root / 'descendant.pid').write_text(str(child.pid))
+                time.sleep(delay)
+            (root / 'build-finished').touch()
+            return build(*args, **kwargs)
+
+        patch.setattr(gui_wave_executor, 'lab_python', delayed)
+        return worker(**params)
+
+    bluezone_wave_worker._measure = launch
+    bluezone_wave_worker._main(sys.argv[1:])
 
 
 def test_stuck_running_wave_expires_and_releases_both_leases(wave, monkeypatch):
@@ -181,7 +232,7 @@ def test_invalid_wave_deadline_refused_before_enqueue(wave, monkeypatch, timeout
 @pytest.mark.parametrize('mode, runtime', [
     ('managed', {'switches': {'LLAMA_MAMBA_BLOCK_FUSE': 1}}),
     ('release', {'unknown': True}),
-    ('fresh', {'launch': {'--batch-size': '16'}}),
+    ('fresh', {'launch': {'--batch-size': '0'}}),
     ('fresh', []),
     ('seed', {'unknown': True}),
 ])

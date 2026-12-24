@@ -120,14 +120,16 @@ def test_valid_source_compiles_once_and_reuses_the_verified_receipt(tmp_path):
     # A real CMake build exercises Lab's checkout, compilation and cache without a CUDA toolchain.
     bundle = _bundle(tmp_path, json.dumps(VALID).encode(), buildable=True)
     cache = tmp_path / 'cache'
-    first = gui_wave_lab._build(bundle, cache, tmp_path, 'managed')
-    again = gui_wave_lab._build(bundle, cache, tmp_path, 'managed')
+    target = 'spark-gb10' if platform.machine() in ('aarch64', 'arm64') else 'bluezone-sm89'
+    first = gui_wave_lab._build(bundle, cache, tmp_path, 'managed', target_profile=target)
+    again = gui_wave_lab._build(bundle, cache, tmp_path, 'managed', target_profile=target)
     assert first['status'] == 'succeeded' and 'compile' in first['seconds']
     assert again['reused'] and again['build_key'] == first['build_key']
     assert first['runtime'] == again['runtime'] == VALID
     assert lab_build.sha256_file(Path(again['app']) / 'llama-server') == first['executable_sha256']
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='The isolated build CLI requires Linux prctl')
 def test_isolated_build_cli_checks_the_selected_machine_before_cmake(tmp_path):
     bundle = _bundle(tmp_path, b'{}', buildable=True)
     cache = tmp_path / 'cache'
@@ -144,6 +146,32 @@ def test_isolated_build_cli_checks_the_selected_machine_before_cmake(tmp_path):
     record = json.loads(result.stdout)
     assert record['machine'] == platform.machine() and record['status'] == 'succeeded'
     assert f'-DCMAKE_CUDA_ARCHITECTURES={native[1]}-real' in record['flags']
+
+
+@pytest.mark.parametrize('key', [
+    'LLAMA_KV_OFFLOAD', 'LLAMA_MOE_OFFLOAD', 'GGML_CUDA_OFFSET', 'GGML_OFFLOAD_EXPERTS', 'LLAMA_CUTOFF_K',
+])
+def test_optimization_names_are_not_opt_out_tokens(key):
+    runtime = {'env': {key: '1'}}
+    assert screen.validate_runtime_file(json.dumps(runtime).encode()) == runtime
+    assert fresh.runtime_launch(runtime) == ([], runtime['env'])
+    assert screen.launch(screen.arm_runtime(runtime)) == ([], runtime['env'])
+
+
+@pytest.mark.parametrize('key', [
+    'LLAMA_FOO_OFF', 'LLAMA_OFF_KERNEL', 'LLAMA_DEBUG_KERNEL', 'GGML_DISABLE_FUSION',
+    'GGML_LOG_LEVEL', 'LLAMA_LOG_LEVEL_OVERRIDE', 'LLAMA_DUMP_TENSORS', 'GGML_TRACE', 'AI4R_VERBOSE',
+])
+def test_explicit_opt_out_and_debug_controls_stay_blocked(key):
+    with pytest.raises(ValueError, match=key):
+        screen.launch({'switches': {key: True}}, allowed_env_keys=[key])
+    with pytest.raises(ValueError, match=key):
+        screen.arm_runtime({'env': {key: '1'}})
+
+
+def test_runtime_file_rejects_unknown_mode():
+    with pytest.raises(ValueError, match='managd'):
+        screen.validate_runtime_file(b'{}', mode='managd')
 
 
 def test_fresh_and_managed_use_identical_launch_rules():

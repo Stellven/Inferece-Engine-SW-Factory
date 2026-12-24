@@ -8,13 +8,46 @@ import type {
   ModelProviderStatus,
 } from './cockpitApi';
 
+function normalizeProviderId(value: unknown): ModelProviderId | null {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  if (low === 'codex' || low === 'gemini' || low === 'agy') return low;
+  return null;
+}
+
 export interface ProviderBadgeSpec {
   label: string;
   tone: 'ready' | 'info' | 'warn' | 'muted';
 }
 
 export function providerDisplayTitle(provider: ModelProviderId): string {
-  return provider === 'gemini' ? 'Google / Gemini' : 'OpenAI / Codex';
+  switch (provider) {
+    case 'gemini':
+      return 'Google / Gemini';
+    case 'agy':
+      return 'Antigravity (agy)';
+    case 'codex':
+      return 'OpenAI / Codex';
+    default: {
+      const _exhaustive: never = provider;
+      return String(_exhaustive);
+    }
+  }
+}
+
+export function providerShortLabel(provider: ModelProviderId): string {
+  switch (provider) {
+    case 'gemini':
+      return 'Gemini';
+    case 'agy':
+      return 'AGY';
+    case 'codex':
+      return 'Codex';
+    default: {
+      const _exhaustive: never = provider;
+      return String(_exhaustive);
+    }
+  }
 }
 
 export function isProviderOAuthEnabled(status: ModelProviderStatus | null | undefined): boolean {
@@ -37,6 +70,9 @@ export function providerBadgeSpec(status: ModelProviderStatus | null | undefined
   if (status.state === 'cli_missing') {
     return { label: 'CLI Not Installed', tone: 'warn' };
   }
+  if (status.state === 'unavailable') {
+    return { label: 'Unavailable', tone: 'warn' };
+  }
   return { label: 'Not Signed In', tone: 'muted' };
 }
 
@@ -50,8 +86,22 @@ export function defaultModelForProvider(
     }
     const list = snapshot.providers?.[provider]?.models ?? [];
     if (list.length > 0) return list[0];
+    if (provider === 'agy' && snapshot.routing?.agy_models?.length) {
+      return snapshot.routing.agy_models[0];
+    }
   }
-  return provider === 'gemini' ? 'gemini-3.1-pro-preview' : 'gpt-6.2-sol';
+  switch (provider) {
+    case 'gemini':
+      return 'gemini-3.1-pro-preview';
+    case 'agy':
+      return 'gemini-3.1-pro-preview';
+    case 'codex':
+      return 'gpt-6.2-sol';
+    default: {
+      const _exhaustive: never = provider;
+      return String(_exhaustive);
+    }
+  }
 }
 
 export function activePoolSummary(snapshot: ModelProvidersSnapshot | null): {
@@ -72,19 +122,26 @@ export function activePoolSummary(snapshot: ModelProvidersSnapshot | null): {
       pillText: 'Settings',
     };
   }
-  const activeProvider = snapshot.summary?.active_default_provider ?? snapshot.routing?.default_provider ?? 'codex';
-  const activeModel = snapshot.summary?.active_default_model ?? snapshot.routing?.default_model ?? defaultModelForProvider(snapshot, activeProvider);
+  const activeProvider =
+    normalizeProviderId(snapshot.summary?.active_default_provider) ??
+    normalizeProviderId(snapshot.routing?.default_provider) ??
+    'codex';
+  const activeModel =
+    snapshot.summary?.active_default_model ||
+    snapshot.routing?.default_model ||
+    defaultModelForProvider(snapshot, activeProvider);
   const activeSt = snapshot.providers?.[activeProvider];
   const activeReady = Boolean(activeSt && (activeSt.state === 'ready' || activeSt.logged_in));
   const readyCount = snapshot.summary?.ready_count ?? 0;
-  const totalCount = snapshot.summary?.total_count ?? 2;
+  const providerCount = Object.keys(snapshot.providers ?? {}).length;
+  const totalCount = snapshot.summary?.total_count ?? Math.max(2, providerCount);
   return {
     readyCount,
     totalCount,
     activeProvider,
     activeModel,
     activeReady,
-    pillText: activeReady ? `${activeProvider === 'gemini' ? 'Gemini' : 'Codex'}` : 'Sign In',
+    pillText: activeReady ? providerShortLabel(activeProvider) : 'Sign In',
   };
 }
 
@@ -99,15 +156,29 @@ export function providerErrorHint(code: unknown, provider: ModelProviderId): str
         : String(code).trim();
   if (!clean) return null;
   if (clean === 'CLI_NOT_INSTALLED') {
-    return provider === 'gemini'
-      ? 'Gemini CLI is not installed on this server yet (`npm install -g @google/gemini-cli`).'
-      : 'Codex CLI is not installed on this server.';
+    switch (provider) {
+      case 'gemini':
+        return 'Gemini CLI is not installed on this server yet (`npm install -g @google/gemini-cli`).';
+      case 'agy':
+        return 'Antigravity (agy) relay bridge is not installed or reachable on this server.';
+      case 'codex':
+        return 'Codex CLI is not installed on this server.';
+      default: {
+        const _exhaustive: never = provider;
+        return String(_exhaustive);
+      }
+    }
   }
   if (clean === 'AUTH_REQUIRED') {
     return `Sign in to ${providerDisplayTitle(provider)} before running Software Factory.`;
   }
   if (clean === 'QUOTA_DEPLETED') {
-    const other = provider === 'gemini' ? 'OpenAI / Codex' : 'Google / Gemini';
+    const other =
+      provider === 'gemini'
+        ? 'OpenAI / Codex or Antigravity (agy)'
+        : provider === 'agy'
+          ? 'OpenAI / Codex or Google / Gemini'
+          : 'Google / Gemini or Antigravity (agy)';
     return `This account hit its usage quota. Switch to ${other} or replenish quota.`;
   }
   if (clean === 'INVALID_API_KEY') {
@@ -123,7 +194,7 @@ export function providerErrorHint(code: unknown, provider: ModelProviderId): str
     return 'Could not obtain a browser sign-in link from the CLI. Try again or use a Gemini API Key.';
   }
   if (clean === 'OAUTH_DISABLED') {
-    return 'Google OAuth sign-in is disabled by shared-host policy (set FACTORY_GEMINI_ALLOW_OAUTH=1 on the server to enable). Sign in with a Gemini API Key instead.';
+    return 'Google OAuth sign-in is explicitly disabled on this server (FACTORY_GEMINI_ALLOW_OAUTH is enabled by default unless set to 0; unset it or set FACTORY_GEMINI_ALLOW_OAUTH=1 to re-enable). Sign in with a Gemini API Key instead.';
   }
   if (clean === 'LOGIN_EXPIRED') {
     return 'Sign-in session timed out after 5 minutes. Click Sign In again to get a fresh link.';

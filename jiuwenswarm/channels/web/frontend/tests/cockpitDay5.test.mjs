@@ -21,6 +21,7 @@ import {
   providerBadgeSpec,
   providerDisplayTitle,
   providerErrorHint,
+  providerShortLabel,
 } from '../node_modules/.cache/cockpit-day5/cockpit/modelSettingsModel.mjs';
 import {
   DIMENSION_META,
@@ -28,6 +29,7 @@ import {
   DUAL_ROOFLINE_BOUNDS,
   HARDWARE_MODEL_PROFILES,
   ROOFLINE_DERIVATIONS,
+  activeContinuousCampaign,
   buildCockpitArtifact,
   buildContinuousRunSchedule,
   buildHillClimbTrajectory,
@@ -42,6 +44,7 @@ import {
   dualLogYTtft,
   dualLogYThroughput,
   extractArmComparisonRows,
+  formatDeploymentBadge,
   formatHumanCampaignLabel,
   formatHumanLabRequestLabel,
   formatHumanMachineId,
@@ -51,6 +54,7 @@ import {
   isLabRequestBlocked,
   layoutTaskGraphNodes,
   matchesBenchmarkScope,
+  parseOptionalAttemptBudget,
   resolveActiveHardwareProfile,
   resolveIntakeLaunchOverrides,
   rooflineRampPct,
@@ -1547,4 +1551,243 @@ test('issue #599: unified error normalization covers 401 bridge_auth_required, 4
     describeWaveErrorRemediation({ reason: 'HTTP 422 validation error' }) ?? '',
     /HTTP 422/,
   );
+});
+
+test('issue #608: deriveSimpleProgressState maps cancelled (isRunning:false), cancelling, and awaiting_lifecycle accurately', () => {
+  const baseCampaign = {
+    campaign_id: 'crun-608-test',
+    current_iteration: 2,
+    completed_iterations: 1,
+    iterations_k: 4,
+    deliveries_per_run: 16,
+    iterations: [
+      { iteration: 1, status: 'completed', note: '' },
+      { iteration: 2, status: 'awaiting_lifecycle', note: 'Waiting for CC admission release' },
+    ],
+    wave_attempts: [{ stage: 'planner', reason: 'Waiting for eligible release' }],
+  };
+
+  // Seeded negative control: cancelled MUST NOT report isRunning:true or Preparing
+  const cancelled = deriveSimpleProgressState({
+    ...baseCampaign,
+    status: 'cancelled',
+    actual_deliveries: 3,
+    requested_deliveries: 16,
+    wave_attempts: [{ stage: 'lab', reason: 'Stopped by operator' }],
+  });
+  assert.equal(cancelled.isRunning, false);
+  assert.equal(cancelled.stage, 'cancelled');
+  assert.equal(cancelled.activeStepIndex, -1);
+  assert.equal(cancelled.headline, 'Optimization cancelled');
+  assert.notEqual(cancelled.headline, 'Preparing');
+  assert.match(cancelled.detail, /3 of 16 candidates delivered before cancellation/);
+  assert.match(cancelled.detail, /Stopped by operator/);
+
+  // cancelling remains isRunning:true with explicit Cancelling headline and accurate stage
+  const cancellingLab = deriveSimpleProgressState({
+    ...baseCampaign,
+    status: 'cancelling',
+    phase: 'lab',
+    wave_attempts: [{ stage: 'lab' }],
+  });
+  assert.equal(cancellingLab.isRunning, true);
+  assert.equal(cancellingLab.stage, 'testing');
+  assert.equal(cancellingLab.activeStepIndex, 2);
+  assert.equal(cancellingLab.headline, 'Cancelling…');
+
+  const cancellingPlan = deriveSimpleProgressState({
+    ...baseCampaign,
+    status: 'cancelling',
+    phase: 'planner',
+    wave_attempts: [{ stage: 'planner' }],
+  });
+  assert.equal(cancellingPlan.isRunning, true);
+  assert.equal(cancellingPlan.stage, 'designing');
+  assert.equal(cancellingPlan.activeStepIndex, 1);
+
+  // awaiting_lifecycle is parked (isRunning:false) at Designing with lifecycle headline
+  const awaiting = deriveSimpleProgressState({
+    ...baseCampaign,
+    status: 'awaiting_lifecycle',
+  });
+  assert.equal(awaiting.isRunning, false);
+  assert.equal(awaiting.stage, 'awaiting_lifecycle');
+  assert.equal(awaiting.activeStepIndex, 1);
+  assert.equal(awaiting.headline, 'Waiting for lifecycle release');
+  assert.match(awaiting.detail, /Waiting for eligible release/);
+
+  // activeContinuousCampaign includes cancelling, excludes cancelled & awaiting_lifecycle
+  assert.ok(
+    activeContinuousCampaign({
+      continuous_runs: {
+        active_campaign_id: 'crun-1',
+        campaigns: [{ campaign_id: 'crun-1', status: 'cancelling' }],
+      },
+    }),
+  );
+  assert.equal(
+    activeContinuousCampaign({
+      continuous_runs: {
+        active_campaign_id: 'crun-2',
+        campaigns: [{ campaign_id: 'crun-2', status: 'cancelled' }],
+      },
+    }),
+    undefined,
+  );
+  assert.equal(
+    activeContinuousCampaign({
+      continuous_runs: {
+        active_campaign_id: 'crun-3',
+        campaigns: [{ campaign_id: 'crun-3', status: 'awaiting_lifecycle' }],
+      },
+    }),
+    undefined,
+  );
+});
+
+test('issue #608: formatDeploymentBadge formats tree_sha, base_sha fallback, and mixed number/{pr,sha} merged_prs', () => {
+  assert.equal(formatDeploymentBadge(null), null);
+  assert.equal(formatDeploymentBadge({}), null);
+
+  const badge = formatDeploymentBadge({
+    schema: 'factory.cockpit-deployment/1',
+    release: 'm2-rc-608',
+    port: 19210,
+    base_ref: 'origin/M2',
+    base_sha: '0f7ef9a1d0000000',
+    tree_sha: 'abcdef1234567890',
+    merged_prs: [609, { pr: 608, sha: '998877665544' }],
+    deployed_at: '2026-12-24T20:00:00Z',
+    dist_source: 'frontend/dist',
+    host: 'bluezone',
+    read_only: false,
+    source: 'manifest',
+  });
+  assert.ok(badge);
+  assert.equal(badge.shortSha, 'abcdef12');
+  assert.equal(badge.label, 'abcdef12');
+  assert.deepEqual(badge.mergedPrLabels, ['#609', '#608@9988776']);
+  assert.match(badge.tooltip, /Release: m2-rc-608/);
+  assert.match(badge.tooltip, /#609, #608@9988776/);
+  assert.match(badge.tooltip, /Port: :19210/);
+  assert.match(badge.tooltip, /Source: manifest/);
+
+  const baseFallback = formatDeploymentBadge({
+    base_sha: '0f7ef9a1d111',
+    tree_sha: null,
+    read_only: true,
+    port: 19212,
+  });
+  assert.ok(baseFallback);
+  assert.equal(baseFallback.shortSha, '0f7ef9a1');
+  assert.equal(baseFallback.label, '0f7ef9a1 · RO');
+  assert.match(baseFallback.tooltip, /:19212 \(read-only\)/);
+});
+
+test('provider agy labels/summary never fall back to Codex, and FACTORY_GEMINI_ALLOW_OAUTH copy reflects enabled-by-default', () => {
+  assert.equal(providerDisplayTitle('agy'), 'Antigravity (agy)');
+  assert.equal(providerShortLabel('agy'), 'AGY');
+  assert.notEqual(providerDisplayTitle('agy'), 'OpenAI / Codex');
+  assert.notEqual(providerShortLabel('agy'), 'Codex');
+
+  const agySnap = {
+    schema: 'factory.model-pool/1',
+    providers: {
+      codex: {
+        provider: 'codex',
+        display_name: 'Codex CLI',
+        enabled: true,
+        installed: true,
+        cli_version: '0.178.0',
+        state: 'signed_out',
+        auth_mode: 'none',
+        logged_in: false,
+        account_hint: null,
+        key_hint: null,
+        login_attempt_id: null,
+        auth_url: null,
+        error: null,
+        quota_status: 'unknown',
+        models: ['gpt-6.2-sol'],
+      },
+      agy: {
+        provider: 'agy',
+        display_name: 'Antigravity (agy)',
+        enabled: true,
+        installed: true,
+        cli_version: '1.0.0',
+        state: 'ready',
+        auth_mode: 'bridge',
+        logged_in: true,
+        account_hint: 'local agy relay',
+        key_hint: null,
+        login_attempt_id: null,
+        auth_url: null,
+        error: null,
+        quota_status: 'ok',
+        models: ['gemini-4-pro'],
+      },
+    },
+    models: [{ id: 'gemini-4-pro', provider: 'agy', ready: true, state: 'ready' }],
+    routing: {
+      default_provider: 'agy',
+      default_model: 'gemini-4-pro',
+      failover_enabled: false,
+      role_models: {},
+      gemini_models: [],
+      codex_models: ['gpt-6.2-sol'],
+      agy_models: ['gemini-4-pro'],
+    },
+    summary: {
+      ready_count: 1,
+      total_count: 2,
+      active_default_provider: 'agy',
+      active_default_model: 'gemini-4-pro',
+      failover_enabled: false,
+    },
+  };
+
+  const sum = activePoolSummary(agySnap);
+  assert.equal(sum.activeProvider, 'agy');
+  assert.equal(sum.activeModel, 'gemini-4-pro');
+  assert.equal(sum.activeReady, true);
+  assert.equal(sum.pillText, 'AGY');
+  assert.notEqual(sum.pillText, 'Codex');
+  assert.equal(defaultModelForProvider(agySnap, 'agy'), 'gemini-4-pro');
+  assert.equal(providerBadgeSpec({ ...agySnap.providers.agy, state: 'unavailable', logged_in: false }).label, 'Unavailable');
+
+  const oauthDisabledHint = providerErrorHint('OAUTH_DISABLED', 'gemini') ?? '';
+  assert.match(oauthDisabledHint, /FACTORY_GEMINI_ALLOW_OAUTH is enabled by default/i);
+  assert.doesNotMatch(oauthDisabledHint, /turned off by default|disabled by shared-host policy/i);
+});
+
+test('QAD-Q2_K_L weight_quant and optional positive integer attempt_budget work cleanly in launch overrides', () => {
+  assert.equal(parseOptionalAttemptBudget(undefined), undefined);
+  assert.equal(parseOptionalAttemptBudget(null), undefined);
+  assert.equal(parseOptionalAttemptBudget(''), undefined);
+  assert.equal(parseOptionalAttemptBudget('0'), undefined);
+  assert.equal(parseOptionalAttemptBudget(0), undefined);
+  assert.equal(parseOptionalAttemptBudget(-4), undefined);
+  assert.equal(parseOptionalAttemptBudget(3.5), undefined);
+  assert.equal(parseOptionalAttemptBudget('abc'), undefined);
+  assert.equal(parseOptionalAttemptBudget(12), 12);
+  assert.equal(parseOptionalAttemptBudget('24'), 24);
+
+  const withBudgetAndQuant = resolveIntakeLaunchOverrides({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    weightQuant: 'QAD-Q2_K_L',
+    kvCache: 'auto',
+    attemptBudget: '12',
+  });
+  assert.equal(withBudgetAndQuant.weight_quant, 'QAD-Q2_K_L');
+  assert.equal(withBudgetAndQuant.attempt_budget, 12);
+
+  const withoutBudget = resolveIntakeLaunchOverrides({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    weightQuant: 'QAD-Q2_K_L',
+    kvCache: 'auto',
+    attemptBudget: '',
+  });
+  assert.equal(withoutBudget.weight_quant, 'QAD-Q2_K_L');
+  assert.equal('attempt_budget' in withoutBudget, false);
 });

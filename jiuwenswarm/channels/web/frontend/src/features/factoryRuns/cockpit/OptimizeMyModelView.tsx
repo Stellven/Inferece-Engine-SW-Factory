@@ -21,7 +21,7 @@ import {
   type ModelProvidersSnapshot,
 } from './cockpitApi';
 import { cockpitHref } from '../softwareFactoryNav';
-import { activePoolSummary } from './modelSettingsModel';
+import { activePoolSummary, providerShortLabel } from './modelSettingsModel';
 import { formatRunLaunchError, sortModelsForTargetProfile, type HardwareProfileId } from './cockpitModel';
 import {
   SIMPLE_BUDGET_PRESETS,
@@ -197,6 +197,7 @@ function OptimizeMyModelViewInner({
   });
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
   const [stoppingCampaignIds, setStoppingCampaignIds] = useState<Record<string, boolean>>({});
+  const [stoppingNowCampaignIds, setStoppingNowCampaignIds] = useState<Record<string, boolean>>({});
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
@@ -251,12 +252,26 @@ function OptimizeMyModelViewInner({
   const allCampaigns = useMemo(() => {
     const serverCampaigns = snapshot?.continuous_runs?.campaigns ?? [];
     if (!localCampaign) return serverCampaigns;
-    const exists = serverCampaigns.some((c) => c.campaign_id === localCampaign.campaign_id);
-    return exists ? serverCampaigns : [localCampaign, ...serverCampaigns];
+    let matched = false;
+    const merged = serverCampaigns.map((c) => {
+      if (c.campaign_id !== localCampaign.campaign_id) return c;
+      matched = true;
+      const localNewer =
+        localCampaign.updated_at > c.updated_at ||
+        (localCampaign.updated_at === c.updated_at && localCampaign.status !== c.status);
+      return localNewer ? localCampaign : c;
+    });
+    return matched ? merged : [localCampaign, ...serverCampaigns];
   }, [localCampaign, snapshot?.continuous_runs?.campaigns]);
 
   const runningCampaigns = useMemo(
-    () => allCampaigns.filter((c) => c.status === 'running' || c.status === 'stopping_after_current'),
+    () =>
+      allCampaigns.filter(
+        (c) =>
+          c.status === 'running' ||
+          c.status === 'stopping_after_current' ||
+          c.status === 'cancelling',
+      ),
     [allCampaigns],
   );
 
@@ -434,13 +449,21 @@ function OptimizeMyModelViewInner({
         if (activeCampaign?.campaign_id === campaignId || localCampaign?.campaign_id === campaignId) {
           setLocalCampaign(res.campaign);
         }
+        setLaunchError(null);
         showToast('Will stop after the current round finishes.');
         void refresh();
         return;
       }
-      const errMsg = res.detail || `Could not stop run (HTTP ${res.status}).`;
-      setLaunchError(errMsg);
-      showToast(errMsg);
+      const formatted = formatRunLaunchError({
+        status: res.status,
+        code: res.code,
+        detail: res.detail,
+        message: res.message,
+        conflicts: res.conflicts,
+        surface: 'optimize',
+      });
+      setLaunchError(formatted.message);
+      showToast(formatted.message);
     } catch {
       const errMsg = 'Could not reach the Cockpit server to stop the optimization run.';
       setLaunchError(errMsg);
@@ -454,11 +477,57 @@ function OptimizeMyModelViewInner({
     }
   };
 
+  const handleStopNowCampaign = async (campaignId: string) => {
+    setStoppingNowCampaignIds((prev) => ({ ...prev, [campaignId]: true }));
+    try {
+      const res = await cockpitApi.stopContinuousRun(campaignId);
+      if (res.ok) {
+        if (res.campaign && (activeCampaign?.campaign_id === campaignId || localCampaign?.campaign_id === campaignId)) {
+          setLocalCampaign(res.campaign);
+        }
+        setLaunchError(null);
+        showToast(
+          res.campaign?.status === 'cancelled'
+            ? 'Optimization cancelled.'
+            : 'Immediate stop requested — terminating active wave.',
+        );
+        void refresh();
+        return;
+      }
+      const formatted = formatRunLaunchError({
+        status: res.status,
+        code: res.code,
+        detail: res.detail,
+        message: res.message,
+        conflicts: res.conflicts,
+        surface: 'optimize',
+      });
+      setLaunchError(formatted.message);
+      showToast(formatted.message);
+    } catch {
+      const errMsg = 'Could not reach the Cockpit server to cancel the optimization run.';
+      setLaunchError(errMsg);
+      showToast(errMsg);
+    } finally {
+      setStoppingNowCampaignIds((prev) => {
+        const next = { ...prev };
+        delete next[campaignId];
+        return next;
+      });
+    }
+  };
+
   const activeStopping = Boolean(activeCampaign && stoppingCampaignIds[activeCampaign.campaign_id]);
+  const activeStoppingNow = Boolean(activeCampaign && stoppingNowCampaignIds[activeCampaign.campaign_id]);
 
   const handleStopOptimization = async () => {
     if (!activeCampaign) return;
     await handleStopCampaign(activeCampaign.campaign_id);
+  };
+
+  const handleStopNowOptimization = async () => {
+    if (!activeCampaign) return;
+    await handleStopNowCampaign(activeCampaign.campaign_id);
   };
 
   const labOnline = snapshot?.loops.lab.status === 'live';
@@ -645,7 +714,7 @@ function OptimizeMyModelViewInner({
               fontWeight: 600,
               cursor: 'pointer',
             }}
-            title="Sign in to Codex or Gemini and select which account runs Software Factory"
+            title="Sign in to Codex, Gemini, or Antigravity (agy) and select which account runs Software Factory"
           >
             <span
               style={{
@@ -659,7 +728,7 @@ function OptimizeMyModelViewInner({
             <span>
               {modelPool
                 ? poolSummary.activeReady
-                  ? `Settings · ${poolSummary.activeProvider === 'gemini' ? 'Gemini' : 'Codex'}`
+                  ? `Settings · ${providerShortLabel(poolSummary.activeProvider)}`
                   : 'Settings · Sign In'
                 : 'Settings'}
             </span>
@@ -1155,18 +1224,50 @@ function OptimizeMyModelViewInner({
                 />
               </label>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {progress.isRunning && (
-                  <button
-                    type="button"
-                    className="ck-btn ck-btn-ghost"
-                    disabled={activeStopping}
-                    onClick={() => void handleStopOptimization()}
-                    data-testid="optimize-stop-btn"
-                  >
-                    <Square size={12} aria-hidden />
-                    <span>{activeStopping ? 'Stopping…' : 'Stop After Round'}</span>
-                  </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {progress.isRunning && activeCampaign && (
+                  <>
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      disabled={
+                        activeStopping ||
+                        activeStoppingNow ||
+                        activeCampaign.stop_after_current ||
+                        activeCampaign.status === 'cancelling'
+                      }
+                      onClick={() => void handleStopOptimization()}
+                      data-testid="optimize-stop-btn"
+                    >
+                      <Square size={12} aria-hidden />
+                      <span>
+                        {activeStopping
+                          ? 'Stopping…'
+                          : activeCampaign.stop_after_current
+                            ? 'Stopping After Round…'
+                            : 'Stop After Round'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ck-btn"
+                      disabled={activeStoppingNow || activeCampaign.status === 'cancelling'}
+                      onClick={() => void handleStopNowOptimization()}
+                      data-testid="optimize-stop-now-btn"
+                      style={{
+                        background: '#fee2e2',
+                        color: '#b91c1c',
+                        border: '1px solid #fca5a5',
+                      }}
+                    >
+                      <Square size={12} aria-hidden />
+                      <span>
+                        {activeStoppingNow || activeCampaign.status === 'cancelling'
+                          ? 'Cancelling…'
+                          : 'Stop Now'}
+                      </span>
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -1258,9 +1359,11 @@ function OptimizeMyModelViewInner({
                     ? 'ck-pill-l2'
                     : progress.stage === 'failed'
                       ? 'ck-pill-danger'
-                      : progress.isRunning
-                        ? 'ck-pill-l1'
-                        : 'ck-pill-muted'
+                      : progress.stage === 'awaiting_lifecycle'
+                        ? 'ck-pill-amber'
+                        : progress.isRunning
+                          ? 'ck-pill-l1'
+                          : 'ck-pill-muted'
                 }`}
                 data-testid="optimize-progress-badge"
               >
@@ -1334,25 +1437,37 @@ function OptimizeMyModelViewInner({
                         ? `Queued #${queueIdx >= 0 ? queueIdx + 1 : 1}`
                         : c.status === 'stopping_after_current'
                           ? 'Stopping'
-                          : c.status === 'completed'
-                            ? 'Completed'
-                            : c.status === 'failed'
-                              ? 'Failed'
-                              : c.status === 'stopped_gracefully'
-                                ? 'Stopped'
-                                : c.status;
+                          : c.status === 'cancelling'
+                            ? 'Cancelling…'
+                            : c.status === 'cancelled'
+                              ? 'Cancelled'
+                              : c.status === 'awaiting_lifecycle'
+                                ? 'Awaiting Lifecycle'
+                                : c.status === 'completed'
+                                  ? 'Completed'
+                                  : c.status === 'failed'
+                                    ? 'Failed'
+                                    : c.status === 'stopped_gracefully'
+                                      ? 'Stopped'
+                                      : c.status;
                   const statusPillClass =
                     c.status === 'running'
                       ? 'ck-pill-l1'
-                      : c.status === 'queued' || c.status === 'stopping_after_current'
+                      : c.status === 'queued' ||
+                          c.status === 'stopping_after_current' ||
+                          c.status === 'cancelling' ||
+                          c.status === 'awaiting_lifecycle'
                         ? 'ck-pill-amber'
                         : c.status === 'completed'
                           ? 'ck-pill-l2'
                           : c.status === 'failed'
                             ? 'ck-pill-danger'
                             : 'ck-pill-muted';
-                  const canStop = c.status === 'running' || c.status === 'queued';
+                  const canStopGraceful = c.status === 'running' || c.status === 'queued';
+                  const canStopNow =
+                    c.status === 'running' || c.status === 'queued' || c.status === 'stopping_after_current';
                   const isStoppingThis = Boolean(stoppingCampaignIds[c.campaign_id]);
+                  const isStoppingNowThis = Boolean(stoppingNowCampaignIds[c.campaign_id]);
                   return (
                     <div
                       key={c.campaign_id}
@@ -1414,17 +1529,37 @@ function OptimizeMyModelViewInner({
                           {statusLabel}
                         </span>
                       </button>
-                      {canStop && (
+                      {canStopGraceful && (
                         <button
                           type="button"
                           className="ck-btn ck-btn-ghost"
-                          disabled={isStoppingThis}
+                          disabled={isStoppingThis || isStoppingNowThis}
                           data-testid={`optimize-run-stop-${c.campaign_id}`}
                           onClick={() => void handleStopCampaign(c.campaign_id)}
                           style={{ padding: '3px 8px', fontSize: 11, flexShrink: 0 }}
                         >
                           <Square size={10} aria-hidden />
                           <span>{isStoppingThis ? 'Stopping…' : 'Stop'}</span>
+                        </button>
+                      )}
+                      {canStopNow && (
+                        <button
+                          type="button"
+                          className="ck-btn"
+                          disabled={isStoppingNowThis}
+                          data-testid={`optimize-run-stop-now-${c.campaign_id}`}
+                          onClick={() => void handleStopNowCampaign(c.campaign_id)}
+                          style={{
+                            padding: '3px 8px',
+                            fontSize: 11,
+                            flexShrink: 0,
+                            background: '#fee2e2',
+                            color: '#b91c1c',
+                            border: '1px solid #fca5a5',
+                          }}
+                        >
+                          <Square size={10} aria-hidden />
+                          <span>{isStoppingNowThis ? 'Cancelling…' : 'Stop Now'}</span>
                         </button>
                       )}
                     </div>

@@ -24,7 +24,7 @@ import {
   type LiveBenchmarkPoint,
   type ModelProvidersSnapshot,
 } from './cockpitApi';
-import { activePoolSummary } from './modelSettingsModel';
+import { activePoolSummary, providerShortLabel } from './modelSettingsModel';
 import {
   E2E_STEPS,
   ROOFLINE_STRATUM_META,
@@ -33,6 +33,7 @@ import {
   deriveCompletedStep,
   describeStepDetail,
   findMatchingLineage,
+  formatDeploymentBadge,
   rsiConnectionLabel,
   resolveActiveHardwareProfile,
   bestWaveBenchmark,
@@ -101,7 +102,12 @@ export function CockpitShell({
     };
   }, []);
 
-  const poolSummary = useMemo(() => activePoolSummary(modelPool), [modelPool]);
+  const effectiveModelPool = modelPool ?? snapshot?.model_providers ?? null;
+  const poolSummary = useMemo(() => activePoolSummary(effectiveModelPool), [effectiveModelPool]);
+  const deploymentBadge = useMemo(
+    () => formatDeploymentBadge(snapshot?.deployment),
+    [snapshot?.deployment],
+  );
   const trackB = useTrackBRuns(tab === 'track_b');
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
   const [benchSub, setBenchSub] = useState<BenchmarkFocusDim>(
@@ -530,7 +536,7 @@ export function CockpitShell({
               type="button"
               className={`ck-sim-btn ${tab === 'settings' ? 'is-active' : ''}`}
               onClick={() => navigate('settings')}
-              title="Sign in to Codex or Gemini and choose the active model for Software Factory"
+              title="Sign in to Codex, Gemini, or Antigravity (agy) and choose the active model for Software Factory"
               data-testid="cockpit-settings-btn"
             >
               <span
@@ -538,7 +544,7 @@ export function CockpitShell({
                   width: 6,
                   height: 6,
                   borderRadius: '50%',
-                  background: modelPool ? (poolSummary.activeReady ? '#10b981' : '#f59e0b') : '#94a3b8',
+                  background: effectiveModelPool ? (poolSummary.activeReady ? '#10b981' : '#f59e0b') : '#94a3b8',
                   display: 'inline-block',
                 }}
               />
@@ -546,6 +552,16 @@ export function CockpitShell({
               <span>Settings</span>
             </button>
           </div>
+
+          {deploymentBadge && (
+            <span
+              className="ck-deploy-pill ck-mono"
+              title={deploymentBadge.tooltip}
+              data-testid="cockpit-deployment-badge"
+            >
+              {deploymentBadge.label}
+            </span>
+          )}
 
           <span
             className={`ck-live-pill ${replayActive ? 'is-replay' : allLive ? '' : 'is-degraded'}`}
@@ -580,9 +596,9 @@ export function CockpitShell({
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
               <span className="ck-mono" style={{ fontSize: 11, color: '#475569' }}>
-                {modelPool
+                {effectiveModelPool
                   ? poolSummary.activeReady
-                    ? `Active LLM: ${poolSummary.activeProvider === 'gemini' ? 'Gemini' : poolSummary.activeProvider === 'codex' ? 'Codex' : poolSummary.activeProvider}`
+                    ? `Active LLM: ${providerShortLabel(poolSummary.activeProvider)}`
                     : 'Model Pool: Sign in via Settings'
                   : 'Model Pool: Configured endpoint'}
               </span>
@@ -813,9 +829,9 @@ export function CockpitShell({
             <div className="ck-sub-tabs">
               <span className="ck-sub-label">Settings:</span>
               <span className="ck-pill ck-pill-l1">Model Accounts &amp; Pool</span>
-              {modelPool && (
+              {effectiveModelPool && (
                 <span className="ck-sub-note">
-                  Active: {poolSummary.activeProvider === 'gemini' ? 'Gemini' : 'Codex'} ({poolSummary.activeModel})
+                  Active: {providerShortLabel(poolSummary.activeProvider)} ({poolSummary.activeModel})
                 </span>
               )}
             </div>
@@ -1013,7 +1029,7 @@ export function CockpitShell({
                   loading={loading}
                   snapshotError={error}
                   refresh={refresh}
-                  modelPool={modelPool}
+                  modelPool={effectiveModelPool}
                   onOpenDevCockpit={() => navigate('overview')}
                 />
               </CockpitErrorBoundary>

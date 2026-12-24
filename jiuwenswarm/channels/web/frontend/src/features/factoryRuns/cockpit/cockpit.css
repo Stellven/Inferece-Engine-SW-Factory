@@ -291,6 +291,20 @@
   color: #ffffff;
 }
 
+.ck-deploy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3.5px 8px;
+  border-radius: 999px;
+  font-size: 9.8px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  white-space: nowrap;
+}
+
 .ck-live-pill {
   display: inline-flex;
   align-items: center;

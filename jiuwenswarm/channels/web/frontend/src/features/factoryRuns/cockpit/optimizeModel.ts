@@ -281,7 +281,15 @@ export function parseOptimizeChatMessage(
   };
 }
 
-export type SimpleStageKey = 'idle' | 'preparing' | 'designing' | 'testing' | 'ready' | 'failed';
+export type SimpleStageKey =
+  | 'idle'
+  | 'preparing'
+  | 'designing'
+  | 'testing'
+  | 'ready'
+  | 'failed'
+  | 'cancelled'
+  | 'awaiting_lifecycle';
 
 export interface SimpleProgressState {
   stage: SimpleStageKey;
@@ -329,6 +337,54 @@ export function deriveSimpleProgressState(
     };
   }
 
+  if (status === 'cancelled') {
+    const rawReasonVal: unknown = campaign.error || lastAttempt?.reason || '';
+    const rawReason =
+      typeof rawReasonVal === 'string'
+        ? rawReasonVal.trim()
+        : rawReasonVal && typeof rawReasonVal === 'object'
+          ? String(
+              (rawReasonVal as Record<string, unknown>).message ??
+                (rawReasonVal as Record<string, unknown>).detail ??
+                JSON.stringify(rawReasonVal),
+            ).trim()
+          : '';
+    const deliveryPrefix =
+      campaign.actual_deliveries != null && campaign.requested_deliveries != null
+        ? `${campaign.actual_deliveries} of ${campaign.requested_deliveries} candidates delivered before cancellation.`
+        : '';
+    const defaultDetail = `Cancelled after ${campaign.completed_iterations || 0} of ${campaign.iterations_k} round(s).`;
+    const detail = [deliveryPrefix, rawReason].filter(Boolean).join(' ') || defaultDetail;
+    return {
+      stage: 'cancelled',
+      activeStepIndex: -1,
+      headline: 'Optimization cancelled',
+      detail,
+      isRunning: false,
+      errorMessage: null,
+      remediationHint: null,
+    };
+  }
+
+  if (status === 'awaiting_lifecycle') {
+    const currentIter = Array.isArray(campaign.iterations)
+      ? campaign.iterations.find((it) => it.iteration === campaign.current_iteration) ??
+        campaign.iterations[campaign.iterations.length - 1]
+      : undefined;
+    const rawNote = (lastAttempt?.reason || currentIter?.note || '').trim();
+    return {
+      stage: 'awaiting_lifecycle',
+      activeStepIndex: 1,
+      headline: 'Waiting for lifecycle release',
+      detail:
+        rawNote ||
+        `Round ${campaign.current_iteration} of ${campaign.iterations_k} · Paused awaiting an eligible release before continuing.`,
+      isRunning: false,
+      errorMessage: null,
+      remediationHint: null,
+    };
+  }
+
   if (status === 'failed' || status === 'stopped_gracefully') {
     const rawErrVal: unknown = campaign.error || lastAttempt?.reason || 'The optimization run did not complete.';
     const rawErr =
@@ -357,6 +413,32 @@ export function deriveSimpleProgressState(
       isRunning: false,
       errorMessage: rawErr,
       remediationHint: hint,
+    };
+  }
+
+  if (status === 'cancelling') {
+    const isTestingStage =
+      (bp && (bp.tier1_completed > 0 || bp.tier2_completed > 0)) ||
+      phase.includes('lab') ||
+      lastStage === 'lab' ||
+      lastStage === 'lab_queued';
+    const isDesigningStage =
+      phase.includes('plan') ||
+      phase.includes('factory') ||
+      phase.includes('build') ||
+      lastStage === 'planner' ||
+      lastStage === 'factory' ||
+      Boolean(bp && bp.planning_batch_current > 0);
+    const stage: SimpleStageKey = isTestingStage ? 'testing' : isDesigningStage ? 'designing' : 'preparing';
+    const activeStepIndex = isTestingStage ? 2 : isDesigningStage ? 1 : 0;
+    return {
+      stage,
+      activeStepIndex,
+      headline: 'Cancelling…',
+      detail: `Round ${campaign.current_iteration} of ${campaign.iterations_k} · Stopping active wave and releasing GPU workers.`,
+      isRunning: true,
+      errorMessage: null,
+      remediationHint: null,
     };
   }
 

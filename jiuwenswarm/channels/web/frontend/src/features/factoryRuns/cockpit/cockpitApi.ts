@@ -556,6 +556,61 @@ export interface ModelBridgeDiagnostic {
   raw_error?: string;
 }
 
+export type WeightQuantOption = 'Q4_K_M' | 'Q2_K' | 'QAD-Q2_K_L' | 'IQ2_XS' | 'MXFP4';
+
+export function isWeightQuantOption(value: unknown): value is WeightQuantOption {
+  return (
+    value === 'Q4_K_M' ||
+    value === 'Q2_K' ||
+    value === 'QAD-Q2_K_L' ||
+    value === 'IQ2_XS' ||
+    value === 'MXFP4'
+  );
+}
+
+export type LabRequestsScope = 'campaign' | 'all' | 'active';
+
+export interface GetLabRequestsOptions {
+  campaignId?: string | null;
+  scope?: LabRequestsScope;
+  signal?: AbortSignal;
+}
+
+export function buildLabRequestsPath(options?: Omit<GetLabRequestsOptions, 'signal'>): string {
+  const params = new URLSearchParams();
+  const campaignId = typeof options?.campaignId === 'string' ? options.campaignId.trim() : '';
+  if (campaignId) {
+    params.set('campaign_id', campaignId);
+  }
+  if (options?.scope) {
+    params.set('scope', options.scope);
+  }
+  const query = params.toString();
+  return query ? `/api/factory/cockpit/lab/requests?${query}` : '/api/factory/cockpit/lab/requests';
+}
+
+export type CockpitDeploymentMergedPr =
+  | number
+  | {
+      pr: number;
+      sha?: string | null;
+    };
+
+export interface CockpitDeploymentInfo {
+  schema?: string | null;
+  release?: string | null;
+  port?: number | null;
+  base_ref?: string | null;
+  base_sha?: string | null;
+  tree_sha?: string | null;
+  merged_prs?: CockpitDeploymentMergedPr[] | null;
+  deployed_at?: string | null;
+  dist_source?: string | null;
+  host?: string | null;
+  read_only?: boolean | null;
+  source?: string | null;
+}
+
 export interface ContinuousRunCampaign {
   schema: string;
   campaign_id: string;
@@ -565,6 +620,7 @@ export interface ContinuousRunCampaign {
   dimension_shape: string | { C: number; D: number; R: number };
   iterations_k: number;
   deliveries_per_run: number;
+  attempt_budget?: number | null;
   total_deliveries_budget: number;
   weight_quant?: string | null;
   kv_cache?: string | null;
@@ -573,7 +629,17 @@ export interface ContinuousRunCampaign {
   model_path?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
-  status: 'queued' | 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  status:
+    | 'queued'
+    | 'running'
+    | 'stopping_after_current'
+    | 'stopped_gracefully'
+    | 'cancelling'
+    | 'cancelled'
+    | 'awaiting_lifecycle'
+    | 'completed'
+    | 'failed'
+    | string;
   phase?: string | null;
   observed?: boolean;
   current_iteration: number;
@@ -662,7 +728,17 @@ export interface RemoteLabConfig {
   review_model: string;
 }
 
-export type ModelProviderId = 'codex' | 'gemini';
+export type ModelProviderId = 'codex' | 'gemini' | 'agy';
+
+export function isModelProviderId(value: unknown): value is ModelProviderId {
+  return value === 'codex' || value === 'gemini' || value === 'agy';
+}
+
+export function normalizeModelProviderId(value: unknown): ModelProviderId | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  return isModelProviderId(normalized) ? normalized : null;
+}
 
 export interface ModelProviderStatus {
   provider: ModelProviderId;
@@ -672,7 +748,7 @@ export interface ModelProviderStatus {
   installed: boolean;
   cli_version: string | null;
   state: 'ready' | 'signing_in' | 'signed_out' | 'cli_missing' | 'unavailable' | string;
-  auth_mode: 'oauth' | 'api_key' | 'vertex' | 'none' | string;
+  auth_mode: 'oauth' | 'api_key' | 'vertex' | 'bridge' | 'none' | string;
   auth_source?: string;
   logged_in: boolean;
   account_hint: string | null;
@@ -700,11 +776,12 @@ export interface ModelPoolRoutingConfig {
   role_models: Record<string, string>;
   gemini_models: string[];
   codex_models: string[];
+  agy_models?: string[];
 }
 
 export interface ModelProvidersSnapshot {
   schema: string;
-  providers: Record<ModelProviderId, ModelProviderStatus>;
+  providers: Partial<Record<ModelProviderId, ModelProviderStatus>>;
   models: ModelPoolModelEntry[];
   routing: ModelPoolRoutingConfig;
   summary: {
@@ -865,6 +942,8 @@ export interface CockpitSnapshot {
   cdr_waves?: CdrWavesPayload;
   continuous_runs?: ContinuousRunsPayload;
   kernel_profile?: KernelProfile;
+  deployment?: CockpitDeploymentInfo | null;
+  model_providers?: ModelProvidersSnapshot | null;
 }
 
 function apiUrl(path: string): string {
@@ -1034,6 +1113,28 @@ const waveAttempt = fields({
   terminal: boolean,
   source: (value) => value === 'recorded' || value === 'archive',
 } satisfies FieldChecks<WaveAttempt>);
+const deploymentMergedPr: Check = (value) =>
+  rowIndex(value) ||
+  fields({
+    pr: rowIndex,
+    sha: optionalText,
+  })(value);
+
+const deploymentInfo = fields({
+  schema: optionalText,
+  release: optionalText,
+  port: optional(nullable(rowIndex)),
+  base_ref: optionalText,
+  base_sha: optionalText,
+  tree_sha: optionalText,
+  merged_prs: optional(nullable(list(deploymentMergedPr))),
+  deployed_at: optionalText,
+  dist_source: optionalText,
+  host: optionalText,
+  read_only: optional(nullable(boolean)),
+  source: optionalText,
+} satisfies FieldChecks<CockpitDeploymentInfo>);
+
 const continuousRuns = fields({
   active_campaign_id: nullable(string),
   active_campaign_ids: optional(list(string)),
@@ -1041,7 +1142,7 @@ const continuousRuns = fields({
   max_concurrent_runs: optional(number),
   campaigns: list(fields({
     campaign_id: string, submitted_by: optionalText, status: string, prompt: optional(string), target_profile: optional(string),
-    iterations_k: number, current_iteration: number, created_at: optional(number), updated_at: number,
+    iterations_k: number, current_iteration: number, attempt_budget: optional(nullable(positive)), created_at: optional(number), updated_at: number,
     iterations: list(fields({ status: string, iteration: number, note: string, best_decode_tok_s: nullable(number) })),
     wave_attempts: optional(list(waveAttempt)),
   })),
@@ -1088,10 +1189,185 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
     || !benchmark(value.live_benchmark)
     || !optional(cdrWaves)(value.cdr_waves)
     || !optional(continuousRuns)(value.continuous_runs)
-    || !optional(kernelProfile)(value.kernel_profile)) {
+    || !optional(kernelProfile)(value.kernel_profile)
+    || !optional(nullable(deploymentInfo))(value.deployment)
+    || !optional(nullable(isRecord))(value.model_providers)) {
     throw new Error('Invalid Cockpit telemetry snapshot');
   }
-  return value as unknown as CockpitSnapshot;
+  const snap = value as unknown as CockpitSnapshot;
+  if (isRecord(value.model_providers)) {
+    return {
+      ...snap,
+      model_providers: normalizeModelProvidersSnapshot(value.model_providers),
+    };
+  }
+  return snap;
+}
+
+export function normalizeModelProvidersSnapshot(raw: unknown): ModelProvidersSnapshot {
+  const src = isRecord(raw) ? raw : {};
+  const rawProviders = isRecord(src.providers) ? src.providers : {};
+  const providers: Partial<Record<ModelProviderId, ModelProviderStatus>> = {};
+  for (const [key, entry] of Object.entries(rawProviders)) {
+    if (!isRecord(entry)) continue;
+    const provId = normalizeModelProviderId(entry.provider) ?? normalizeModelProviderId(key);
+    if (!provId) continue;
+    providers[provId] = {
+      ...(entry as unknown as ModelProviderStatus),
+      provider: provId,
+      models: Array.isArray(entry.models) ? entry.models.filter((m): m is string => typeof m === 'string') : [],
+    };
+  }
+
+  const rawRouting = isRecord(src.routing) ? src.routing : {};
+  const rawSummary = isRecord(src.summary) ? src.summary : {};
+  const routingProvider =
+    normalizeModelProviderId(rawRouting.default_provider) ??
+    normalizeModelProviderId(rawSummary.active_default_provider) ??
+    'codex';
+  const summaryProvider =
+    normalizeModelProviderId(rawSummary.active_default_provider) ??
+    routingProvider;
+
+  const rawModels = Array.isArray(src.models) ? src.models : [];
+  const models: ModelPoolModelEntry[] = [];
+  for (const item of rawModels) {
+    if (!isRecord(item) || typeof item.id !== 'string') continue;
+    const provId = normalizeModelProviderId(item.provider);
+    if (!provId) continue;
+    models.push({
+      id: item.id,
+      provider: provId,
+      ready: Boolean(item.ready),
+      state: typeof item.state === 'string' ? item.state : 'unknown',
+    });
+  }
+
+  const stringArray = (val: unknown): string[] =>
+    Array.isArray(val) ? val.filter((m): m is string => typeof m === 'string') : [];
+
+  const agyModels = stringArray(rawRouting.agy_models);
+
+  const routing: ModelPoolRoutingConfig = {
+    default_provider: routingProvider,
+    default_model: typeof rawRouting.default_model === 'string' ? rawRouting.default_model : '',
+    failover_enabled: Boolean(rawRouting.failover_enabled),
+    role_models: isRecord(rawRouting.role_models)
+      ? Object.fromEntries(
+          Object.entries(rawRouting.role_models).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+        )
+      : {},
+    gemini_models: stringArray(rawRouting.gemini_models),
+    codex_models: stringArray(rawRouting.codex_models),
+    ...(agyModels.length > 0 ? { agy_models: agyModels } : {}),
+  };
+
+  const providerEntries = Object.values(providers).filter((p): p is ModelProviderStatus => Boolean(p));
+  const fallbackReady = providerEntries.filter((p) => p.state === 'ready' || p.logged_in).length;
+  const fallbackTotal = Math.max(2, providerEntries.length);
+
+  return {
+    schema: typeof src.schema === 'string' ? src.schema : 'factory.model-pool/1',
+    providers,
+    models,
+    routing,
+    summary: {
+      ready_count: typeof rawSummary.ready_count === 'number' && Number.isFinite(rawSummary.ready_count)
+        ? rawSummary.ready_count
+        : fallbackReady,
+      total_count: typeof rawSummary.total_count === 'number' && Number.isFinite(rawSummary.total_count)
+        ? rawSummary.total_count
+        : fallbackTotal,
+      active_default_provider: summaryProvider,
+      active_default_model:
+        typeof rawSummary.active_default_model === 'string'
+          ? rawSummary.active_default_model
+          : routing.default_model,
+      failover_enabled:
+        typeof rawSummary.failover_enabled === 'boolean'
+          ? rawSummary.failover_enabled
+          : routing.failover_enabled,
+    },
+  };
+}
+
+interface ContinuousRunMutationError {
+  ok: false;
+  status: number;
+  code?: string;
+  detail?: string;
+  message?: string;
+  conflicts?: unknown[];
+}
+
+function parseContinuousRunMutationError(
+  status: number,
+  body: Record<string, unknown>,
+): ContinuousRunMutationError {
+  const rawDetail = body.detail;
+  const rawError = body.error;
+  const fallbackStatus = `HTTP ${status}`;
+  if (Array.isArray(rawDetail)) {
+    const formatted = safeRenderText(rawDetail, '').trim();
+    const resolved = formatted || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
+    return {
+      ok: false,
+      status,
+      detail: resolved,
+      message: formatted || undefined,
+    };
+  }
+  if (isRecord(rawDetail)) {
+    const code =
+      typeof rawDetail.code === 'string' && rawDetail.code.trim()
+        ? rawDetail.code.trim()
+        : typeof body.code === 'string' && body.code.trim()
+          ? body.code.trim()
+          : undefined;
+    const conflicts = Array.isArray(rawDetail.conflicts)
+      ? rawDetail.conflicts
+      : Array.isArray(body.conflicts)
+        ? body.conflicts
+        : undefined;
+    const rawMessage = rawDetail.message ?? rawDetail.summary ?? rawDetail.reason ?? rawDetail.detail ?? body.message;
+    const renderedMessage = safeRenderText(rawMessage, '').trim();
+    const renderedConflicts = conflicts && conflicts.length > 0 ? safeRenderText(conflicts, '').trim() : '';
+    const message = renderedMessage || renderedConflicts || undefined;
+    const detail = code || message || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
+    return {
+      ok: false,
+      status,
+      code,
+      detail,
+      message,
+      conflicts,
+    };
+  }
+  const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
+  const renderedDetail = safeRenderText(rawDetail ?? rawError, '').trim();
+  const renderedBodyMessage = safeRenderText(body.message, '').trim();
+  const detail = renderedDetail || renderedBodyMessage || code || fallbackStatus;
+  const message =
+    renderedBodyMessage ||
+    (renderedDetail && renderedDetail !== code ? renderedDetail : undefined);
+  return {
+    ok: false,
+    status,
+    code,
+    detail,
+    message,
+  };
+}
+
+function extractContinuousRunCampaign(body: unknown): ContinuousRunCampaign | undefined {
+  if (!isRecord(body)) return undefined;
+  if (isRecord(body.campaign) && typeof body.campaign.campaign_id === 'string') {
+    return body.campaign as unknown as ContinuousRunCampaign;
+  }
+  if (typeof body.campaign_id === 'string') {
+    return body as unknown as ContinuousRunCampaign;
+  }
+  return undefined;
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -1415,8 +1691,18 @@ export const cockpitApi = {
     return fetchJson<{ schema: string; slots: CockpitSlot[] }>('/api/factory/cockpit/slots', { signal });
   },
 
-  getLabRequests(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['lab']> {
-    return fetchJson<CockpitSnapshot['loops']['lab']>('/api/factory/cockpit/lab/requests', { signal });
+  getLabRequests(
+    optionsOrSignal?: AbortSignal | GetLabRequestsOptions,
+  ): Promise<CockpitSnapshot['loops']['lab']> {
+    const isSignal =
+      optionsOrSignal != null &&
+      typeof optionsOrSignal === 'object' &&
+      'aborted' in optionsOrSignal;
+    const options: GetLabRequestsOptions | undefined = isSignal
+      ? { signal: optionsOrSignal }
+      : optionsOrSignal;
+    const path = buildLabRequestsPath(options);
+    return fetchJson<CockpitSnapshot['loops']['lab']>(path, { signal: options?.signal });
   },
 
   getLabRequestDetail(reqId: string, signal?: AbortSignal): Promise<LabRequestDetail> {
@@ -1483,13 +1769,14 @@ export const cockpitApi = {
     target_profile: string;
     iterations_k: number;
     deliveries_per_run: number;
+    attempt_budget?: number;
     dimension_shape: string | { C: number; D: number; R: number };
     carry_over_best: boolean;
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
     bluezone_resident?: boolean;
     finalists?: 1 | 3;
-    weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+    weight_quant?: WeightQuantOption;
     kv_cache?: 'f16' | 'q8_0' | 'q4_0';
     model_id?: string;
     pack_id?: string;
@@ -1513,74 +1800,51 @@ export const cockpitApi = {
       },
       body: JSON.stringify(payload),
     });
-    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
-      code?: unknown;
-      detail?: unknown;
-      error?: unknown;
-      message?: unknown;
-      conflicts?: unknown;
-    };
+    const rawBody: unknown = await resp.json().catch(() => ({}));
+    const body = isRecord(rawBody) ? rawBody : {};
     if (resp.ok) {
-      return { ok: true, status: resp.status, campaign: body };
+      return { ok: true, status: resp.status, campaign: extractContinuousRunCampaign(body) };
     }
-    const rawDetail = body.detail;
-    const rawError = body.error;
-    const fallbackStatus = `HTTP ${resp.status}`;
-    if (Array.isArray(rawDetail)) {
-      const formatted = safeRenderText(rawDetail, '').trim();
-      const resolved = formatted || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
-      return {
-        ok: false,
-        status: resp.status,
-        detail: resolved,
-        message: formatted || undefined,
-      };
+    return parseContinuousRunMutationError(resp.status, body);
+  },
+
+  async stopContinuousRun(
+    campaignId: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    campaign?: ContinuousRunCampaign;
+    code?: string;
+    detail?: string;
+    message?: string;
+    conflicts?: unknown[];
+  }> {
+    const resp = await fetch(
+      apiUrl(`/api/factory/cockpit/continuous-runs/${encodeURIComponent(campaignId)}/stop`),
+      {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+      },
+    );
+    const rawBody: unknown = await resp.json().catch(() => ({}));
+    const body = isRecord(rawBody) ? rawBody : {};
+    if (resp.ok) {
+      return { ok: true, status: resp.status, campaign: extractContinuousRunCampaign(body) };
     }
-    if (isRecord(rawDetail)) {
-      const code =
-        typeof rawDetail.code === 'string' && rawDetail.code.trim()
-          ? rawDetail.code.trim()
-          : typeof body.code === 'string' && body.code.trim()
-            ? body.code.trim()
-            : undefined;
-      const conflicts = Array.isArray(rawDetail.conflicts)
-        ? rawDetail.conflicts
-        : Array.isArray(body.conflicts)
-          ? body.conflicts
-          : undefined;
-      const rawMessage = rawDetail.message ?? rawDetail.summary ?? rawDetail.reason ?? rawDetail.detail ?? body.message;
-      const renderedMessage = safeRenderText(rawMessage, '').trim();
-      const renderedConflicts = conflicts && conflicts.length > 0 ? safeRenderText(conflicts, '').trim() : '';
-      const message = renderedMessage || renderedConflicts || undefined;
-      const detail = code || message || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
-      return {
-        ok: false,
-        status: resp.status,
-        code,
-        detail,
-        message,
-        conflicts,
-      };
-    }
-    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
-    const renderedDetail = safeRenderText(rawDetail ?? rawError, '').trim();
-    const renderedBodyMessage = safeRenderText(body.message, '').trim();
-    const detail = renderedDetail || renderedBodyMessage || code || fallbackStatus;
-    const message =
-      renderedBodyMessage ||
-      (renderedDetail && renderedDetail !== code ? renderedDetail : undefined);
-    return {
-      ok: false,
-      status: resp.status,
-      code,
-      detail,
-      message,
-    };
+    return parseContinuousRunMutationError(resp.status, body);
   },
 
   async stopContinuousRunAfterCurrent(
     campaignId: string,
-  ): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    campaign?: ContinuousRunCampaign;
+    code?: string;
+    detail?: string;
+    message?: string;
+    conflicts?: unknown[];
+  }> {
     const resp = await fetch(
       apiUrl(`/api/factory/cockpit/continuous-runs/${encodeURIComponent(campaignId)}/stop-after-current`),
       {
@@ -1588,15 +1852,12 @@ export const cockpitApi = {
         headers: { Accept: 'application/json' },
       },
     );
-    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & { detail?: string; error?: string };
+    const rawBody: unknown = await resp.json().catch(() => ({}));
+    const body = isRecord(rawBody) ? rawBody : {};
     if (resp.ok) {
-      return { ok: true, status: resp.status, campaign: body };
+      return { ok: true, status: resp.status, campaign: extractContinuousRunCampaign(body) };
     }
-    return {
-      ok: false,
-      status: resp.status,
-      detail: safeRenderText(body.detail ?? body.error, `HTTP ${resp.status}`) || `HTTP ${resp.status}`,
-    };
+    return parseContinuousRunMutationError(resp.status, body);
   },
 
   waveArtifactUrl(waveId: string, filename: string, row?: number | null): string {
@@ -1783,7 +2044,9 @@ export const cockpitApi = {
   },
 
   async getModelProviders(signal?: AbortSignal): Promise<ModelProvidersSnapshot> {
-    return fetchJson<ModelProvidersSnapshot>('/api/factory/cockpit/model-providers', { signal });
+    return fetchJson<unknown>('/api/factory/cockpit/model-providers', { signal }).then(
+      normalizeModelProvidersSnapshot,
+    );
   },
 
   async loginModelProvider(provider: ModelProviderId): Promise<ModelProviderActionResult> {
@@ -1981,7 +2244,11 @@ export const cockpitApi = {
       if (!resp.ok) {
         return { ok: false, status: resp.status, detail: safeRenderText(body.detail, '') || `Could not save model choice (HTTP ${resp.status}).` };
       }
-      return { ok: true, status: resp.status, snapshot: body.snapshot };
+      return {
+        ok: true,
+        status: resp.status,
+        snapshot: body.snapshot ? normalizeModelProvidersSnapshot(body.snapshot) : undefined,
+      };
     } catch {
       return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to save routing.' };
     }

@@ -13,6 +13,7 @@ import type {
   CdrWaveCandidate,
   CdrWaveCcAction,
   CdrWaveSummary,
+  CockpitDeploymentInfo,
   CockpitLineage,
   CockpitModelCatalogPayload,
   CockpitModelEntry,
@@ -25,6 +26,7 @@ import type {
   LabRequestDetail,
   LabRequestSummary,
   LiveBenchmarkPoint,
+  WeightQuantOption,
 } from './cockpitApi';
 
 export function candidateDecodeLabel(candidate: CdrWaveCandidate): string {
@@ -1750,11 +1752,80 @@ export interface ResolvedHardwareContext {
  * Resolves the active target_profile & model from live snapshot data (cdr_waves, Lab targets,
  * benchmark series) without falling back to host x86-64 CPU + 184 GiB DDR5 RAM.
  */
+export interface DeploymentBadgeModel {
+  shortSha: string;
+  fullSha: string;
+  label: string;
+  tooltip: string;
+  mergedPrLabels: string[];
+}
+
+export function formatDeploymentBadge(
+  deployment: CockpitDeploymentInfo | null | undefined,
+): DeploymentBadgeModel | null {
+  if (!deployment) return null;
+  const treeSha = typeof deployment.tree_sha === 'string' ? deployment.tree_sha.trim() : '';
+  const baseSha = typeof deployment.base_sha === 'string' ? deployment.base_sha.trim() : '';
+  const release = typeof deployment.release === 'string' ? deployment.release.trim() : '';
+  const fullSha = treeSha || baseSha;
+  if (!fullSha && !release) return null;
+
+  const cleanSha = fullSha.startsWith('sha256:') ? fullSha.slice(7) : fullSha;
+  const shortSha = cleanSha ? (cleanSha.length > 8 ? cleanSha.slice(0, 8) : cleanSha) : release;
+
+  const mergedPrLabels: string[] = [];
+  for (const item of deployment.merged_prs ?? []) {
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      mergedPrLabels.push(`#${item}`);
+    } else if (item && typeof item === 'object' && typeof item.pr === 'number' && Number.isFinite(item.pr)) {
+      const prSha = typeof item.sha === 'string' && item.sha.trim() ? item.sha.trim().slice(0, 7) : '';
+      mergedPrLabels.push(prSha ? `#${item.pr}@${prSha}` : `#${item.pr}`);
+    }
+  }
+
+  const parts: string[] = [];
+  if (release) parts.push(`Release: ${release}`);
+  if (treeSha) parts.push(`Tree: ${treeSha}`);
+  if (baseSha && baseSha !== treeSha) {
+    const baseRef = typeof deployment.base_ref === 'string' && deployment.base_ref.trim() ? `${deployment.base_ref.trim()} @ ` : '';
+    parts.push(`Base: ${baseRef}${baseSha}`);
+  } else if (baseSha && typeof deployment.base_ref === 'string' && deployment.base_ref.trim()) {
+    parts.push(`Base: ${deployment.base_ref.trim()} @ ${baseSha}`);
+  }
+  if (mergedPrLabels.length > 0) parts.push(`Merged PRs: ${mergedPrLabels.join(', ')}`);
+  if (typeof deployment.port === 'number' && Number.isFinite(deployment.port)) {
+    parts.push(`Port: :${deployment.port}${deployment.read_only ? ' (read-only)' : ''}`);
+  } else if (deployment.read_only) {
+    parts.push('Mode: read-only');
+  }
+  if (typeof deployment.source === 'string' && deployment.source.trim()) {
+    parts.push(`Source: ${deployment.source.trim()}`);
+  }
+  if (typeof deployment.dist_source === 'string' && deployment.dist_source.trim()) {
+    parts.push(`Dist: ${deployment.dist_source.trim()}`);
+  }
+  if (typeof deployment.host === 'string' && deployment.host.trim()) {
+    parts.push(`Host: ${deployment.host.trim()}`);
+  }
+  if (typeof deployment.deployed_at === 'string' && deployment.deployed_at.trim()) {
+    parts.push(`Deployed: ${deployment.deployed_at.trim()}`);
+  }
+
+  const label = deployment.read_only ? `${shortSha} · RO` : shortSha;
+  return {
+    shortSha,
+    fullSha: cleanSha || release,
+    label,
+    tooltip: parts.join(' · ') || shortSha,
+    mergedPrLabels,
+  };
+}
+
 export function activeContinuousCampaign(snapshot: CockpitSnapshot | null) {
   const runs = snapshot?.continuous_runs;
   return runs?.campaigns.find((campaign) =>
     campaign.campaign_id === runs.active_campaign_id &&
-    (campaign.status === 'running' || campaign.status === 'stopping_after_current'),
+    (campaign.status === 'running' || campaign.status === 'stopping_after_current' || campaign.status === 'cancelling'),
   );
 }
 
@@ -3799,6 +3870,20 @@ export function detectIntakePromptConflicts(
   return conflicts;
 }
 
+export function parseOptionalAttemptBudget(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 1 && raw <= 4096 ? raw : undefined;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 4096 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 export interface ResolveIntakeLaunchOverridesParams {
   prompt: string;
   activeModel?: Pick<CockpitModelEntry, 'model_id' | 'label' | 'packs'> | null;
@@ -3809,8 +3894,9 @@ export interface ResolveIntakeLaunchOverridesParams {
   packManuallySelected?: boolean;
   followPromptAuto?: boolean;
   promptManuallyEdited?: boolean;
-  weightQuant: 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+  weightQuant: 'auto' | WeightQuantOption;
   kvCache: 'auto' | 'f16' | 'q8_0' | 'q4_0';
+  attemptBudget?: number | string | null;
   resident?: boolean;
   freshBluezone?: boolean;
   catalogModels?: readonly CockpitModelEntry[] | null;
@@ -3819,16 +3905,18 @@ export interface ResolveIntakeLaunchOverridesParams {
 export interface ResolvedIntakeLaunchOverrides {
   model_id?: string;
   pack_id?: string;
-  weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+  weight_quant?: WeightQuantOption;
   kv_cache?: 'f16' | 'q8_0' | 'q4_0';
+  attempt_budget?: number;
   bluezone_resident?: true;
 }
 
 export function resolveIntakeLaunchOverrides(
   params: ResolveIntakeLaunchOverridesParams,
 ): ResolvedIntakeLaunchOverrides {
+  const attemptBudget = parseOptionalAttemptBudget(params.attemptBudget);
   if (params.followPromptAuto) {
-    return {};
+    return attemptBudget !== undefined ? { attempt_budget: attemptBudget } : {};
   }
   if (params.freshBluezone) {
     const out: ResolvedIntakeLaunchOverrides = {};
@@ -3848,6 +3936,9 @@ export function resolveIntakeLaunchOverrides(
     }
     if (params.packManuallySelected && params.selectedPackId) {
       out.pack_id = params.selectedPackId;
+    }
+    if (attemptBudget !== undefined) {
+      out.attempt_budget = attemptBudget;
     }
     return out;
   }
@@ -3869,6 +3960,9 @@ export function resolveIntakeLaunchOverrides(
     out.pack_id = params.selectedPackId;
   } else if (includeModel && (params.weightQuant !== 'auto' || params.resident) && params.activePack?.pack_id) {
     out.pack_id = params.activePack.pack_id;
+  }
+  if (attemptBudget !== undefined) {
+    out.attempt_budget = attemptBudget;
   }
   if (params.resident) {
     out.bluezone_resident = true;

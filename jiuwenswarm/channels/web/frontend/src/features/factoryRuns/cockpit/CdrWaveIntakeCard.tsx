@@ -3,10 +3,12 @@ import { Copy, Play, Repeat, Square } from 'lucide-react';
 import { safeRenderText } from './CockpitErrorBoundary';
 import {
   cockpitApi,
+  isWeightQuantOption,
   type CdrWavesPayload,
   type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
   type ContinuousRunsPayload,
+  type WeightQuantOption,
 } from './cockpitApi';
 import {
   HARDWARE_MODEL_PROFILES,
@@ -17,6 +19,7 @@ import {
   formatRunLaunchError,
   isHardwareProfileId,
   matchesBenchmarkScope,
+  parseOptionalAttemptBudget,
   resolveIntakeLaunchOverrides,
   sortModelsForTargetProfile,
   type HardwareProfileId,
@@ -84,8 +87,9 @@ export function CdrWaveIntakeCard({
   const [deliveriesPerRun, setDeliveriesPerRun] = useState(initialPreset.deliveriesPerRun);
   const [deliveriesDraft, setDeliveriesDraft] = useState<string>(String(initialPreset.deliveriesPerRun));
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
-  const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
+  const [weightQuant, setWeightQuant] = useState<'auto' | WeightQuantOption>('auto');
   const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
+  const [attemptBudgetDraft, setAttemptBudgetDraft] = useState<string>('');
   const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [selectedPackId, setSelectedPackId] = useState<string>('');
@@ -115,6 +119,7 @@ export function CdrWaveIntakeCard({
   );
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [stopping, setStopping] = useState<boolean>(false);
+  const [stoppingNow, setStoppingNow] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [submitState, setSubmitState] = useState<{
@@ -284,7 +289,14 @@ export function CdrWaveIntakeCard({
     const serverActive = serverCampaigns.find((campaign) => campaign.campaign_id === continuousRuns?.active_campaign_id);
     const serverLatest = serverActive ?? serverCampaigns[0];
     // A submit or stop acknowledgement can arrive before the next telemetry snapshot.
-    if (localCampaign && (!serverLatest || localCampaign.updated_at > serverLatest.updated_at)) {
+    if (
+      localCampaign &&
+      (!serverLatest ||
+        localCampaign.updated_at > serverLatest.updated_at ||
+        (localCampaign.campaign_id === serverLatest.campaign_id &&
+          localCampaign.updated_at === serverLatest.updated_at &&
+          localCampaign.status !== serverLatest.status))
+    ) {
       return localCampaign;
     }
     return serverLatest ?? null;
@@ -417,17 +429,23 @@ export function CdrWaveIntakeCard({
     setSubmitState({ tone: 'idle', message: '' });
   };
 
+  const parsedAttemptBudget = useMemo(
+    () => parseOptionalAttemptBudget(attemptBudgetDraft),
+    [attemptBudgetDraft],
+  );
+
   const activeAdvancedCount = useMemo(() => {
     let count = 0;
     if (weightQuant !== 'auto') count += 1;
     if (kvCache !== 'auto') count += 1;
+    if (parsedAttemptBudget !== undefined) count += 1;
     if (parentWinner) count += 1;
     if (profileTier !== 'off') count += 1;
     if (resident) count += 1;
     const defaultShape = PROMPT_PRESETS[targetProfile]?.shape ?? '4x2x4';
     if (dimensionShape.trim() !== defaultShape) count += 1;
     return count;
-  }, [dimensionShape, kvCache, parentWinner, profileTier, resident, targetProfile, weightQuant]);
+  }, [dimensionShape, kvCache, parentWinner, parsedAttemptBudget, profileTier, resident, targetProfile, weightQuant]);
 
   const applyPreset = (profile: HardwareProfileId) => {
     const preset = PROMPT_PRESETS[profile];
@@ -500,6 +518,7 @@ export function CdrWaveIntakeCard({
       promptManuallyEdited,
       weightQuant,
       kvCache,
+      attemptBudget: attemptBudgetDraft,
       resident,
       freshBluezone: false,
       catalogModels: modelCatalog?.models ?? compatibleModels,
@@ -511,6 +530,7 @@ export function CdrWaveIntakeCard({
       model: followPromptAuto ? 'auto (from prompt)' : activeModel?.label ?? prof.model,
       ...(overrides.model_id ? { model_id: overrides.model_id } : {}),
       ...(overrides.pack_id ? { pack_id: overrides.pack_id } : {}),
+      ...(overrides.attempt_budget !== undefined ? { attempt_budget: overrides.attempt_budget } : {}),
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
       hardware_guard: {
         memory_kind: prof.memoryKind,
@@ -529,6 +549,7 @@ export function CdrWaveIntakeCard({
       continuous_run: {
         iterations_k: iterationsK,
         deliveries_per_run: deliveriesPerRun,
+        ...(overrides.attempt_budget !== undefined ? { attempt_budget: overrides.attempt_budget } : {}),
         total_deliveries_budget: iterationsK * deliveriesPerRun,
         ...profiling,
         ...(overrides.bluezone_resident ? { bluezone_resident: true } : {}),
@@ -542,6 +563,7 @@ export function CdrWaveIntakeCard({
   }, [
     activeModel,
     activePack,
+    attemptBudgetDraft,
     carryOverBest,
     compatibleModels,
     continuousMode,
@@ -677,6 +699,7 @@ export function CdrWaveIntakeCard({
         promptManuallyEdited,
         weightQuant,
         kvCache,
+        attemptBudget: attemptBudgetDraft,
         resident,
         freshBluezone,
         catalogModels: modelCatalog?.models ?? compatibleModels,
@@ -743,7 +766,15 @@ export function CdrWaveIntakeCard({
           message: `Graceful halt armed — Iteration ${res.campaign.current_iteration} will finish cleanly; Iteration ${res.campaign.current_iteration + 1} will not be scheduled.`,
         });
       } else {
-        setSubmitState({ tone: 'err', message: res.detail || `Stop request returned HTTP ${res.status}` });
+        const formatted = formatRunLaunchError({
+          status: res.status,
+          code: res.code,
+          detail: res.detail,
+          message: res.message,
+          conflicts: res.conflicts,
+          surface: 'intake',
+        });
+        setSubmitState({ tone: formatted.tone, message: formatted.message });
       }
     } catch (err) {
       setSubmitState({ tone: 'err', message: err instanceof Error ? err.message : String(err) });
@@ -752,8 +783,45 @@ export function CdrWaveIntakeCard({
     }
   };
 
+  const handleStopNow = async () => {
+    if (!activeCampaign) return;
+    setStoppingNow(true);
+    try {
+      const res = await cockpitApi.stopContinuousRun(activeCampaign.campaign_id);
+      if (res.ok) {
+        if (res.campaign) {
+          setLocalCampaign(res.campaign);
+        }
+        setSubmitState({
+          tone: 'info',
+          message:
+            res.campaign?.status === 'cancelled'
+              ? `Run ${activeCampaign.campaign_id} cancelled.`
+              : `Immediate stop requested for ${activeCampaign.campaign_id} — terminating active wave and releasing workers.`,
+        });
+      } else {
+        const formatted = formatRunLaunchError({
+          status: res.status,
+          code: res.code,
+          detail: res.detail,
+          message: res.message,
+          conflicts: res.conflicts,
+          surface: 'intake',
+        });
+        setSubmitState({ tone: formatted.tone, message: formatted.message });
+      }
+    } catch (err) {
+      setSubmitState({ tone: 'err', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setStoppingNow(false);
+    }
+  };
+
   const isRunningCampaign = Boolean(
-    activeCampaign && (activeCampaign.status === 'running' || activeCampaign.status === 'stopping_after_current'),
+    activeCampaign &&
+      (activeCampaign.status === 'running' ||
+        activeCampaign.status === 'stopping_after_current' ||
+        activeCampaign.status === 'cancelling'),
   );
 
   return (
@@ -886,7 +954,9 @@ export function CdrWaveIntakeCard({
             border: `1px solid ${
               activeCampaign.status === 'running'
                 ? '#bfdbfe'
-                : activeCampaign.status === 'stopping_after_current'
+                : activeCampaign.status === 'stopping_after_current' ||
+                    activeCampaign.status === 'cancelling' ||
+                    activeCampaign.status === 'awaiting_lifecycle'
                   ? '#fde68a'
                   : activeCampaign.status === 'completed'
                     ? '#a7f3d0'
@@ -895,7 +965,9 @@ export function CdrWaveIntakeCard({
             background:
               activeCampaign.status === 'running'
                 ? '#eff6ff'
-                : activeCampaign.status === 'stopping_after_current'
+                : activeCampaign.status === 'stopping_after_current' ||
+                    activeCampaign.status === 'cancelling' ||
+                    activeCampaign.status === 'awaiting_lifecycle'
                   ? '#fffbeb'
                   : activeCampaign.status === 'completed'
                     ? '#ecfdf5'
@@ -913,14 +985,21 @@ export function CdrWaveIntakeCard({
                     ? 'Stopping after current run'
                     : activeCampaign.status === 'stopped_gracefully'
                       ? 'Stopped gracefully'
-                      : activeCampaign.status === 'completed'
-                        ? 'Completed'
-                        : activeCampaign.status}
+                      : activeCampaign.status === 'cancelling'
+                        ? 'Cancelling…'
+                        : activeCampaign.status === 'cancelled'
+                          ? 'Cancelled'
+                          : activeCampaign.status === 'awaiting_lifecycle'
+                            ? 'Waiting for lifecycle release'
+                            : activeCampaign.status === 'completed'
+                              ? 'Completed'
+                              : activeCampaign.status}
               </span>
               <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6, display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                 <CopyableIdBadge value={activeCampaign.campaign_id} maxChars={24} testId="factory-runs-campaign-id" />
                 <span>
                   {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
+                  {activeCampaign.attempt_budget ? ` · budget ${activeCampaign.attempt_budget}` : ''}
                   {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
                   {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
                 </span>
@@ -955,28 +1034,53 @@ export function CdrWaveIntakeCard({
                 </div>
               )}
             </div>
-            {isRunningCampaign && !activeCampaign.observed && (
-              <button
-                type="button"
-                className="ck-btn"
-                disabled={stopping || activeCampaign.stop_after_current}
-                onClick={() => void handleStopAfterCurrent()}
-                style={{
-                  padding: '4px 10px',
-                  fontSize: 10.6,
-                  background: activeCampaign.stop_after_current ? '#fef3c7' : '#fee2e2',
-                  color: activeCampaign.stop_after_current ? '#92400e' : '#b91c1c',
-                  border: `1px solid ${activeCampaign.stop_after_current ? '#fcd34d' : '#fca5a5'}`,
-                }}
-                data-testid="continuous-run-stop-after-current"
-              >
-                <Square size={10} aria-hidden />
-                <span>
-                  {activeCampaign.stop_after_current
-                    ? `Draining Iter ${activeCampaign.current_iteration}...`
-                    : 'Stop After Current Run'}
-                </span>
-              </button>
+            {(isRunningCampaign || activeCampaign.status === 'queued') && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {isRunningCampaign && activeCampaign.status !== 'cancelling' && (
+                  <button
+                    type="button"
+                    className="ck-btn"
+                    disabled={stopping || stoppingNow || activeCampaign.stop_after_current}
+                    onClick={() => void handleStopAfterCurrent()}
+                    style={{
+                      padding: '4px 10px',
+                      fontSize: 10.6,
+                      background: activeCampaign.stop_after_current ? '#fef3c7' : '#fff7ed',
+                      color: activeCampaign.stop_after_current ? '#92400e' : '#9a3412',
+                      border: `1px solid ${activeCampaign.stop_after_current ? '#fcd34d' : '#fdba74'}`,
+                    }}
+                    data-testid="continuous-run-stop-after-current"
+                  >
+                    <Square size={10} aria-hidden />
+                    <span>
+                      {activeCampaign.stop_after_current
+                        ? `Draining Iter ${activeCampaign.current_iteration}...`
+                        : 'Stop After Current Run'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ck-btn"
+                  disabled={stoppingNow || activeCampaign.status === 'cancelling'}
+                  onClick={() => void handleStopNow()}
+                  style={{
+                    padding: '4px 10px',
+                    fontSize: 10.6,
+                    background: '#fee2e2',
+                    color: '#b91c1c',
+                    border: '1px solid #fca5a5',
+                  }}
+                  data-testid="continuous-run-stop-now-btn"
+                >
+                  <Square size={10} aria-hidden />
+                  <span>
+                    {stoppingNow || activeCampaign.status === 'cancelling'
+                      ? 'Cancelling…'
+                      : 'Stop Now'}
+                  </span>
+                </button>
+              </div>
             )}
           </div>
           {activeCampaign.batch_progress && (
@@ -1479,7 +1583,8 @@ export function CdrWaveIntakeCard({
                   <select
                     value={weightQuant}
                     onChange={(e) => {
-                      const next = e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+                      const val = e.target.value;
+                      const next: 'auto' | WeightQuantOption = isWeightQuantOption(val) ? val : 'auto';
                       setWeightQuant(next);
                       if (next !== 'auto') setFollowPromptAuto(false);
                       setAcknowledgedConflictKey(null);
@@ -1499,6 +1604,7 @@ export function CdrWaveIntakeCard({
                     <option value="auto">Auto (inferred by Intent Compiler)</option>
                     <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
                     <option value="Q2_K">Q2_K (2-bit K-quant)</option>
+                    <option value="QAD-Q2_K_L">QAD-Q2_K_L (2-bit QAD LFM/MoE)</option>
                     <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
                     <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
                   </select>
@@ -1567,6 +1673,37 @@ export function CdrWaveIntakeCard({
                     aria-label="Custom C x D x R shape"
                     data-testid="wave-shape-input"
                   />
+                </div>
+              </label>
+
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Attempt Budget (optional)
+                <div style={{ display: 'flex', gap: 6, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={attemptBudgetDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (!/^\d*$/.test(raw)) return;
+                      setAttemptBudgetDraft(raw);
+                    }}
+                    placeholder="Auto (omit)"
+                    aria-label="Attempt Budget"
+                    style={{
+                      width: 120,
+                      padding: '5px 8px',
+                      borderRadius: 6,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 10.8,
+                      fontFamily: 'SF Mono,Menlo,monospace',
+                    }}
+                    data-testid="wave-intake-attempt-budget"
+                  />
+                  <span style={{ fontSize: 10.2, fontWeight: 500, color: '#64748b' }}>
+                    Positive integer (1–4096); leave blank to omit from launch payload.
+                  </span>
                 </div>
               </label>
 

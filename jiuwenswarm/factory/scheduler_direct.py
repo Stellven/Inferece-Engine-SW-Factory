@@ -18,6 +18,9 @@ SCHEDULER DOCTRINE (anti-fragility & generalization):
 """
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -205,26 +208,98 @@ def _materialized_delivery_source(host, task, node):
 
 
 def try_direct_reuse_inspect(host, task_id, node):
-    """SC-07: Auto-complete a read-only inspect node from a compatible cross-run receipt (0 LLM turns)."""
+    """Reuse a compatible receipt or run an eligible host-verified source inspection."""
     if node.get('kind') != 'inspect' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
     from .scheduler import check_cross_run_reuse
+    from .store import FactoryError
     from .taskgraph import plan_get, _apply_patch
 
     decision = check_cross_run_reuse(host, task_id, node['node_id'])
-    if decision['action'] != 'reuse_receipt':
+    if decision['action'] == 'reuse_receipt':
+        compat_key = decision['compat_key']
+        obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
+        graph = plan_get(host, task_id)
+        try:
+            with host._transaction():
+                _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
+                             graph['rev'], 0, scheduler=True)
+            return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
+                        reused_from=decision['record'])
+        except Exception as exc:
+            logging.getLogger(__name__).warning('direct_reuse_inspect failed for %s: %s', node.get('node_id'), exc)
+            return None
+    if (decision['action'] != 'dispatch' or node['node_id'] != 'inspect_engine'
+            or os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() not in ('1', 'true', 'yes')):
         return None
-    compat_key = decision['compat_key']
-    obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
-    graph = plan_get(host, task_id)
     try:
-        with host._transaction():
-            _apply_patch(host, task_id, {'complete': [dict(node_id=node['node_id'], evidence_ids=[obs_id])]},
-                         graph['rev'], 0, scheduler=True)
-        return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
-                    reused_from=decision['record'])
-    except Exception:
+        return _fast_inspect_engine(host, task_id, node)
+    except (ValueError, OSError, FactoryError) as exc:
+        logging.getLogger(__name__).warning('direct_fast_inspect failed for %s: %s', node['node_id'], exc)
         return None
+
+
+def _fast_inspect_engine(host, task_id, node):
+    """Submit a clean, pinned checkout through the normal deterministic node verifier."""
+    from .final_binding import require_for_node
+    from .inspector import Inspector
+    from .node_check import NodeChecks, closure_checks
+    from .node_contract import dispatched_catalog
+    from .scheduler import bind_dispatch, check_ceiling
+    from .taskgraph import _apply_patch, dispatch_precondition, plan_get
+
+    check = node.get('check') or {}
+    outputs = check.get('outputs') or []
+    ccs = check.get('ccs') or []
+    if (not node.get('final_contract') or (check.get('verifier') or {}).get('review') is not False
+            or len(outputs) != 1 or outputs[0].get('name') != 'engine_map' or outputs[0].get('kind') != 'evidence'
+            or len(ccs) != 1 or ccs[0].get('cc') != 'factory.engine_inspector'):
+        return None
+    tools = (ccs[0].get('checker') or {}).get('tools')
+    if not tools or any(t['tool'] != 'factory.engine_inspector.verify_source' for t in tools):
+        return None
+    task = host.get_task(task_id)
+    source = task.get('source') or {}
+    if (not isinstance(source, dict) or not source.get('subpath') or not source.get('pre_integration_commit')
+            or not {'workspace.read', 'process.exec'}.issubset(task.get('allowed_effects') or ())):
+        return None
+    graph = plan_get(host, task_id)
+    if node.get('hold') or node not in graph['nodes']:
+        return None
+    context = require_for_node(host, task, node, purpose='direct inspection', graph=graph)
+    check_ceiling(context['final'], 'engine_inspector', 'inspect')
+    dispatch_precondition(host, task_id, node['node_id'])
+    binding = bind_dispatch(host, task_id, node)
+    inspection = Inspector(host.home).inspect(
+        dict(source='owned', subpath=source['subpath']),
+        dict(resources={'owned': dict(kind='workspace', path=str(host.home / 'agent-workspace'))}),
+    )
+    observed = inspection['source']
+    if observed['dirty'] or observed['commit'] != source['pre_integration_commit']:
+        return None
+
+    node_id = node['node_id']
+    artifact = host.put_artifact(task_id, None, json.dumps(inspection, sort_keys=True).encode(),
+                                 'application/json', None)
+    receipt = host.append_observation(task_id, dict(
+        kind='direct_fast_inspect', source_artifacts=[artifact['artifact_id']],
+        host_run=dict(by='controller', module=__name__, node_id=node_id, dispatch_digest=binding['digest']),
+        values=dict(node_id=node_id, source=observed),
+    ))
+    candidate = dict(refs=dict(evidence_ids=[receipt['obs_id']]),
+                     verifier_inputs=dict(observed_commit=observed['commit']))
+    verdict = NodeChecks(host).start(task_id, node_id, output='node', candidates={'engine_map': candidate},
+                                    background=False)
+    if not verdict.get('passed'):
+        logging.getLogger(__name__).warning('direct_fast_inspect check failed for %s: %s', node_id, verdict.get('reason'))
+        return None
+    completion = dict(node_id=node_id, evidence_ids=[receipt['obs_id'], verdict['obs_id']])
+    # Recheck the live checkout before taking the graph writer lock, as in plan_patch.
+    update = {'update': [dict(completion, state='done')]}
+    with dispatched_catalog(host, task_id), closure_checks(host, task_id, update), host._transaction():
+        _apply_patch(host, task_id, {'complete': [completion]}, graph['rev'], 0, scheduler=True)
+    return dict(mode='direct_fast_inspect', node_id=node_id, evidence_id=receipt['obs_id'],
+                artifact_id=artifact['artifact_id'], verdict_id=verdict['obs_id'])
 
 
 def _deliver_compiled(host, task, node, attempts, manager):

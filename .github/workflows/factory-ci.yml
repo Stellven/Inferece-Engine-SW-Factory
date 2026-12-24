@@ -58,6 +58,8 @@ jobs:
             tests/factory/test_cdr_patch_checks.py \
             tests/factory/test_cdr_build_streaming.py \
             tests/factory/test_inspector_evidence_scope.py \
+            tests/factory/test_scheduler_lean_hardening.py \
+            tests/factory/test_scheduler_brief_budget.py \
             tests/factory/test_cdr_matrix_pipeline.py \
             tests/factory/test_cockpit_launch_unblock.py \
             tests/factory/test_cockpit_stop_persisted_campaign.py \

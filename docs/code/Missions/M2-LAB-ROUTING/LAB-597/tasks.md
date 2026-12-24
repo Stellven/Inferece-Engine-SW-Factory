@@ -60,6 +60,17 @@ only the external sandbox executable.
 The fresh-runtime negative control now uses `--batch-size 0`. The runtime
 policy in #602 permits a positive batch size of 16.
 
+### M2 integration
+
+After #579, the #578 planner test expected Lab to accept one native
+request containing stock and two source candidates. That request fails
+with `invalid_arm_count` under this contract. The test now checks that it
+publishes nothing, then exercises two separate calls through the direct
+delivery path with implicit host stock. It reads both real mailbox packages
+and checks different runtime arguments against the same source artifact.
+The fixture splits the input explicitly. Automatic scheduler fan-out and
+per-combination origin propagation remain outstanding in #582.
+
 ## Wider checks
 
 Fourteen failures or setup errors also occurred on unchanged M2.

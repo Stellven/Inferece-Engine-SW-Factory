@@ -84,6 +84,32 @@ from jiuwenswarm.factory.lab_screening_wave import LabScreenings
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
 
+_HISTORY_KEYS = ("campaign_id", "wave_id", "task_id", "target_profile", "target_id")
+
+
+def _history_query(query: str, *, measurements=False) -> dict:
+    """Never turn an empty or ambiguous selector into a global history read."""
+    fields = urllib.parse.parse_qs(query, keep_blank_values=True)
+    for key in (*_HISTORY_KEYS, "limit"):
+        if key in fields and (len(fields[key]) != 1 or not fields[key][0].strip()):
+            raise ValueError(f"Expected a single non-empty {key}")
+    params = {k: values[-1] for k, values in fields.items() if values[-1]}
+    if "limit" in fields:
+        raw = fields["limit"][0]
+        if not raw.isdecimal() or (limit := int(raw)) < 1:
+            raise ValueError("Expected a positive limit")
+        if not measurements:
+            params["limit"] = min(limit, 1000)
+    if measurements:
+        # Preserve the existing metric vocabulary and response filter strings.
+        return params
+    return {k: value for k, value in params.items() if k in (*_HISTORY_KEYS, "limit")}
+
+
+def _matches_scope(record, filters):
+    return all(record.get(key) == value for key, value in filters.items())
+
+
 def _derive_request_id(task_id: str, package_id: str, idem_key: str, run_id: str | None = None) -> str:
     """Derive canonical request_id compatible with both M2 and run-aware request_id_for()."""
     if run_id is not None:
@@ -118,6 +144,27 @@ def _subject_manifest_sha256(contract_doc: dict) -> str | None:
             raise TargetConfigError("Invalid or conflicting model manifest pins", code="model_pack_mismatch")
         digest = pin
     return digest
+
+
+def _package_scope(package, contract_doc):
+    """Use sealed identity fields. GUI task IDs are opaque."""
+    extensions = contract_doc.get("extensions") or {}
+    wave = extensions.get("factory.bluezone-wave", extensions.get("factory.lab-loop"))
+    if not isinstance(wave, dict):
+        wave = {}
+    # Single-candidate packages bind the pair in origin. Never combine pins
+    # from different identities if the contract and the candidate disagree.
+    origin = package.get("origin") if isinstance(package.get("origin"), dict) else {}
+    keys = ("campaign_id", "wave_id")
+    conflicting = any(k in wave and k in origin and wave[k] != origin[k] for k in keys)
+    pins = {k: wave.get(k, origin.get(k)) for k in keys}
+    target = contract_doc.get("target")
+    profile = target.get("profile") if isinstance(target, dict) else target
+    lab_task = package.get("lab_task") if isinstance(package.get("lab_task"), dict) else {}
+    return {
+        **{k: v if not conflicting and isinstance(v, str) else None for k, v in pins.items()},
+        "target_profile": profile or lab_task.get("lab_profile") or (lab_task.get("constraints") or {}).get("lab_profile"),
+    }
 
 
 def _package_custody_summary(package: dict) -> dict:
@@ -166,6 +213,7 @@ def _package_custody_summary(package: dict) -> dict:
         "package_sha256": pkg_sha,
         "schema": package.get("schema"),
         "task_id": origin.get("task_id"),
+        **_package_scope(package, contract_doc),
         "node_id": origin.get("node_id"),
         "run_id": origin.get("run_id") or package_run_id(package),
         "candidate_id": origin.get("candidate_id") or v2_ext.get("candidate_id") or loop_ext.get("candidate_id"),
@@ -752,9 +800,10 @@ class MeasurementIndex:
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_pool ON measurements(unified_metric, memory_pool, boundary)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_status ON measurements(unified_metric, measurement_status, boundary)")
             existing_cols = {row[1] for row in db.execute("PRAGMA table_info(measurements)").fetchall()}
-            for extra_col in ("engine_id", "candidate_id", "role", "pack_manifest_sha256"):
+            for extra_col in ("engine_id", "candidate_id", "role", "pack_manifest_sha256", "campaign_id", "wave_id"):
                 if extra_col not in existing_cols:
                     db.execute(f"ALTER TABLE measurements ADD COLUMN {extra_col} TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_meas_campaign ON measurements(campaign_id, wave_id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_task_role ON measurements(task_id, role, engine_id)")
 
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
@@ -867,8 +916,8 @@ class MeasurementIndex:
                     admitted_release_digest, launch_digest, outcome, factory_run_id,
                     task_id, request_id, report_sha256, report_pointer,
                     supporting_files_json, samples_json, recorded_at,
-                    engine_id, candidate_id, role, pack_manifest_sha256
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    engine_id, candidate_id, role, pack_manifest_sha256, campaign_id, wave_id
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
@@ -881,6 +930,7 @@ class MeasurementIndex:
                     json.dumps(samples_obj) if samples_obj is not None else None,
                     recorded_at,
                     engine_id, candidate_id, role_tag, pack_manifest_sha256,
+                    custody_meta.get("campaign_id"), custody_meta.get("wave_id"),
                 ),
             )
 
@@ -1034,8 +1084,8 @@ class MeasurementIndex:
             args.append(params["physical_device_id"])
         for col in (
             "timing_source", "boundary", "memory_pool", "aggregation", "arm", "workload",
-            "model", "hardware", "target_id", "target_profile", "protocol", "baseline",
-            "outcome", "request_id", "task_id", "release_digest",
+            "model", "hardware", *_HISTORY_KEYS, "protocol", "baseline",
+            "outcome", "request_id", "release_digest",
             "engine_id", "candidate_id", "role", "pack_manifest_sha256",
         ):
             if col in params and params[col] != "":
@@ -1194,6 +1244,8 @@ class NSparkLabManager:
                             "incoming_package_sha256": summary.get("package_sha256"),
                         },
                     )
+                # Reconciliation upgrades older custody only from the verified package.
+                existing.update({k: summary[k] for k in ("campaign_id", "wave_id", "target_profile")})
                 existing["published"] = bool(existing.get("published") or published)
                 existing["updated_at"] = utc_now()
                 self.req_to_target[request_id] = existing.get("target_id") or target_id
@@ -1630,10 +1682,12 @@ class NSparkLabManager:
                 return tid
         return None
 
-    def list_all_requests(self, role: str) -> dict:
-        merged = []
-        seen = set()
-        indexes = self._poll_targets(self.enabled_target_ids(), lambda tid: self._request_index(tid, role))
+    def _request_rows(self, role, filters):
+        targets = [tid for tid in self.enabled_target_ids()
+                   if ("target_id" not in filters or filters["target_id"] == tid)
+                   and ("target_profile" not in filters
+                        or self.targets_cfg[tid].get("profile") in (None, filters["target_profile"]))]
+        indexes = self._poll_targets(targets, lambda tid: self._request_index(tid, role))
         for tid, items in indexes.items():
             for item in items or ():
                 rid = item.get("request_id") if isinstance(item, dict) else item
@@ -1642,15 +1696,66 @@ class NSparkLabManager:
                 if self.dispatcher and self.dispatcher.metadata(rid):
                     if self.resolve_request_target(rid, role) != tid:
                         continue
-                if rid not in seen:
-                    seen.add(rid)
-                    merged.append(item)
-                with self._lock:
-                    self.req_to_target.setdefault(rid, tid)
-        with self._lock:
-            self._save_state()
+                yield rid, tid, item
         if self.dispatcher and role == "factory":
-            merged.extend(rid for rid in self.dispatcher.inbox.requests() if rid not in seen)
+            for rid in self.dispatcher.inbox.requests():
+                yield rid, None, rid
+
+    def _scoped_request(self, rid, tid, item, runs, filters):
+        # A worker usually supplies just an ID. Never probe its package or thread
+        # to establish ownership. A staged, unassigned request is local to Lab.
+        with self._lock:
+            custody = self.req_custody.get(rid)
+            if rid in runs:
+                scope = self._run_scope(runs[rid])
+            elif custody:
+                scope = dict(custody)
+            else:
+                scope = dict(item) if isinstance(item, dict) else {}
+        if tid is None and not scope:
+            if "target_id" in filters:
+                return None
+            package = self.dispatcher.inbox.package(rid)
+            scope = _package_scope(package, _package_contract_document(package))
+            scope["task_id"] = (package.get("origin") or {}).get("task_id")
+        if tid is not None and scope.get("target_id") not in (None, tid):
+            return None
+        target = tid or scope.get("target_id")
+        scope["target_id"] = target
+        if not scope.get("target_profile"):
+            scope["target_profile"] = self.targets_cfg.get(target, {}).get("profile")
+        if not _matches_scope(scope, filters):
+            return None
+        # Cockpit verifies membership before probing details. Only expose the
+        # index keys, never the rest of the custody record or instructions.
+        return {"request_id": rid, **{key: scope[key] for key in _HISTORY_KEYS if scope.get(key)}}
+
+    def _runs_by_request(self):
+        with self._lock:
+            return {r["request_id"]: r for r in self.runs.values() if r.get("request_id")}
+
+    def list_all_requests(self, role: str, *, limit=None, **filters) -> dict:
+        """Unscoped clients retain worker IDs. Scoped clients get compact index entries."""
+        merged, seen, discovered = [], set(), {}
+        runs = self._runs_by_request() if filters else {}
+        for rid, tid, item in self._request_rows(role, filters):
+            if rid in seen:
+                continue
+            if filters:
+                item = self._scoped_request(rid, tid, item, runs, filters)
+                if item is None:
+                    continue
+            seen.add(rid)
+            merged.append(item)
+            if tid is not None:
+                discovered[rid] = tid
+            if len(merged) == limit:
+                break
+        with self._lock:
+            new = {rid: tid for rid, tid in discovered.items() if rid not in self.req_to_target}
+            if new:
+                self.req_to_target.update(new)
+                self._save_state()
         return {"requests": merged}
 
     def _remember_deliveries(self, target_id: str, rows: list[dict], through: int):
@@ -1685,7 +1790,7 @@ class NSparkLabManager:
                 ordered = sorted([*rows, row], key=lambda item: item["receipt_sequence"])
                 self._remember_deliveries(target_id, ordered, through)
 
-    def list_delivery_queue(self, target_id: str | None = None) -> dict:
+    def list_delivery_queue(self, target_id: str | None = None, *, limit=None, **filters) -> dict:
         enabled = self.enabled_target_ids()
         with self._lock:
             targets = [tid for tid in self.targets_cfg
@@ -1729,7 +1834,19 @@ class NSparkLabManager:
                         self._remember_deliveries(tid, rows, through)
                 deliveries.extend(dict(row, target_id=tid) for row in rows)
         result = dict(deliveries=deliveries, unavailable_targets=unavailable)
-        return self.dispatcher.snapshot(result, probes.result(), target_id) if self.dispatcher else result
+        if self.dispatcher:
+            result = self.dispatcher.snapshot(result, probes.result(), target_id)
+        # The Cockpit also displays receipts outside the request list. Filter
+        # that history only after computing actual queue depths and GPU leases.
+        if filters:
+            runs = self._runs_by_request()
+            result["deliveries"] = [
+                row for row in result["deliveries"]
+                if self._scoped_request(row["request_id"], row["target_id"], None, runs, filters)
+            ]
+        if limit is not None:
+            result["deliveries"] = result["deliveries"][:limit]
+        return result
 
     def probe_target(self, target_id: str) -> dict:
         cfg = self.targets_cfg[target_id]
@@ -1980,9 +2097,31 @@ class NSparkLabManager:
             record = dict(self.runs.get(run_id, {}))
         return self._public_run(record) if record else None
 
-    def list_runs(self):
+    def _run_scope(self, record):
+        # Until dispatch, only the submission can identify a queued experiment.
+        custody = self.req_custody.get(record.get("request_id"), {})
+        instructions = record.get("_instructions") or {}
+        ext = instructions.get("lab_loop_ext") or {}
+        target = custody.get("target_id") or record.get("target_id")
+        return {
+            **{key: custody.get(key) or record.get(key) or ext.get(key) or instructions.get(key)
+               for key in ("campaign_id", "wave_id")},
+            "task_id": record.get("task_id"),
+            "target_id": target,
+            "target_profile": (custody.get("target_profile") or record.get("target_profile")
+                               or instructions.get("target_profile") or self.targets_cfg.get(target, {}).get("profile")),
+        }
+
+    def list_runs(self, *, limit=None, **filters):
+        records = []
         with self._lock:
-            records = [dict(record) for record in self.runs.values()]
+            for record in self.runs.values():
+                scope = self._run_scope(record) if filters else {}
+                if filters and not _matches_scope(scope, filters):
+                    continue
+                records.append({**record, **{k: v for k, v in scope.items() if v is not None}})
+                if len(records) == limit:
+                    break
         return [self._public_run(record) for record in records]
 
     def _update_run(self, run_id, **values):
@@ -2129,7 +2268,7 @@ class NSparkLabManager:
         purpose, proposal_id, hypothesis_id = (record[k] for k in ("purpose", "proposal_id", "hypothesis_id"))
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
         for key in (
-            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts", "prompt",
+            "campaign_id", "wave_id", "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts", "prompt",
             "stream", "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
             "context", "engine_id", "engine_revision", "workload_tool",
         ):
@@ -3986,7 +4125,7 @@ def make_handler(manager: NSparkLabManager):
                     if not role:
                         self._send_json(401, {"error": "A valid bearer token is required"})
                         return
-                    self._send_json(200, manager.list_all_requests(role))
+                    self._send_json(200, manager.list_all_requests(role, **_history_query(parsed.query)))
                     return
 
                 admission = re.fullmatch(r"/v1/queue/(labreq-[a-f0-9]{16,64})", path)
@@ -4014,8 +4153,7 @@ def make_handler(manager: NSparkLabManager):
                     if role != "factory":
                         self._send_json(401 if role is None else 403, {"error": "A Factory bearer token is required"})
                         return
-                    target_id = urllib.parse.parse_qs(parsed.query).get("target_id", [None])[-1]
-                    self._send_json(200, manager.list_delivery_queue(target_id))
+                    self._send_json(200, manager.list_delivery_queue(**_history_query(parsed.query)))
                     return
 
                 if path.startswith("/v1/screenings/") and method == "GET":
@@ -4045,7 +4183,7 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(200, {"schema": "lab-loop.dictionary/1", "terms": SHARED_VOCABULARY})
                         return
                     if path == "/v1/measurements":
-                        params = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+                        params = _history_query(parsed.query, measurements=True)
                         self._send_json(200, manager.index.query(params))
                         return
                     if path == "/v1/comparisons":
@@ -4070,7 +4208,7 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(200 if rec else 404, rec or {"error": "Delivery not found"})
                         return
                     if path == "/v1/runs":
-                        self._send_json(200, {"runs": manager.list_runs()})
+                        self._send_json(200, {"runs": manager.list_runs(**_history_query(parsed.query))})
                         return
                     if path == "/v1/experiments":
                         qs = urllib.parse.parse_qs(parsed.query)

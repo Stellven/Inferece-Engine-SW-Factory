@@ -4,7 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from jiuwenswarm.lab_agent.journal import Journal
+from jiuwenswarm.lab_agent.journal import IdempotencyConflict, Journal
 
 
 class JournalTests(unittest.TestCase):
@@ -75,14 +75,17 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(resumed.resources("attempt-1")[0]["object_id"], "a" * 64)
 
     def test_retry_requires_explicit_predecessor_and_cannot_reuse_its_handles(self):
+        self.request["package_sha256"] = self.digest
         self.journal.submit(self.request)
         self.journal.next_job()
         retry = dict(self.request, attempt_id="attempt-2", idempotency_key="retry")
         with self.assertRaises(ValueError):
             self.journal.submit(retry, retry_of="attempt-1")
         self.journal.seal("attempt-1", self.digest, "failed", "clean", True, validity="valid")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(IdempotencyConflict):
             self.journal.submit(retry)
+        with self.assertRaises(IdempotencyConflict):
+            self.journal.submit(dict(retry, package_sha256="2" * 64), retry_of="attempt-1")
         self.journal.submit(retry, retry_of="attempt-1")
         self.assertEqual(self.journal.next_job()["generation"], 2)
         with self.assertRaises(ValueError):

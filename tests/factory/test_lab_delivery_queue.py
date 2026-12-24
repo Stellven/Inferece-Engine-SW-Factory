@@ -19,7 +19,7 @@ from jiuwenswarm.factory.store import ScopeDenied, Store
 import test_lab_build
 from test_lab_build import run_app
 from test_lab_http import FACTORY, LAB, remote
-from test_lab_manager import good_report, lab_task, v2
+from test_lab_manager import source_report, source_task, v2
 
 repo = test_lab_build.repo
 
@@ -40,12 +40,13 @@ def receiver(root, port=0):
 def send_candidate(manager, checkout, base, number, task_id, delivery, *, checks_only=False):
     (checkout / 'util.c').write_text(f'int util(void){{return {number};}}\n')
     source = manager.source_bundle(task_id, checkout, base, 'hello', include_base=True)
-    task = lab_task(dict(stock=dict(kind='stock', identity=dict(name='stock')), cache=source['subject']))
+    task = source_task(source['subject'])
     task['lab_task_id'] = delivery
     if checks_only:
         task['tests'] = [test for test in task['tests'] if 'check' in test]
-    package = manager.compose(task_id, task, node_id='deliver-' + delivery)
-    sent = manager.send(task_id, package['package_id'], delivery)
+    origin = dict(campaign_id='campaign', wave_id='wave', combo_id=delivery)
+    package = manager.compose(task_id, task, node_id='deliver-' + delivery, origin=origin)
+    sent = manager.send(task_id, package['package_id'], package['idempotency_key'])
     return sent['request_id'], package['package_id'], source['subject']['identity']['head_tree']
 
 
@@ -63,7 +64,8 @@ def test_fetched_source_recipe_matches_the_preflight_descriptor(repo, tmp_path, 
 
 
 def command_fixture(tmp_path):
-    (tmp_path / 'fixture-report.json').write_text(json.dumps(good_report()))
+    report = source_report()
+    (tmp_path / 'fixture-report.json').write_text(json.dumps(report))
     script = tmp_path / 'fixture.py'
     script.write_text('''import json, sys, time
 from pathlib import Path
@@ -134,7 +136,8 @@ def test_busy_lab_queues_source_candidates_and_resumes_in_receipt_order(tmp_path
                 assert [row['request_id'] for row in queue] == list(ids)
                 assert [row['package_id'] for row in queue] == list(packages)
                 assert [row['origin'] for row in queue] == [
-                    dict(task_id=task_id, node_id='deliver-' + name) for task_id, name in cases]
+                    dict(task_id=task_id, node_id='deliver-' + name, campaign_id='campaign', wave_id='wave',
+                         combo_id=name) for task_id, name in cases]
                 sequences = [row['receipt_sequence'] for row in queue]
                 assert sequences[0] < sequences[1] < sequences[2]
                 if blocked == 'prep':
@@ -154,7 +157,8 @@ def test_busy_lab_queues_source_candidates_and_resumes_in_receipt_order(tmp_path
         manager = LabManager(store, remote(url, FACTORY, tmp_path, 'restarted-factory'))
         spark = LabAgent(lab, 'spark-worker', 'command', 'spark-gb10')
         assert pending(lab) == queue
-        assert manager.send('task-a', packages[1], 'a1')['request_id'] == ids[1]
+        key = lab.package(ids[1])['idempotency_key']
+        assert manager.send('task-a', packages[1], key)['request_id'] == ids[1]
         assert pending(lab) == queue
 
         # b1 is older but unavailable; a1 and a2 are both ready. Only a1 takes the slot.

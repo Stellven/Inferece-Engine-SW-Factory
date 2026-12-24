@@ -11,7 +11,7 @@ from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_manager import LabManager, report_problems
 from jiuwenswarm.factory.source_workbench import Workbench
 from jiuwenswarm.factory.store import ScopeDenied, Store
-from test_lab_manager import lab_task as make_lab_task, good_report
+from test_lab_manager import source_report, source_task
 
 
 def _git(repo, *args):
@@ -40,7 +40,7 @@ def _make_source_candidate(store, manager, task_id, repo_dir, base, val, idem_ke
     assert receipt['base_commit'] == base and receipt['head_tree']
     bundle = manager.source_bundle(task_id, checkout=str(repo_dir), base=base, recipe='source-only',
                                    include_base=True, receipt=receipt)
-    lab_task = make_lab_task({'stock': bundle['subject'], 'cache': bundle['subject']})
+    lab_task = source_task(bundle['subject'])
     composed = manager.compose(task_id, lab_task, node_id=node_id)
     sent = manager.send(task_id, composed['package_id'], idem_key, wait_for_report=False)
     return sent, composed['package_id'], bundle
@@ -83,7 +83,7 @@ def test_collector_pause_restart_demo_a1_a2_b1_and_negative_falsifiers(tmp_path)
 
     # Pause Factory collection: single LabAgent executes A1, confirms clean target, then runs A2 & B1 BEFORE A1 is collected!
     runner_script = tmp_path / 'mock_spark_runner.py'
-    base_rep = good_report()
+    base_rep = source_report()
     runner_script.write_text(
         'import json, sys\n'
         'from pathlib import Path\n'

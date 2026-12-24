@@ -7,20 +7,21 @@ Tested 2026-12-24 on Linux arm64 with Python 3.12, M2
 
 | Acceptance | Local evidence |
 | --- | --- |
-| 1. Enqueue and replay | `test_lab_submission.py`, `test_lab_dispatcher.py` and `test_transport.py` cover rejection before dispatch, three isolated requests in receipt order, sealed executable pins, replay across restart, conflicts and retryable unavailability. |
+| 1. Enqueue and replay | `test_kernel_delivery.py`, `test_lab_dispatcher.py` and `test_transport.py` cover rejection before dispatch, three isolated requests in receipt order, sealed executable pins, replay across restart, conflicts and retryable unavailability. |
 | 2. Process ownership | `test_lab_build.py` and `test_spark_command_adapter.py` exercise real process groups with sleeping children and a profiler wrapper. The timeout checks include child disappearance and build lock reuse. |
-| 3. Command recovery | `test_lab_command_worker.py` verifies terminal checkpoints after unsuccessful recovery, retry of interrupted publication, retirement of a poisoned queue head and progress of the next request. |
+| 3. Command recovery | `test_spark_command_adapter.py` verifies terminal checkpoints after unsuccessful recovery, retry of interrupted publication, retirement of a poisoned queue head and progress of the next request. |
 | 4. Spark reconciliation | `test_service.py` and `test_journal.py` cover audited release of orphan pins after inventory checks and quarantine when an object remains. Docker tests cover local socket and tool path configuration. |
 | 5. Dispatch deadline | `test_bluezone_wave_dispatch.py` covers invalid runtime and a running job that exceeds a two-second polling deadline. |
 
 On unchanged M2, the initial negative controls produced nine submission
-failures, six worker failures and eleven wave failures. The final focused
-run passed **280 tests and 37 subtests**. Run in a configured test environment
+failures, six worker failures and eleven wave failures. The initial focused
+run passed **280 tests and 37 subtests**. The command below also includes
+the seven existing kernel delivery cases. Run in a configured test environment
 with the repository and `jiuwenbox/src` on `PYTHONPATH` using Bash.
 
 ```bash
 python -m pytest -o addopts='' -o filterwarnings=default -o log_cli=false -p no:cacheprovider -p pytest_asyncio.plugin --tb=short -q -r fEsx \
-  tests/factory/test_{bluezone_wave_dispatch,lab_build,lab_compiled_delivery,lab_dispatcher,spark_command_adapter,lab_submission,lab_command_worker}.py \
+  tests/factory/test_{bluezone_wave_dispatch,lab_build,lab_compiled_delivery,lab_dispatcher,spark_command_adapter,kernel_delivery}.py \
   tests/unit_tests/lab_agent/test_{service,journal,transport,factory_bridge,muk_integration}.py
 ```
 
@@ -28,7 +29,7 @@ The additional boundary run passed **82 tests** with six loopback socket
 resource warnings. It used the same flags with
 `tests/factory/test_lab_{device_dispatch,device_v2,http,delivery_queue,manager_readiness,manager_e2e_issues}.py`
 and `tests/factory/test_bluezone_e2e_handoff_239.py`. Separate overlapping
-checks passed for the CI selection (173 tests and five subtests), the GUI
+checks passed for the Lab regression selection (173 tests and five subtests), the GUI
 and deployment selection (185 tests) and delivery and restart (21 tests).
 
 ## Wider checks

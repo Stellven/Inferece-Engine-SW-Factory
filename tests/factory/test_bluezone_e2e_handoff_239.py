@@ -135,6 +135,8 @@ def test_compiled_bluezone_launches_distinct_arms(policy, candidate_tokens, outc
         rec=rec, release_doc=release_doc, release_digest=release.digest_of(release_doc),
         container_entrypoint="/opt/llamacpp/llama-server", image_digest="sha256:" + "f" * 64,
     )
+    from jiuwenswarm.factory.lab_submission import validate_submission
+    validate_submission(package)
     package_path, release_path, output = (tmp_path / name for name in ("package.json", "release.json", "out"))
     package_path.write_text(json.dumps(package))
     release_path.write_text(json.dumps(package["release"]))

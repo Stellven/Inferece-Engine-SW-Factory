@@ -739,7 +739,8 @@ def test_a_configured_lab_manager_never_falls_back_to_the_local_queue(store, tmp
         LabManager(store)
 
 
-def test_muse_q2_pack_provenance_across_release_and_report(store, repo, tmp_path, monkeypatch):
+@pytest.mark.parametrize('candidate_role', ['candidate', 'combined'])
+def test_muse_q2_pack_provenance_across_release_and_report(store, repo, tmp_path, monkeypatch, candidate_role):
     from jiuwenswarm.factory import contract, muse_q2_pack, node_check, taskgraph
     from jiuwenswarm.factory.ccs.weight_pack_compiler.tests import wpc_gguf_fixture as gguf
 
@@ -747,6 +748,14 @@ def test_muse_q2_pack_provenance_across_release_and_report(store, repo, tmp_path
     task = store.create_task(dict(task_id=task_id, objective='Exercise seal and report identity with fixture bytes',
                                   contract_id='muse-q2-ttft-v2-rev2'))
     official = contract.load_for_task(task, task['contract_id'])
+    # Exercise every candidate and all its applicable checks in a separate
+    # package. The live three-arm template needs Scheduler fan-out.
+    official['arms'] = [arm for arm in official['arms'] if arm['role'] in ('baseline', candidate_role)]
+    selected = {key for arm in official['arms'] for key in (arm['role'], arm['id'])}
+    checks = official['correctness']['checks']
+    for check in checks:
+        check['applies_to'] = [arm for arm in check['applies_to'] if arm in selected]
+    official['correctness']['checks'] = [check for check in checks if check['applies_to']]
     build = next(node for node in official['extensions']['factory.node-contracts']['nodes']
                  if node['node_id'] == 'build_candidate')
     build['inputs'].append(dict(name='compiled_pack', **{'from': 'compiler.compiled_pack'}))

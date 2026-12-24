@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -136,6 +137,74 @@ def test_dispatch_retries_only_the_busy_pair_and_restores_lab_stage(wave, monkey
     assert sum(sleeps) == 60 and stages == ['lab_queued', 'lab']
     status = dispatcher.status()
     assert status['queue_depth'] == 0 and not status['active_leases']
+
+
+def test_stuck_running_wave_expires_and_releases_both_leases(wave, monkeypatch):
+    from types import SimpleNamespace
+    from jiuwenswarm.factory import bluezone_wave_dispatch
+    from jiuwenswarm.factory.lab_dispatcher import BluezoneLocalLabBackend, LabResult
+
+    args, calls = wave
+    dispatcher = default_dispatcher()
+    sleeps, stages, running = [], [], []
+
+    def stuck(backend, job):
+        running.append(job.job_id)
+        return LabResult('running', {'stalled': True})
+
+    def advance(delay):
+        assert 0 < delay <= 2 - sum(sleeps)
+        assert dispatcher.get_job(running[0]).state == 'running'
+        assert set(dispatcher.status()['active_leases'][BLUEZONE]) == {GPU0, GPU1}
+        sleeps.append(delay)
+
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '2')
+    monkeypatch.setattr(BluezoneLocalLabBackend, 'submit', stuck)
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=advance))
+    with pytest.raises(TimeoutError, match='Bluezone.*timed out'):
+        dispatch_wave(*args, on_stage=stages.append)
+    assert sum(sleeps) == 2 and len(running) == 1 and not calls
+    assert stages == ['lab_queued', 'lab']
+    assert dispatcher.get_job(running[0]).state == 'failed'
+    assert not dispatcher.status()['active_leases']
+
+
+@pytest.mark.parametrize('timeout', ['0', '-1', 'nan', 'inf', 'invalid'])
+def test_invalid_wave_deadline_refused_before_enqueue(wave, monkeypatch, timeout):
+    args, calls = wave
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', timeout)
+    with pytest.raises(ValueError, match='FACTORY_BLUEZONE_WAVE_TIMEOUT_S'):
+        dispatch_wave(*args)
+    assert not calls and not (args[0] / 'wave-lab').exists()
+
+
+@pytest.mark.parametrize('mode, runtime', [
+    ('managed', {'switches': {'LLAMA_MAMBA_BLOCK_FUSE': 1}}),
+    ('release', {'unknown': True}),
+    ('fresh', {'launch': {'--batch-size': '16'}}),
+    ('fresh', []),
+    ('seed', {'unknown': True}),
+])
+def test_invalid_runtime_refused_before_build_or_lease_in_each_mode(wave, mode, runtime):
+    args, calls = wave
+    directory, _, _, deliveries, handoff = args
+    options = {}
+    if mode in ('fresh', 'seed'):
+        handoff['fresh_inputs'] = options['fresh'] = dict(seed_runtime=runtime if mode == 'seed' else {})
+        deliveries[0].update(cell=[1, 1, 1], measurement_delivery={})
+    elif mode == 'release':
+        handoff['release_gate'] = options['release'] = {'m2_sha': 'c' * 40}
+    if mode != 'seed':
+        deliveries[0]['runtime'] = runtime
+    if mode == 'managed':
+        handoff['deliveries'][0]['runtime'] = runtime
+    else:
+        handoff['deliveries'][0].pop('runtime')
+    with pytest.raises(ValueError, match='invalid_runtime_schema'):
+        dispatch_wave(*args, **options)
+    assert not calls and not (directory / 'wave-lab').exists()
+    assert not (directory / 'builds').exists()
+    assert not default_dispatcher().status()['active_leases']
 
 
 def test_paired_wave_retains_verified_report_and_replays_without_execution(wave, tmp_path):
@@ -646,7 +715,7 @@ def test_published_agent_report_recovers_without_repeating_measurements(wave, mo
 
         with monkeypatch.context() as patch:
             patch.setattr(LabManager, 'send', unavailable)
-            patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+            patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
             with pytest.raises(RuntimeError, match='Mailbox unavailable'):
                 dispatch_wave(*deepcopy(args))
         assert default_dispatcher().status()['active_leases'] == {}
@@ -676,7 +745,7 @@ def test_staged_agent_report_recovers_without_repeating_measurements(wave, monke
         return publish(agent, request_id, body, files)
 
     monkeypatch.setattr(LabAgent, '_publish_report', interrupted)
-    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
     if failed_posts == 3:
         with pytest.raises(RuntimeError, match='report collection pending'):
             dispatch_wave(*deepcopy(args))
@@ -716,7 +785,7 @@ def test_staged_standard_report_with_legacy_receipt_cannot_publish_on_retry(wave
         attempts.append(request_id)
         raise RemoteError('Mailbox unavailable before report publication', status=503)
 
-    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
     # Stage the envelope as the previous implementation would, then restart with provenance checks active.
     with monkeypatch.context() as legacy:
         legacy.setattr(gui_wave_lab, 'benchmark', legacy_benchmark)
@@ -772,7 +841,7 @@ def published_outage(wave, server, monkeypatch, request):
     with monkeypatch.context() as patch:
         # Make each runner read issue one GET instead of retrying inside the transport.
         patch.setattr(bluezone_wave_dispatch, 'RemoteMailbox', partial(RemoteMailbox, retries=1))
-        patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+        patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
         patch.setattr(_Handler, 'do_GET', unavailable)
         with pytest.raises(RuntimeError, match='503'):
             dispatch_wave(*deepcopy(args))
@@ -838,7 +907,7 @@ def test_cockpit_retries_only_collection_after_releasing_the_pair(published_outa
             waits.append(seconds)
 
     monkeypatch.setattr(LabManager, 'report', unavailable)
-    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=wait))
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=wait))
     receipt = dispatch_wave(*deepcopy(args), retry_collection=True)[-1]
     assert receipt['job_id'] == job.job_id and reads == [rid] * 4 and len(waits) == 1
     assert mailbox.requests() == [rid] and not calls and dispatcher.status()['active_leases'] == {}

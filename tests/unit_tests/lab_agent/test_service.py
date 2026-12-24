@@ -1,5 +1,6 @@
 import copy
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,10 +254,41 @@ class ServiceTests(unittest.TestCase):
         with host_lock(self.root / "target.lock"):
             pass
 
-    def test_orphan_pin_does_not_authorize_a_fresh_target(self):
-        self.agent.cache.pin("lost-journal-owner", [self.req["arms"][0]["model"]])
+    def test_startup_releases_only_unsubmitted_pins_after_clean_inventory(self):
+        self.agent.submit(self.req)
+        self.agent.cache.pin("orphan-attempt", [self.req["arms"][0]["model"]])
+        self.agent.reconcile()
+        self.agent.reconcile()
+        self.assertEqual(self.agent.cache.pin_owners(), [self.attempt])
+        self.assertTrue(self.j.readiness()["ready"])
+        with sqlite3.connect(self.j.path) as db:
+            self.assertEqual(
+                db.execute("SELECT action, reason FROM machine_audit").fetchall(),
+                [("release_orphan_pin", "orphan-attempt")],
+            )
+        self.assertTrue(self.agent.once())
+        self.assertEqual(self.backend.launches, 1)
+
+    def test_uncertain_inventory_keeps_the_orphan_pin_and_quarantines(self):
+        self.agent.cache.pin("orphan-attempt", [self.req["arms"][0]["model"]])
+        with patch.object(self.backend, "ownership_inventory", return_value=["existing-container"]):
+            self.agent.reconcile()
+        self.assertEqual(self.j.readiness()["state"], "quarantined")
+        self.assertEqual(self.agent.cache.pin_owners(), ["orphan-attempt"])
+
+    def test_scratch_leak_keeps_the_orphan_pin_and_quarantines(self):
+        self.agent.cache.pin("orphan-attempt", [self.req["arms"][0]["model"]])
+        (self.agent.scratch / "unknown").mkdir()
         self.agent.reconcile()
         self.assertEqual(self.j.readiness()["state"], "quarantined")
+        self.assertEqual(self.agent.cache.pin_owners(), ["orphan-attempt"])
+
+    def test_missing_docker_owner_is_not_a_clean_inventory(self):
+        self.agent.cache.pin("orphan-attempt", [self.req["arms"][0]["model"]])
+        self.agent.backend = docker.DockerBackend({})
+        self.agent.reconcile()
+        self.assertEqual(self.j.readiness()["state"], "quarantined")
+        self.assertEqual(self.agent.cache.pin_owners(), ["orphan-attempt"])
 
     def test_interrupted_finalization_requires_the_same_generation(self):
         self.agent.submit(self.req)

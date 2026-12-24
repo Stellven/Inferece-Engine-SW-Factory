@@ -1,8 +1,12 @@
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +14,73 @@ import pytest
 from deploy.lab_agent import spark_command_adapter as adapter
 from jiuwenswarm.factory import lab_build, lab_source_models, release
 from jiuwenswarm.factory.contract_v2 import schema_errors
+from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, _serve_once
+from jiuwenswarm.factory.lab_http import RemoteError
 from jiuwenswarm.factory.lab_manager import report_problems
+from test_lab_manager import good_report, lab_task, setup  # noqa: F401
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_timed_out_profiler_stops_server_even_when_it_ignores_sigterm(tmp_path, monkeypatch):
+    from test_lab_build import assert_processes_gone
+
+    nsys = tmp_path / "nsys"
+    nsys.write_text("""#!/bin/sh
+while [ "$1" != "-o" ]; do shift; done
+shift 2
+"$@" &
+echo "$$ $!" > "$PID_FILE"
+wait
+""")
+    server = tmp_path / "llama-server"
+    server.write_text("""#!/bin/sh
+trap '' TERM
+echo ready > "$READY"
+exec sleep 300
+""")
+    nsys.chmod(0o755)
+    server.chmod(0o755)
+    model = tmp_path / "model.gguf"
+    model.touch()
+    pids, ready = tmp_path / "pids", tmp_path / "ready"
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def await_server(_port, check_alive):
+        deadline = time.monotonic() + 3
+        while not (ready.exists() and pids.exists()):
+            check_alive()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    monkeypatch.setattr(adapter, "await_server", await_server)
+    monkeypatch.setattr(adapter, "_run_completion_request", Mock(side_effect=TimeoutError("probe timed out")))
+    result = adapter._run_nsys_profile_diagnostic(
+        llama_bin=server, model_path=model, prompt="hello", n_predict=4, ngl=0, context=128,
+        extra=(), env=dict(os.environ, PID_FILE=str(pids), READY=str(ready)), files_dir=tmp_path, stream=False,
+    )
+    assert result["status"] == "failed" and result["reason"] == "probe timed out"
+    profiler, engine = map(int, pids.read_text().split())
+    assert_processes_gone(profiler, engine)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_early_engine_exit_still_cleans_its_descendants(tmp_path):
+    from test_lab_build import assert_processes_gone
+
+    pids = tmp_path / "pids"
+    command = ["sh", "-c", 'sleep 300 & echo "$$ $!" > "$1"; exit 9', "sh", str(pids)]
+
+    def benchmark(_port, check_alive, _logs, _snapshot):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            check_alive()
+            time.sleep(0.01)
+        pytest.fail("Engine exit went undetected")
+
+    with pytest.raises(RuntimeError, match="llama-server exited early with code 9"):
+        adapter._run_llama_process(command, 0, tmp_path / "engine.log", None, benchmark)
+    engine, child = map(int, pids.read_text().split())
+    assert_processes_gone(engine, child)
 
 
 @pytest.fixture
@@ -891,7 +961,8 @@ def test_bluezone_compiled_preflight_initializes_each_selected_legacy_gpu(tmp_pa
         "lab_task": {"extensions": {"factory.lab-package-v2": {}}},
     }))
 
-    def run(argv, *, env, capture_output, text, timeout):
+    def run(argv, *, env, text, timeout):
+        assert timeout == 5
         assert argv[-1] == "2"
         assert env["CUDA_VISIBLE_DEVICES"] == f"{second},{first}"
         assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
@@ -901,7 +972,7 @@ def test_bluezone_compiled_preflight_initializes_each_selected_legacy_gpu(tmp_pa
                 pytest.fail("Preflight initialized a GPU without a lease")
         return adapter.subprocess.CompletedProcess(argv, 1, stderr="CUDA context initialization failed (46)")
 
-    monkeypatch.setattr(adapter.subprocess, "run", run)
+    monkeypatch.setattr(adapter, "run_process_group", run)
     assert adapter.preflight(package) == 3
     assert "native_gpu_not_ready: CUDA initialization failed" in capsys.readouterr().out
     with gpu_locks([first, second]):
@@ -961,3 +1032,161 @@ def test_bluezone_only_accepts_ifbench_evidence_import_without_gpu_pins(
         assert adapter.main() == 0
         run_package.assert_called_once()
     lease.assert_not_called()
+
+
+@pytest.fixture
+def queue(setup):
+    manager, _, subjects = setup
+    package_id = manager.compose('lt', lab_task(subjects))['package_id']
+    first, second = (manager.send('lt', package_id, key)['request_id'] for key in ('first', 'second'))
+    return LabAgent(manager.mailbox, 'cmd-lab', 'command'), first, second
+
+
+def test_timeout_and_broken_recovery_finish_once_and_drain_the_fifo(queue, tmp_path):
+    worker, first, second = queue
+    script = tmp_path / 'lab.py'
+    script.write_text(
+        'from pathlib import Path\nimport sys, time\n'
+        'out = Path(sys.argv[1])\n'
+        f'if out.parent.name == {first!r}: time.sleep(60)\n'
+        '(out / "files" / "samples").write_text("[1, 2]")\n'
+        f'(out / "report.json").write_text({json.dumps(good_report())!r})\n'
+    )
+    adapter = CommandAdapter(shlex.join([sys.executable, str(script), '{output}']), tmp_path / 'work',
+                             timeout_s=1, recover_command=shlex.join([sys.executable, '-c', 'raise SystemExit(1)']))
+    assert _serve_once(worker, adapter, print)
+    assert _serve_once(worker, adapter, print)
+    checkpoint = json.loads((adapter.work_root / first / 'command-state.json').read_text())
+    assert checkpoint['phase'] == 'finished'
+    thread = worker.mailbox.thread(first)
+    assert thread['state'] == 'failed'
+    reason = thread['messages'][-1]['body']['reason']
+    assert reason == checkpoint['failure']
+    assert 'exceeded 1 s' in reason and 'recovery' in reason and 'exit' in reason and '1' in reason
+    assert worker.mailbox.thread(second)['state'] == 'requested'
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(second)['state'] == 'accepted'
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(second)['state'] == 'reported'
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_recovery_timeout_is_checkpointed_before_retrying_a_failed_post(queue, tmp_path, monkeypatch, cancel):
+    worker, first, _ = queue
+    worker.accept(first)
+    worker.progress(first, 'lab command started')
+    if cancel:
+        worker.mailbox.post(first, 'factory', 'cancel', {})
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    recovered = []
+
+    def timeout(request_id):
+        recovered.append(request_id)
+        raise subprocess.TimeoutExpired(['recover', 'private-argument'], 60)
+
+    def unavailable(*args):
+        raise RemoteError('restarting', status=503)
+
+    monkeypatch.setattr(adapter, '_recover', timeout)
+    with monkeypatch.context() as outage:
+        outage.setattr(worker, 'fail', unavailable)
+        assert not _serve_once(worker, adapter, print)
+    checkpoint = json.loads((adapter.work_root / first / 'command-state.json').read_text())
+    assert checkpoint['phase'] == 'finished'
+    assert 'recovery' in checkpoint['failure'] and 'private-argument' not in checkpoint['failure']
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(first)['state'] == 'failed'
+    assert recovered == [first]
+
+
+@pytest.mark.parametrize('state', ['requested', 'accepted', 'running'])
+def test_consecutive_local_errors_retire_only_the_poisoned_request(queue, tmp_path, monkeypatch, state):
+    worker, first, second = queue
+    if state in ('accepted', 'running'):
+        worker.accept(first)
+    if state == 'running':
+        worker.progress(first, 'starting')
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    step = adapter.step
+
+    def broken(agent, rid, package, thread):
+        if rid == first:
+            raise RuntimeError('private diagnostics')
+        return step(agent, rid, package, thread)
+
+    monkeypatch.setattr(adapter, 'step', broken)
+    for _ in range(2):
+        assert not _serve_once(worker, adapter, print)
+        assert worker.mailbox.thread(first)['state'] == state
+    assert _serve_once(worker, adapter, print)
+    thread = worker.mailbox.thread(first)
+    assert thread['state'] == ('rejected' if state == 'requested' else 'failed')
+    assert 'RuntimeError' in thread['messages'][-1]['body']['reason']
+    assert 'private diagnostics' not in thread['messages'][-1]['body']['reason']
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(second)['state'] == 'accepted'
+
+
+def test_retryable_outages_and_busy_polls_do_not_poison_the_fifo(queue, tmp_path, monkeypatch):
+    worker, first, second = queue
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    events = [RemoteError('restarting', status=503)] * 4 + [ValueError(), ValueError(), None, ValueError()]
+
+    def intermittent(agent, rid, package, thread):
+        if events:
+            error = events.pop(0)
+            if error:
+                raise error
+            return None
+        return agent.accept(rid)
+
+    monkeypatch.setattr(adapter, 'step', intermittent)
+    while events:
+        assert not _serve_once(worker, adapter, print)
+        assert worker.mailbox.thread(first)['state'] == worker.mailbox.thread(second)['state'] == 'requested'
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(first)['state'] == 'accepted'
+
+
+@pytest.mark.parametrize('other_owner', [False, True])
+def test_unreadable_accepted_package_is_failed_only_by_its_owner(queue, tmp_path, monkeypatch, other_owner):
+    worker, first, second = queue
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    owner = LabAgent(worker.mailbox, 'other') if other_owner else worker
+    owner.accept(first)
+    worker.mailbox.set_delivery_readiness(second, False, 'hold')
+    package = worker.mailbox.package
+
+    def unreadable(rid):
+        if rid == first:
+            raise ValueError('invalid local package')
+        return package(rid)
+
+    monkeypatch.setattr(worker.mailbox, 'package', unreadable)
+    for _ in range(3):
+        _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(first)['state'] == ('accepted' if other_owner else 'failed')
+    assert worker.mailbox.thread(second)['state'] == 'requested'
+
+
+def test_terminal_post_outage_does_not_repeat_an_exhausted_step(queue, tmp_path, monkeypatch):
+    worker, first, _ = queue
+    adapter = CommandAdapter('unused', tmp_path / 'work')
+    worker.accept(first)
+    attempts = []
+
+    def broken(agent, rid, package, thread):
+        attempts.append(rid)
+        raise ValueError('permanent')
+
+    def unavailable(*args):
+        raise RemoteError('restarting', status=503)
+
+    monkeypatch.setattr(adapter, 'step', broken)
+    with monkeypatch.context() as outage:
+        outage.setattr(worker, 'fail', unavailable)
+        for _ in range(3):
+            assert not _serve_once(worker, adapter, print)
+    assert _serve_once(worker, adapter, print)
+    assert worker.mailbox.thread(first)['state'] == 'failed'
+    assert attempts == [first] * 3

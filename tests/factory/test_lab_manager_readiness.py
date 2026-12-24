@@ -266,11 +266,12 @@ def test_pre_dispatch_rejects_missing_model_recipe_and_profile_mismatch(tmp_path
         assert _http_json(manifest_url, method="PUT", body=pinned, token=FACTORY)[0] == 201
         assert mgr.req_custody["labreq-8888888888888888"]["pack_manifest_sha256"] == "c" * 64
 
-        # 6. RemoteMailbox gets immediate 412 RemoteError when target advertises ready=False
+        # 6. A temporarily unready target remains eligible for a later retry.
         health_state["body"]["readiness"] = {"ready": False, "issues": ["disk_low"]}
         rm = RemoteMailbox(gw_url, token=FACTORY, cache=tmp_path / "rm-cache", retries=3)
-        with pytest.raises(RemoteError, match="412.*disk_low"):
+        with pytest.raises(RemoteError, match="503.*disk_low") as rejected:
             rm.open_request("labreq-5555555555555555", pkg_mimo)
+        assert rejected.value.retryable
     finally:
         gw_srv.shutdown()
         target_srv.shutdown()

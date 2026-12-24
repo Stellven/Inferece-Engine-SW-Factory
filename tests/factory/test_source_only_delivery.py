@@ -28,7 +28,7 @@ from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
 from test_lab_control_e2e import code_ready, control_system, dispatch as lc_dispatch, execute as lc_execute  # noqa: F401
 from test_lab_control_policy import policy_setup  # noqa: F401
-from test_lab_manager import build, good_report, lab_task
+from test_lab_manager import build, lab_task, source_report, source_task
 from test_node_contracts import finalize_planned_node, tiny_nodes, write_contract
 from test_node_kit_fixtures import contract_capsules  # noqa: F401
 
@@ -263,13 +263,13 @@ def test_lm01_staged_release_source_only_bypass_and_strict_image_guard(tmp_path,
 
         bundled = manager.source_bundle(task_id, root, base, include_base=True)
         src_subjects = dict(stock=dict(kind='stock', identity=dict(name='stock')), cache=bundled['subject'])
-        composed = manager.compose(task_id, lab_task(src_subjects), contract_id=path, node_id='deliver')
+        composed = manager.compose(task_id, source_task(src_subjects['cache']), contract_id=path, node_id='deliver')
         assert composed['package_id'].startswith('labpkg-')
 
         # Invalid source artifact_id is refused
         bad_source = dict(bundled['subject'], identity=dict(bundled['subject']['identity'], artifact_id='missing-art'))
         with pytest.raises(ValueError, match='no such stored artifact'):
-            manager.compose(task_id, lab_task(dict(stock=src_subjects['stock'], cache=bad_source)),
+            manager.compose(task_id, source_task(bad_source),
                             contract_id=path, node_id='deliver')
 
         # container_image arms still strictly require the accepted factory_stage verifier artifact
@@ -294,11 +294,11 @@ def test_lm02_idem_key_idempotency_content_conflict_and_queued_requests(tmp_path
 
         (root / 'engine.c').write_text('int version(void) { return 10; }\n', encoding='utf-8')
         b1 = manager.source_bundle('lm02', root, base, include_base=True)
-        p1 = manager.compose('lm02', lab_task(dict(stock=dict(kind='stock', identity=dict(name='s')), cache=b1['subject'])))['package_id']
+        p1 = manager.compose('lm02', source_task(b1['subject']))['package_id']
 
         (root / 'engine.c').write_text('int version(void) { return 11; }\n', encoding='utf-8')
         b2 = manager.source_bundle('lm02', root, base, include_base=True)
-        p2 = manager.compose('lm02', lab_task(dict(stock=dict(kind='stock', identity=dict(name='s')), cache=b2['subject'])))['package_id']
+        p2 = manager.compose('lm02', source_task(b2['subject']))['package_id']
         assert p1 != p2
 
         # Run-scoped Manager sends share a key across packages. Legacy addresses include the package.
@@ -409,7 +409,7 @@ def test_lm03_exact_routing_out_of_order_collect_and_custody_intact_on_failure(
             shipped = manager.source_bundle(tid, root, base, include_base=True)
             pkg_id = manager.compose(
                 tid,
-                lab_task(dict(stock=shipped['subject'], cache=shipped['subject'])),
+                source_task(shipped['subject']),
                 contract_id=contract_a if tid == 'task-a' else contract_b,
                 node_id=nid,
             )['package_id']
@@ -432,10 +432,10 @@ def test_lm03_exact_routing_out_of_order_collect_and_custody_intact_on_failure(
             agent.accept(sent[key])
         b1_pkg = agent.mailbox.package(sent['B1'])
         head_tree = b1_pkg['subjects']['cache']['payload']['head_tree']
-        b1_report = dict(good_report(), builds=dict(stock=dict(head_tree=head_tree), cache=dict(head_tree=head_tree)))
+        b1_report = dict(source_report(), builds=dict(cache=dict(head_tree=head_tree)))
         agent.report(sent['B1'], b1_report, {'samples': samples})
         agent.fail(sent['A2'], 'OOM during benchmark')
-        a1_report = dict(good_report(), outcome='failed', summary='parity mismatch',
+        a1_report = dict(source_report(), outcome='failed', summary='parity mismatch',
                          checks=[dict(test_id='parity', check='gate_unset_parity', arm='C3', verdict='fail')])
         agent.report(sent['A1'], a1_report, {'samples': samples})
 
@@ -489,8 +489,7 @@ def test_lc02_lc03_spark_turnover_while_collection_paused_and_teardown_quarantin
             code['code_id'],
             req,
             lineage=lineage(),
-            arm_subjects=dict(A='base', B='candidate'),
-            subjects=dict(base=code['source']['subject']),
+            arm_subjects=dict(B='candidate'),
         )
         assert res['ack'], res
         return res['run_id']

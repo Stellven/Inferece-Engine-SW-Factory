@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -17,6 +19,8 @@ from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, export_sealed_wave_bundle, plan_dimensional_wave
+
+from test_lab_device_dispatch import PC, cluster, package as device_package, rid  # noqa: F401
 
 GPU = 'GPU-8541770f-4028-4dfb-ae75-2bfa8452646f'
 TARGET = 'bluezone-sm89'
@@ -254,3 +258,158 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, work
     assert profile['launch_overhead_ms'] is None and profile['calibration'] == 'modeled'
     with pytest.raises(ValueError):
         _profile_decode(dict(payload, profile_context=dict(spec['context'], parent_sha256='9'*64)))
+
+
+def _source_candidate(n):
+    pkg = device_package(n, PC)
+    pkg.update(schema='factory.lab-package/1', runtime={})
+    pkg['origin'].update(campaign_id='campaign', wave_id='wave-1', combo_id=f'combo-{n}')
+    pkg['subjects'] = {'patch': dict(kind='source', identity=dict(head_tree='a' * 40),
+                                   payload=dict(format='source-bundle'))}
+    pkg['lab_task'] = dict(arms={'candidate': dict(subject='patch')},
+                           tests=[dict(arms=['candidate'])])
+    seed = 'wave-1' + f'combo-{n}' + 'a' * 40 + '{}'
+    pkg['idempotency_key'] = hashlib.sha256(seed.encode()).hexdigest()[:32]
+    return pkg
+
+
+def _submit_to_manager(api, n, body, *, publish=False):
+    path = 'messages' if publish else 'package'
+    request = Request(f'{api.url}/v1/requests/{rid(n)}/{path}', method='POST' if publish else 'PUT',
+                      data=canonical(body).encode(), headers={'Authorization': 'Bearer factory',
+                                                            'Content-Type': 'application/json'})
+    try:
+        response = urlopen(request, timeout=5)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        if response.status == 503:
+            assert int(response.headers['Retry-After']) > 0
+        return response.status, json.load(response)
+
+
+@pytest.mark.parametrize('arms', [0, 2, 3])
+def test_invalid_source_never_reaches_dispatch(cluster, arms):
+    manager, api, workers = cluster
+    pkg = _source_candidate(1)
+    pkg['lab_task']['arms'] = {f'cand-{i}': {'subject': 'patch'} for i in range(arms)}
+    status, error = _submit_to_manager(api, 1, pkg)
+    assert status == 400 and error['code'] == 'invalid_arm_count'
+    assert not manager.dispatcher.inbox.requests()
+    assert not manager.dispatcher.queue.pending()
+    assert all(not box.requests() for box in workers.values())
+
+
+@pytest.mark.parametrize('runtime', [None, [], {'unknown': 1}, {'switches': {'BAD': '1'}}])
+def test_bad_runtime_rejected_before_staging(cluster, runtime):
+    manager, api, _ = cluster
+    status, error = _submit_to_manager(api, 1, dict(_source_candidate(1), runtime=runtime))
+    assert status == 400 and error['code'] == 'invalid_runtime_schema'
+    assert not manager.dispatcher.inbox.requests()
+
+
+def test_individual_candidates_are_fifo_and_identity_bound(cluster):
+    manager, api, _ = cluster
+    for n in (3, 1, 2):
+        pkg = _source_candidate(n)
+        body = dict(type='request', body={'package_id': pkg['package_id']})
+        assert _submit_to_manager(api, n, pkg) == (200, {'created': True})
+        posted = _submit_to_manager(api, n, body, publish=True)
+        assert posted[0] == 200
+        assert _submit_to_manager(api, n, pkg) == (200, {'created': False})
+        assert _submit_to_manager(api, n, body, publish=True) == posted
+    queue = manager.dispatcher.queue
+    assert [row['request_id'] for row in queue.pending()] == [rid(3), rid(1), rid(2)]
+    changed = dict(_source_candidate(1), package_id='modified')
+    for n in (1, 4):
+        status, error = _submit_to_manager(api, n, changed)
+        assert status == 409 and error['code'] == 'idempotency_conflict'
+    status, error = _submit_to_manager(api, 1, dict(type='request', body={'changed': True}), publish=True)
+    assert status == 409 and error['code'] == 'idempotency_conflict'
+    assert len(queue.pending()) == 3
+    assert not manager.dispatcher.metadata(rid(4))
+
+
+def test_compiled_comparison_requires_one_sealed_pair(tmp_path):
+    box = Mailbox(tmp_path)
+    pkg = _source_candidate(1)
+    pkg['subjects'] = {'stock': dict(kind='stock', identity={'id': 'sha256:' + 'b' * 64}),
+                       'engine': dict(kind='container_image', identity={'head_tree': 'a' * 40})}
+    pair = dict(base='stock', candidate='candidate')
+    pkg['lab_task'] = dict(extensions={'factory.lab-package-v2': {}},
+                           arms={'stock': dict(subject='stock', role='baseline'),
+                                 'candidate': dict(subject='engine', role='candidate')},
+                           tests=[dict(arms=['stock', 'candidate'], compare=pair)])
+    pkg['lab_task']['extensions']['factory.wave-comparison'] = dict(
+        baseline=dict(id='stock', executable_sha256='b' * 64))
+    pkg['release'] = dict(document=dict(engine=dict(executable=dict(sha256='c' * 64)),
+                                        launch=dict(arms={'stock': {}, 'candidate': {}})))
+    assert box.open_request(rid(1), pkg)
+    for mutate in (lambda p: p['lab_task']['tests'][0].pop('compare'),
+                   lambda p: p['lab_task']['tests'][0]['compare'].update(base='candidate'),
+                   lambda p: p['lab_task']['tests'][0]['arms'].reverse(),
+                   lambda p: p['lab_task']['arms'].pop('stock'),
+                   lambda p: p['release']['document']['launch']['arms'].pop('stock'),
+                   lambda p: p['subjects']['stock']['identity'].clear(),
+                   lambda p: p['lab_task']['extensions'].pop('factory.wave-comparison'),
+                   lambda p: p['lab_task']['extensions']['factory.wave-comparison']['baseline'].clear(),
+                   lambda p: p['release']['document']['engine']['executable'].update(sha256='b' * 64),
+                   lambda p: p['release']['document']['engine'].clear()):
+        bad = copy.deepcopy(pkg)
+        mutate(bad)
+        with pytest.raises(ValueError, match='invalid_arm_count'):
+            Mailbox(tmp_path / 'bad').open_request(rid(2), bad)
+
+
+def test_submission_checks_what_the_agent_will_build_and_launch(cluster):
+    manager, api, _ = cluster
+    pkg = _source_candidate(1)
+    pkg['subjects']['patch']['payload']['head_tree'] = 'f' * 40
+    assert _submit_to_manager(api, 1, pkg)[0] == 400
+    pkg = _source_candidate(1)
+    pkg['lab_task']['arms']['candidate']['args'] = ['--port', '8080']
+    status, error = _submit_to_manager(api, 1, pkg)
+    assert (status, error['code']) == (400, 'invalid_runtime_schema')
+    pkg = _source_candidate(1)
+    del pkg['lab_task']['arms']
+    assert _submit_to_manager(api, 1, pkg)[0] == 400
+    pkg = _source_candidate(1)
+    del pkg['origin']['combo_id']
+    assert _submit_to_manager(api, 1, pkg)[0] == 400
+    assert not manager.dispatcher.inbox.requests()
+
+
+def test_key_and_message_replay_survive_mailbox_restart(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pkg = _source_candidate(1)
+    body = {'package_id': pkg['package_id']}
+
+    def publish(_):
+        box = Mailbox(tmp_path)
+        box.open_request(rid(1), pkg)
+        return box.post(rid(1), 'factory', 'request', body)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        messages = list(pool.map(publish, range(8)))
+    assert all(message == messages[0] for message in messages)
+    box = Mailbox(tmp_path)
+    assert len(box.delivery_queue()) == 1
+    assert len(box.thread(rid(1))['messages']) == 1
+    with pytest.raises(ValueError, match='idempotency_conflict'):
+        box.open_request(rid(2), pkg)
+    with pytest.raises(ValueError, match='idempotency_conflict'):
+        box.post(rid(1), 'factory', 'request', dict(body, changed=True))
+
+
+def test_device_queue_saturation_is_retryable(cluster):
+    manager, api, _ = cluster
+    manager.dispatcher.queue.capacity = 1
+    for n in (1, 2):
+        assert _submit_to_manager(api, n, _source_candidate(n))[0] == 200
+    assert _submit_to_manager(api, 1, {'type': 'request'}, publish=True)[0] == 200
+    status, err = _submit_to_manager(api, 2, {'type': 'request'}, publish=True)
+    assert (status, err['code']) == (503, 'target_busy')
+    assert not api.latest(rid(2), 'request')
+    api.post(rid(1), 'factory', 'cancel', {})
+    assert _submit_to_manager(api, 2, {'type': 'request'}, publish=True)[0] == 200

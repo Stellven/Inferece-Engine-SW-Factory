@@ -72,11 +72,26 @@ def test_invalid_source_never_reaches_assemble(tmp_path, monkeypatch, mode, cont
     with pytest.raises(ValueError, match=error):
         gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, mode)
     assemble.assert_not_called()
+    # A newly added file needs no cold import of the engine's Git history to reject it.
+    assert not (tmp_path / 'cache' / 'git').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The isolated build CLI requires Linux prctl')
+def test_isolated_runtime_error_survives_wave_diagnostic_limit(tmp_path):
+    bundle = _bundle(tmp_path, b'{"LLAMA_BLUEZONE_CUDA_DECODE":true}')
+    result = subprocess.run([sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_lab', 'build',
+                             bundle, tmp_path / 'cache', tmp_path, 'managed'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode
+    # lab_python retains the last 600 characters. The wave saves the first 600 including its prefix.
+    error = f'Isolated lab process failed: {result.stderr[-600:].strip()}'
+    assert 'LLAMA_BLUEZONE_CUDA_DECODE' in error[:600]
 
 
 @pytest.mark.parametrize('base,content,expected', [
     (None, json.dumps(VALID).encode(), VALID),
     (b'{"bad":true}', b'{}', {}),
+    (b'{}', json.dumps(VALID).encode(), VALID),
     (b'{"bad":true}', None, None),
     (json.dumps(VALID).encode(), json.dumps(VALID).encode(), VALID),
     (None, None, None),
@@ -92,6 +107,15 @@ def test_build_uses_final_tree_even_when_no_cached_checkout_exists(tmp_path, mon
     assert receipt.get('runtime') == expected
     assert ('runtime' in receipt) == (expected is not None)
     assert receipt['runtime_libraries'] == {}
+
+
+@pytest.mark.parametrize('base', [b'{}', b'{"env":{"LLAMA_DEBUG_KERNEL":"1"}}'], ids=['modified', 'inherited'])
+def test_bad_runtime_still_checked_against_base(tmp_path, monkeypatch, base):
+    bundle = _bundle(tmp_path, b'{"env":{"LLAMA_DEBUG_KERNEL":"1"}}', base=base)
+    monkeypatch.setattr(lab_build, 'assemble', lambda *a, **kw: pytest.fail('unexpected compile'))
+    with pytest.raises(ValueError, match='LLAMA_DEBUG_KERNEL'):
+        gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, 'managed')
+    assert (tmp_path / 'cache' / 'git').is_dir()
 
 
 def test_executable_runtime_file_rejected_before_build(tmp_path, monkeypatch):

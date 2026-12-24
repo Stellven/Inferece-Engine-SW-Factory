@@ -15,6 +15,7 @@ import { ReplayLabel } from './views/NodeEvidence';
 import { CorrectionRecord, CorrectionSequence } from './views/CorrectionSequence';
 import { correctionStatusAt } from './views/correctionModel';
 import { hasAdvisoryReviews, outputCheckCounts } from './views/checkModel';
+import { safeIsoTimestamp } from './cockpit/CockpitErrorBoundary';
 import { revisionEvent } from './views/nodeEvidenceModel';
 import './story.css';
 
@@ -564,10 +565,12 @@ export function RunOverview({
           <ol className="factory-timeline" data-testid="factory-runs-timeline">
             {groups.map(({ event, count }, index) => {
               const shown = presentEvent(event);
+              const createdIso = safeIsoTimestamp(event.created, '');
+              const createdMs = createdIso ? Date.parse(createdIso) : Number.NaN;
               return (
                 <li key={`${event.id}-${index}`} data-testid="factory-runs-event" data-variant={event.id}>
-                  <time dateTime={new Date(event.created * 1000).toISOString()}>
-                    {dateFormat.format(event.created * 1000)}
+                  <time dateTime={createdIso || undefined}>
+                    {Number.isFinite(createdMs) ? dateFormat.format(createdMs) : '—'}
                   </time>
                   <strong data-testid="factory-runs-event-title">
                     {shown.title}

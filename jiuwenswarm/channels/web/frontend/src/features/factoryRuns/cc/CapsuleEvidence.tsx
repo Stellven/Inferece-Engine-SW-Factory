@@ -7,6 +7,7 @@ import { AnalysisData } from './AnalysisData';
 import { Integrity, StructuredData } from './CapsuleMaterial';
 import { isRecord, numericColumns, readableName, tableData } from './capsuleModel';
 import { type CopyKey, useCapsuleCopy } from './copy';
+import { safeIsoTimestamp } from '../cockpit/CockpitErrorBoundary';
 import { nodeHref, recordHref, runHref } from './navigation';
 
 export function CapsuleNodeActivity({ capsule }: { capsule: CapsuleDetail }) {
@@ -147,16 +148,21 @@ export function Receipt({
             <code>{receipt.release || '—'}</code>
           </dd>
         </div>
-        {receipt.created > 0 && (
-          <div>
-            <dt>{copy('recorded')}</dt>
-            <dd>
-              <time dateTime={new Date(receipt.created * 1000).toISOString()}>
-                {new Date(receipt.created * 1000).toLocaleString()}
-              </time>
-            </dd>
-          </div>
-        )}
+        {(() => {
+          if (!(receipt.created > 0)) return null;
+          const recordedIso = safeIsoTimestamp(receipt.created, '');
+          if (!recordedIso) return null;
+          return (
+            <div>
+              <dt>{copy('recorded')}</dt>
+              <dd>
+                <time dateTime={recordedIso}>
+                  {new Date(recordedIso).toLocaleString()}
+                </time>
+              </dd>
+            </div>
+          );
+        })()}
       </dl>
       {(!receipt.release || receipt.release !== capsule.digest) && (
         <p className="cc-alert">{copy(receipt.release ? 'differentRelease' : 'receiptReleaseUnknown')}</p>

@@ -367,14 +367,129 @@ class WaveExecutor:
             'FACTORY_CONTINUOUS_RUN_ROOT', DEFAULT_ROOT,
         )
         self._process_lock = threading.Lock()
-        self._processes: set[subprocess.Popen] = set()
+        self._processes: dict[str, tuple[subprocess.Popen, Path, str | None]] = {}
+        self._cancelled_campaigns: set[str] = set()
         self._closed = False
 
     @staticmethod
+    def _popen_session_kwargs() -> dict:
+        if os.name == 'nt':
+            return {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
+        return {'start_new_session': True}
+
+    @staticmethod
     def _terminate(process):
+        if os.name == 'nt':
+            try:
+                subprocess.run(
+                    ['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
+            return
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    @classmethod
+    def _terminate_graceful(cls, process: subprocess.Popen, *, grace_s: float = 3.0) -> None:
+        timeout = max(0.0, float(grace_s))
+        if os.name == 'nt':
+            if process.poll() is None:
+                soft_ok = False
+                try:
+                    res = subprocess.run(
+                        ['taskkill', '/PID', str(process.pid), '/T'],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        timeout=5,
+                    )
+                    soft_ok = res.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    soft_ok = False
+                if soft_ok and timeout > 0:
+                    try:
+                        process.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if process.poll() is None or not soft_ok:
+                    cls._terminate(process)
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                cls._terminate(process)
+            return
+
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    return
+                except PermissionError:
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        cls._terminate(process)
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+    @staticmethod
+    def _worker_pid_path(directory: Path) -> Path:
+        return directory / 'worker-pid.json'
+
+    @classmethod
+    def _write_worker_pid(
+        cls,
+        directory: Path,
+        *,
+        pid: int,
+        campaign_id: str,
+        wave: str,
+        attempt_id: str | None,
+    ) -> None:
+        target = cls._worker_pid_path(directory)
+        if directory.is_symlink() or target.is_symlink():
+            return
+        try:
+            write_json(target, {
+                'pid': int(pid),
+                'pgid': int(pid),
+                'campaign_id': campaign_id,
+                'wave_id': wave,
+                'attempt_id': attempt_id,
+                'started_at': time.time(),
+            })
+        except OSError:
+            pass
+
+    @classmethod
+    def _clear_worker_pid(cls, directory: Path) -> None:
+        target = cls._worker_pid_path(directory)
+        try:
+            if target.exists() and not target.is_symlink():
+                target.unlink()
+        except OSError:
             pass
 
     @staticmethod
@@ -391,11 +506,35 @@ class WaveExecutor:
         for root in roots:
             dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id), cancelled=cancelled)
 
+    def cancel(self, campaign_id: str, *, grace_s: float = 3.0) -> bool:
+        with self._process_lock:
+            entry = self._processes.pop(campaign_id, None)
+            if entry is None:
+                return False
+            self._cancelled_campaigns.add(campaign_id)
+        proc, directory, attempt_id = entry
+        try:
+            self._terminate_graceful(proc, grace_s=grace_s)
+        finally:
+            self._clear_worker_pid(directory)
+        try:
+            self._abandon_dispatch(directory, attempt_id, cancelled=True)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        return True
+
+    def was_cancelled(self, campaign_id: str) -> bool:
+        with self._process_lock:
+            return campaign_id in self._cancelled_campaigns
+
     def close(self):
         with self._process_lock:
             self._closed = True
-            for proc in list(self._processes):
-                self._terminate(proc)
+            entries = list(self._processes.values())
+            self._processes.clear()
+        for proc, directory, _attempt_id in entries:
+            self._terminate(proc)
+            self._clear_worker_pid(directory)
 
     def reviewer_blocker(self):
         configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip().lower()
@@ -482,15 +621,24 @@ class WaveExecutor:
                 env['PYTHONPATH'] = str(ROOT)
                 launch['cwd'] = ROOT
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
+            campaign_id = campaign['campaign_id']
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:
                     if self._closed:
                         raise RuntimeError('Cockpit is shutting down')
+                    self._cancelled_campaigns.discard(campaign_id)
                     child = subprocess.Popen(
-                        [*command, str(request), str(outcome)], env=env, start_new_session=True,
+                        [*command, str(request), str(outcome)], env=env, **self._popen_session_kwargs(),
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
                     )
-                    self._processes.add(child)
+                    self._processes[campaign_id] = (child, directory, identity.get('attempt_id'))
+                    self._write_worker_pid(
+                        directory,
+                        pid=child.pid,
+                        campaign_id=campaign_id,
+                        wave=wave,
+                        attempt_id=identity.get('attempt_id'),
+                    )
                 timed_out = False
                 try:
                     code = child.wait(timeout=timeout)
@@ -500,9 +648,13 @@ class WaveExecutor:
                     code = child.wait()
                 finally:
                     self._terminate(child)
+                    self._clear_worker_pid(directory)
                     with self._process_lock:
-                        self._processes.discard(child)
-                    if timed_out or child.returncode:
+                        tracked = self._processes.get(campaign_id)
+                        if tracked is not None and tracked[0] is child:
+                            self._processes.pop(campaign_id, None)
+                        cancelled_by_stop = campaign_id in self._cancelled_campaigns
+                    if not cancelled_by_stop and (timed_out or child.returncode):
                         try:
                             # A normal error exit can leave a published report awaiting collection.
                             self._abandon_dispatch(directory, identity.get('attempt_id'),
@@ -2421,6 +2573,7 @@ def main():
         identity = {key: spec[key] for key in ('wave_id', 'campaign_id', 'iteration', 'attempt_id') if key in spec}
         result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage))
     except GateError as exc:
+        on_stage('failed')
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
@@ -2432,11 +2585,16 @@ def main():
             if evidence.get('stage') == stage and 'stage_status' in evidence:
                 failure.update(evidence)
         failure['error'] = failure.pop('reason')
+        on_stage('failed')
         write_json(output, dict(identity, status='failed', finished_at=time.time(), **failure))
         return 1
     if result['status'] == 'failed':
+        on_stage('failed')
         write_json(output, dict(result, **identity, finished_at=time.time()))
         return 1
+    terminal_stage = 'completed' if result.get('status') == 'completed' else stage
+    if result.get('status') == 'completed':
+        on_stage(terminal_stage)
     write_json(output, dict(result, **identity))
     return 0
 

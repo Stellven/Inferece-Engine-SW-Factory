@@ -115,12 +115,24 @@ def _lab_has_wave_candidates(directory, wave_id: str | None) -> bool:
     return False
 
 
+_TERMINAL_STAGES = ('completed', 'failed')
+
+
 def _stage(directory, identity):
-    if (type(identity.get('iteration')) is int
-            and all(isinstance(identity.get(k), str) and identity[k] for k in ('campaign_id', 'wave_id', 'attempt_id'))):
+    has_identity = (
+        type(identity.get('iteration')) is int
+        and all(isinstance(identity.get(k), str) and identity[k] for k in ('campaign_id', 'wave_id', 'attempt_id'))
+    )
+    if has_identity:
+        with suppress(FileNotFoundError, ValueError):
+            result = _read(directory, 'wave-result.json')
+            if (result.get('status') in _TERMINAL_STAGES
+                    and result.get('terminal', True) is True
+                    and _matches(result, identity, required=True)):
+                return dict(stage=result['status'])
         with suppress(FileNotFoundError):
             marker = _read(directory, 'wave-stage.json')
-            if _matches(marker, identity, required=True) and marker.get('stage') in STAGES:
+            if _matches(marker, identity, required=True) and marker.get('stage') in (*STAGES, *_TERMINAL_STAGES):
                 stage, folder = marker['stage'], marker.get('run_id')
                 prefix = {'intent': 'intent', 'planner': 'plan'}.get(stage)
                 if prefix and isinstance(folder, str) and re.fullmatch(prefix + r'-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}', folder):
@@ -191,6 +203,17 @@ def observe_start(root, row, *, managed):
                         if valid_time(finished) and finished >= row['started_at']:
                             row['finished_at'] = finished
                         return row
+                    if (result.get('status') == 'completed' and result.get('terminal', True) is True
+                            and _matches(result, identity, required=True) and not result.get('error')):
+                        # Only certified wave-result.json (never private worker-result.json) completes a wave.
+                        certified = _read(fd, 'wave-result.json')
+                        if (certified.get('status') == 'completed' and certified.get('terminal', True) is True
+                                and _matches(certified, identity, required=True) and not certified.get('error')):
+                            row.update(stage='completed', status='completed', terminal=True)
+                            finished = certified.get('finished_at')
+                            if valid_time(finished) and finished >= row['started_at']:
+                                row['finished_at'] = finished
+                            return row
             row.update(_stage(fd, identity))
     except (OSError, ValueError, RecursionError):
         pass
@@ -280,7 +303,7 @@ def _attempt(directory, attempt_id, campaign_id, waves, expected_wave):
     if status == 'failed' and isinstance(result.get('error'), str):
         row.update(failed_result(result))
     elif status == 'completed' and result.get('wave_id') == wave and not result.get('error'):
-        row['stage'] = 'lab'
+        row['stage'] = 'completed'
     else:
         return None
     finished = result.get('finished_at')

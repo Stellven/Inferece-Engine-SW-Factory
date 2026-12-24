@@ -135,9 +135,14 @@ class Store:
         result = cls.__new__(cls)
         result.home = Path(home).expanduser().resolve()
         result.fault = None
-        result._db = sqlite3.connect((result.home / 'factory.sqlite').as_uri() + '?mode=ro', uri=True)
+        result._db = sqlite3.connect(
+            (result.home / 'factory.sqlite').as_uri() + '?mode=ro',
+            uri=True,
+            timeout=5.0,
+        )
         try:
             result._db.row_factory = sqlite3.Row
+            result._db.execute('PRAGMA busy_timeout=5000')
             result._db.execute('PRAGMA query_only=ON')
             result._db.execute('BEGIN')
             result._load_json_columns()

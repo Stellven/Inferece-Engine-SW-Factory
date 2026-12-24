@@ -517,6 +517,15 @@ def _target_identity(target: dict[str, Any]) -> dict[str, Any]:
     return ident if isinstance(ident, dict) and "family" in ident and "hw_key" in ident else compute_target_identity(target)
 
 
+def _is_model_agnostic_doc(model_doc: dict[str, Any] | None) -> bool:
+    if not isinstance(model_doc, dict):
+        return False
+    for stmt in model_doc.get("statements") or ():
+        if isinstance(stmt, dict) and stmt.get("property") == "model_agnostic" and stmt.get("value") is True:
+            return True
+    return False
+
+
 def build_binding_catalog(ws: Any, *, dynamic_models: Any = None) -> dict[str, Any]:
     """Build a lightweight target-binding catalog directly from ``ws`` with zero ``check_spec`` overhead."""
     eff_ws = ws
@@ -542,19 +551,24 @@ def build_binding_catalog(ws: Any, *, dynamic_models: Any = None) -> dict[str, A
         given = sp["given"]
         m_doc = models_by_id.get(given["model"])
         h_doc = hardwares.get(given["hardware"])
+        model_agnostic = _is_model_agnostic_doc(m_doc)
         raw_ckpt = _raw_val((sp.get("delivery") or {}).get("model_checkpoint")) if isinstance(sp.get("delivery"), dict) else ""
         ckpt = raw_ckpt if isinstance(raw_ckpt, str) else ""
         dyn = dynamic_meta.get(sp["id"])
         aliases = (
-            dynamic_target_aliases(
-                sp["id"],
-                given["model"],
-                label=str(dyn.get("label") or ""),
-                pack_id=str(dyn.get("pack_id") or ""),
-                checkpoint=ckpt,
+            set()
+            if model_agnostic
+            else (
+                dynamic_target_aliases(
+                    sp["id"],
+                    given["model"],
+                    label=str(dyn.get("label") or ""),
+                    pack_id=str(dyn.get("pack_id") or ""),
+                    checkpoint=ckpt,
+                )
+                if dyn is not None
+                else (extract_aliases(sp["id"], checkpoint=ckpt) | extract_aliases(given["model"]))
             )
-            if dyn is not None
-            else (extract_aliases(sp["id"], checkpoint=ckpt) | extract_aliases(given["model"]))
         )
         entry: dict[str, Any] = {
             "id": sp["id"], "model": given["model"],
@@ -562,6 +576,7 @@ def build_binding_catalog(ws: Any, *, dynamic_models: Any = None) -> dict[str, A
             "checkpoint": ckpt, "hardware": given["hardware"],
             "hardware_title": h_doc["title"] if h_doc else given["hardware"],
             "aliases": aliases,
+            **({"model_agnostic": True} if model_agnostic else {}),
             **({"dynamic": True, "dynamic_pack_id": dyn.get("pack_id"), "dynamic_quant": dyn.get("quant"), "dynamic_source": dyn.get("source")} if dyn is not None else {}),
         }
         entry["identity"] = compute_target_identity(entry)
@@ -588,7 +603,7 @@ def _score_aliases(text_low: str, aliases: set[str]) -> int:
 
 
 def _catalog_families_and_aliases(catalog: dict[str, Any]) -> tuple[set[str], set[str]]:
-    targets = catalog.get("targets") or []
+    targets = [t for t in (catalog.get("targets") or []) if not t.get("model_agnostic")]
     families = {fam for t in targets if len(fam := _target_identity(t)["family"]) >= 3 and fam not in GENERIC_ALIAS_STOP}
     aliases = set().union(*(t.get("aliases") or set() for t in targets)) if targets else set()
     return families, aliases
@@ -857,10 +872,12 @@ def _hardware_matches_target(intent: _WrittenIntent, target: dict[str, Any]) -> 
 def _check_intent_against_target(intent: _WrittenIntent, target: dict[str, Any]) -> tuple[bool, bool, bool]:
     if not intent.mentions and not intent.pack_pairs and not intent.hw_keys:
         return False, False, False
+    hw_bad = not _hardware_matches_target(intent, target)
+    if target.get("model_agnostic"):
+        return False, False, hw_bad
     t_info = _target_identity(target)
     model_bad = any(not _mention_matches_target(m, t_info) for m in intent.mentions)
     pack_bad = not _packs_match_target(intent.pack_norms, t_info["pack_norms"])
-    hw_bad = not _hardware_matches_target(intent, target)
     return model_bad, pack_bad, hw_bad
 
 
@@ -889,6 +906,8 @@ def _build_mismatch_report(
     cand_base = base_intent if base_intent is not None else intent
     ranked: list[tuple[bool, bool, bool, dict[str, Any]]] = []
     for cand in catalog.get("targets") or []:
+        if cand.get("model_agnostic"):
+            continue
         c_info = _target_identity(cand)
         c_intent = _intent_with_hint_check(cand_base, cand, uncaptured_hint)
         c_model_ok = bool(c_intent.mentions) and not c_intent.unknown_models and all(_mention_matches_target(m, c_info) for m in c_intent.mentions)

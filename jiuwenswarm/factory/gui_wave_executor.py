@@ -772,48 +772,95 @@ def _source_quality_required(package):
     return fixture is not None and lab_quality.requires_quality(fixture.get('cdr_traits', ()), gate_policy(fixture))
 
 
-def _scorecard_owner(store, task, nodes, delivery):
-    """Attribute only deliveries with a single frozen owner of accepted source diffs."""
+_SCORECARD_INFRA_CCS = frozenset({'factory.source_workbench'})
+
+
+def _scorecard_owners(store, task, nodes, delivery, *, source_head_tree=None):
+    """Attribute deliveries to every verified frozen CC owner of accepted source diffs (#594).
+
+    - Infrastructure verifiers (``factory.source_workbench``) co-bound on writable diffs are
+      excluded so single-CC Planner waves are not dropped.
+    - Multi-CC ``combine_cdr`` waves resolve per-lane CC owners via ``cdr-composed-manifest.json``
+      (when available and matching ``source_head_tree``) and each lane's ``frozen_binding``.
+    """
+    from . import scheduler_direct
     from .final_binding import frozen_binding
     from .node_check import CheckError, accepted_groups, effective_spec
 
     task_id = task['task_id']
     pending = list(delivery.get('depends_on', []))
-    seen, owners = set(), set()
+    seen = set()
+    owners_by_node = {}
     by_id = {node['node_id']: node for node in nodes}
     try:
         while pending:
             node_id = pending.pop()
-            if node_id in seen:
+            if node_id in seen or node_id not in by_id:
                 continue
             seen.add(node_id)
             node = by_id[node_id]
-            pending.extend(node['depends_on'])
+            pending.extend(node.get('depends_on', []))
             diffs = {name for name, _ in accepted_groups(store, task_id, node, kind='diff')}
             if not diffs:
                 continue
             spec = effective_spec(task, node) or {}
             binding = frozen_binding(store, task_id, node_id)
             if not binding:
-                return None
+                return []
             cc_by_diff = {name: set() for name in diffs}
             for cc in spec.get('ccs', []):
-                for name in diffs.intersection(cc['outputs']):
-                    cc_by_diff[name].add(cc['cc'])
+                cc_id = cc.get('cc')
+                if not cc_id or cc_id in _SCORECARD_INFRA_CCS:
+                    continue
+                for name in diffs.intersection(cc.get('outputs', ())):
+                    cc_by_diff[name].add(cc_id)
             if any(len(ccs) != 1 for ccs in cc_by_diff.values()):
-                return None
-            for cc in set.union(*cc_by_diff.values()):
-                pin = binding['releases'].get(cc)
+                return []
+            node_owners = set()
+            for cc_id in set.union(*cc_by_diff.values()):
+                pin = binding['releases'].get(cc_id)
                 if not pin:
-                    return None
-                owners.add((cc, pin['release'], node_id))
-    except (CheckError, ValueError):
-        return None
-    identities = {(cc, release) for cc, release, _ in owners}
-    if len(identities) == 1:
-        cc, release, node_id = min(owners)
-        return dict(cc_id=cc, release=release, node_id=node_id, task_id=task_id, home=store.home)
-    return None
+                    return []
+                node_owners.add((cc_id, pin['release'], node_id))
+            if node_owners:
+                owners_by_node[node_id] = sorted(node_owners)
+    except (CheckError, ValueError, KeyError):
+        return []
+
+    if not owners_by_node:
+        return []
+
+    selected_nodes = set(owners_by_node)
+    manifest = scheduler_direct._upstream_cdr_manifest(store, task_id, delivery)
+    if isinstance(manifest, dict) and source_head_tree:
+        sources = manifest.get('sources') or {}
+        matched_lanes = set()
+        for row in manifest.get('deliveries') or ():
+            if 'composition_error' in row:
+                continue
+            src = sources.get(row.get('source_key'))
+            if not isinstance(src, dict) or src.get('tree') != source_head_tree:
+                continue
+            for choice in (row.get('choices') or {}).values():
+                if isinstance(choice, str) and choice != 'stock' and choice in owners_by_node:
+                    matched_lanes.add(choice)
+        if matched_lanes:
+            selected_nodes = matched_lanes
+
+    by_identity = {}
+    for node_id in sorted(selected_nodes):
+        for cc_id, release, nid in owners_by_node[node_id]:
+            by_identity.setdefault((cc_id, release), nid)
+    return [
+        dict(cc_id=cc_id, release=release, node_id=nid, task_id=task_id, home=store.home)
+        for (cc_id, release), nid in sorted(by_identity.items())
+    ]
+
+
+def _scorecard_owner(store, task, nodes, delivery):
+    """Attribute deliveries with a single frozen owner of accepted source diffs."""
+    owners = _scorecard_owners(store, task, nodes, delivery)
+    return owners[0] if len(owners) == 1 else None
 
 
 def _campaign_home(directory, spec):
@@ -971,9 +1018,15 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
                  or row['vram_peak_mib'] > handoff['vram_limit_mib'] for row in control_pair):
             control_pair = []
     for delivery in deliveries:
-        owner = delivery.get('cc_scorecard_owner')
+        raw_owners = delivery.get('cc_scorecard_owners')
+        if raw_owners:
+            delivery_owners = list(raw_owners)
+        elif delivery.get('cc_scorecard_owner'):
+            delivery_owners = [delivery['cc_scorecard_owner']]
+        else:
+            delivery_owners = []
         result = by_id.get(delivery['id'])
-        if not owner or result is None:
+        if not delivery_owners or result is None:
             continue
         build = bool(delivery.get('executable_sha256'))
         tier1 = result.get('gpu_results', {}).get('tier1', [])
@@ -995,31 +1048,34 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
                     pairs = []
         if diagnostic and build and parity is not False and not usage_only:
             continue
-        finding_id = 'cc-wave-finding:' + delivery['id']
-        receipt = dict(dispatch_id=delivery['id'], wave_id=directory.name, wave_number=spec['iteration'],
-                       target_profile=spec['target_profile'], cc_id=owner['cc_id'], release=owner['release'],
-                       build_passed=build, parity_passed=parity,
-                       control_tok_s=math.fsum(p['control'] for p in pairs) / 2 if pairs else None,
-                       candidate_tok_s=math.fsum(p['candidate'] for p in pairs) / 2 if pairs else None,
-                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in spent) / 60,
-                       finding_id=finding_id)
-        if pairs:
-            receipt['device_pairs'] = pairs
-        with Store(owner['home']) as store:
-            task_id = owner['task_id']
-            values = dict(receipt, node_id=owner['node_id'])
-            try:
-                finding = store.read(task_id, finding_id)
-            except NotFound:
-                store.append_observation(task_id, dict(
-                    obs_id=finding_id, kind='cc_wave_finding', values=values, host_run=cc_scorecard.PROVENANCE,
-                    limitations='Single pinned CC owner of a managed wave delivery.'))
-            else:
-                if finding['host_run'] != cc_scorecard.PROVENANCE or finding['values'] != values:
-                    raise ValueError('Conflicting CC wave finding')
-            cc_scorecard.record_wave_receipts(store, task_id, [receipt])
-        receipts.append(receipt)
-        owners[finding_id] = owner
+        multi_owner = len(delivery_owners) > 1
+        for owner in delivery_owners:
+            dispatch_id = f"{delivery['id']}::{owner['cc_id']}" if multi_owner else delivery['id']
+            finding_id = 'cc-wave-finding:' + dispatch_id
+            receipt = dict(dispatch_id=dispatch_id, wave_id=directory.name, wave_number=spec['iteration'],
+                           target_profile=spec['target_profile'], cc_id=owner['cc_id'], release=owner['release'],
+                           build_passed=build, parity_passed=parity,
+                           control_tok_s=math.fsum(p['control'] for p in pairs) / 2 if pairs else None,
+                           candidate_tok_s=math.fsum(p['candidate'] for p in pairs) / 2 if pairs else None,
+                           gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in spent) / 60,
+                           finding_id=finding_id)
+            if pairs:
+                receipt['device_pairs'] = pairs
+            with Store(owner['home']) as store:
+                task_id = owner['task_id']
+                values = dict(receipt, node_id=owner['node_id'])
+                try:
+                    finding = store.read(task_id, finding_id)
+                except NotFound:
+                    store.append_observation(task_id, dict(
+                        obs_id=finding_id, kind='cc_wave_finding', values=values, host_run=cc_scorecard.PROVENANCE,
+                        limitations='Pinned CC owner of a managed wave delivery.'))
+                else:
+                    if finding['host_run'] != cc_scorecard.PROVENANCE or finding['values'] != values:
+                        raise ValueError('Conflicting CC wave finding')
+                cc_scorecard.record_wave_receipts(store, task_id, [receipt])
+            receipts.append(receipt)
+            owners[finding_id] = owner
     target = spec['target_profile']
     with Store(_campaign_home(directory, spec)) as store:
         _ensure_campaign_task(store, spec)
@@ -1054,6 +1110,44 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
     write_json(directory / 'cc-wave-receipts.json',
                dict(wave_id=directory.name, target_profile=target, dispatches=committed))
     return cc_scorecard.write_scorecard(directory, history, target_profile=target)
+
+
+def _safe_update_cc_scorecard(directory, spec, deliveries, results, *,
+                              certified=False, diagnostic=False, handoff=None, board=None):
+    """Best-effort post-Lab CC scorecard persistence; never fails a completed Lab wave (#594)."""
+    import sqlite3
+    from .store import Store
+
+    try:
+        _update_cc_scorecard(
+            directory, spec, deliveries, results,
+            certified=certified, diagnostic=diagnostic, handoff=handoff, board=board,
+        )
+        return None
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        warning = {
+            'wave_id': directory.name,
+            'campaign_id': spec.get('campaign_id'),
+            'iteration': spec.get('iteration'),
+            'target_profile': spec.get('target_profile'),
+            'error_type': type(exc).__name__,
+            'reason': sanitize(str(exc))[:400],
+        }
+        try:
+            with Store(_campaign_home(directory, spec)) as store:
+                _ensure_campaign_task(store, spec)
+                store.append_observation(
+                    spec['campaign_id'],
+                    dict(
+                        kind='scorecard_warning',
+                        values=warning,
+                        host_run={'by': 'scheduler', 'module': __name__},
+                        limitations='Post-Lab CC scorecard bookkeeping warning; Lab wave completion unaffected.',
+                    ),
+                )
+        except Exception:
+            pass
+        return warning
 
 
 def _record_managed_profile(store, directory, contender, ref, model):
@@ -1209,8 +1303,16 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
                 gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
             )
             if scorecard:
-                row.update(arm=arm, task_id=task_id,
-                           cc_scorecard_owner=_scorecard_owner(store, task, all_nodes, node))
+                owners = _scorecard_owners(
+                    store, task, all_nodes, node,
+                    source_head_tree=source.get('head_tree'),
+                )
+                row.update(
+                    arm=arm,
+                    task_id=task_id,
+                    cc_scorecard_owner=owners[0] if len(owners) == 1 else None,
+                    cc_scorecard_owners=owners,
+                )
             deliveries.append(row)
     return deliveries
 
@@ -2213,7 +2315,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         )
     except bluezone_wave_dispatch.WaveMeasurementError as exc:
         if managed and not measured:
-            _update_cc_scorecard(directory, spec, deliveries, exc.board['results'], diagnostic=True, board=exc.board)
+            _safe_update_cc_scorecard(directory, spec, deliveries, exc.board['results'], diagnostic=True, board=exc.board)
         if measured and unsettled:
             raise RuntimeError(unsettled) from exc
         raise
@@ -2244,8 +2346,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         ranked = _ranked(handoff, board)
     except ValueError:
         if managed:
-            _update_cc_scorecard(directory, spec, deliveries, board['results'],
-                                 diagnostic=True, handoff=handoff, board=board)
+            _safe_update_cc_scorecard(directory, spec, deliveries, board['results'],
+                                      diagnostic=True, handoff=handoff, board=board)
         raise
     winner = ranked[0]
     contender = next(row for row in contenders if row['id'] == winner['id'])
@@ -2253,9 +2355,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     commit = await asyncio.to_thread(_retain_winner_source, directory, contender)
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
     _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
+    scorecard_warning = None
     if managed:
-        _update_cc_scorecard(directory, spec, deliveries, board['results'],
-                             certified=True, handoff=handoff, board=board)
+        scorecard_warning = _safe_update_cc_scorecard(directory, spec, deliveries, board['results'],
+                                                      certified=True, handoff=handoff, board=board)
     refs = dispatch.get('kernel_profiles', {})
     winner_ref = refs.get(winner['id'])
     if enrollment is not None and winner_ref:
@@ -2268,6 +2371,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             write_json(directory / 'kernel-profile-unavailable.json', {'reason': sanitize(str(exc))[:300]})
     return {**completion, **progress, **({'kernel_profiles': refs} if refs else {}),
+            **({'scorecard_warning': scorecard_warning} if scorecard_warning else {}),
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
                        **({'runtime': contender['runtime'], 'quant': quant} if managed else {}),

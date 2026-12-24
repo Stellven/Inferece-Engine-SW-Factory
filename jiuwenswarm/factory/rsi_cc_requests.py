@@ -6,10 +6,12 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
+import sqlite3
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from jiuwenswarm.ccv2.ccv2 import ID
@@ -237,13 +239,98 @@ def pending(store, task_id, node_id):
     return hints
 
 
-def main():
+_ACTIVE_E2E_STATUSES = frozenset({'running', 'queued', 'starting', 'active', 'preparing', 'dispatching'})
+
+
+def _guard_rsi_write_home(home: Path, *, task_id: str | None = None, rsi_staging: bool = False) -> None:
+    """Refuse writing RSI observations into read-only or active E2E-owned Factory homes (#594).
+
+    Writing is permitted only into an explicit RSI staging workspace (``--rsi-staging`` or a
+    ``.rsi_staging`` marker) or a non-E2E enrolled staging/test home.
+    """
+    resolved = Path(home).resolve()
+    if rsi_staging or (resolved / '.rsi_staging').exists():
+        return
+    if (
+        os.environ.get('FACTORY_HOME_READ_ONLY') == '1'
+        or (resolved / '.read_only').exists()
+        or (resolved / 'read_only').exists()
+    ):
+        raise ValueError(
+            f'Refusing RSI write into read-only Factory home {resolved}; target an explicit RSI staging workspace'
+        )
+    if resolved.exists() and not os.access(resolved, os.W_OK):
+        raise ValueError(
+            f'Refusing RSI write into non-writable Factory home {resolved}; target an explicit RSI staging workspace'
+        )
+    db_path = resolved / 'factory.sqlite'
+    if db_path.exists() and not os.access(db_path, os.W_OK):
+        raise ValueError(
+            f'Refusing RSI write into read-only Factory database {db_path}; target an explicit RSI staging workspace'
+        )
+    if (resolved / '.e2e_active').exists() or (resolved / 'e2e_owner.json').exists():
+        raise ValueError(
+            f'Refusing RSI write into active E2E-owned Factory home {resolved}; target an explicit RSI staging workspace'
+        )
+    if resolved.name == 'factory':
+        campaign_meta = resolved.parent / 'campaign.json'
+        if campaign_meta.is_file():
+            try:
+                meta = json.loads(campaign_meta.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                meta = {}
+            status = str(meta.get('status') or '').strip().lower()
+            if status in _ACTIVE_E2E_STATUSES:
+                raise ValueError(
+                    f'Refusing RSI write into active E2E campaign home {resolved} (status={status}); '
+                    'target an explicit RSI staging workspace'
+                )
+    if db_path.is_file():
+        try:
+            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+                rows = db.execute('SELECT task_id, constraints FROM tasks').fetchall()
+        except sqlite3.Error:
+            rows = []
+        enrolled_target = False
+        has_active_campaign = False
+        for tid, raw_constraints in rows:
+            try:
+                constraints = json.loads(raw_constraints) if raw_constraints else {}
+            except (TypeError, ValueError):
+                constraints = {}
+            if not isinstance(constraints, dict):
+                constraints = {}
+            if constraints.get('read_only') is True:
+                raise ValueError(
+                    f'Refusing RSI write into read-only Factory home {resolved} (task {tid} marked read_only); '
+                    'target an explicit RSI staging workspace'
+                )
+            if constraints.get('e2e_owned') is True or constraints.get('active_e2e_campaign'):
+                has_active_campaign = True
+            if isinstance(tid, str) and tid.startswith('crun-'):
+                has_active_campaign = True
+            if task_id and tid == task_id and (constraints.get('cc_roi_repair') or constraints.get('cc_factory')):
+                enrolled_target = True
+        if has_active_campaign and not enrolled_target:
+            raise ValueError(
+                f'Refusing RSI write into active E2E-owned Factory home {resolved}; '
+                'target an explicit RSI staging workspace or an explicitly enrolled repair task'
+            )
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('home', type=Path)
     parser.add_argument('task_id')
     parser.add_argument('node_id')
     parser.add_argument('--nomination', nargs=2, metavar=('SOURCE_TASK', 'NOMINATION_ID'))
-    args = parser.parse_args()
+    parser.add_argument('--rsi-staging', action='store_true',
+                        help='Explicitly target an isolated RSI staging workspace')
+    args = parser.parse_args(argv)
+    try:
+        _guard_rsi_write_home(args.home, task_id=args.task_id, rsi_staging=args.rsi_staging)
+    except ValueError as exc:
+        parser.exit(2, f'{exc}\n')
     if args.nomination:
         with Store(args.home) as store:
             try:

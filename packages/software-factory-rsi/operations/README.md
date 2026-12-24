@@ -149,6 +149,8 @@ From the Factory checkout, run `python -m pytest -q tests/factory/test_rsi_blind
 
 ## Local planner admission
 
+> **Non-blocking E2E deployment boundary:** Keep `FACTORY_PLANNER_RELEASES` **unset** on live E2E hosts (`:19210` / `:19216`) so production runs stay on `(0, 'builtin')` without invoking `bwrap` on the critical path. Run `rsi-observer` read-only over `factory.sqlite`, keep RSI writes confined to `~/.local/share/rsidemo/operations` or an explicit `--rsi-staging` workspace (`rsi_cc_requests` refuses active E2E / read-only Factory homes), and graduate accepted RSI fixes into Core E2E strictly via PR review.
+
 The timer scans scheduler handoffs, links applied changes to their recorded reason and evidence, and compares the parent and candidate on archived planning inputs. The supported target is `jiuwenswarm/factory/plan_compile.py`. An applied node contract revision or a single-node scheduler dependency update supplies the expected graph. The service replays both graph revisions for a dependency update. Node additions, cancellations and changes to the model prompt require a different evaluator.
 
 Install the Factory and RSI package from the same checkout. The Factory Python environment needs its usual planner dependencies and TLC runtime. The RSI service and every Studio or scheduler process that can run the planner need Linux user namespaces, `bwrap`, and `/usr/bin/prlimit`. Set the Java and TLC paths in the service environment for installations outside the Factory defaults.

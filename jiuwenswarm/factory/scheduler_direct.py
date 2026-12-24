@@ -211,7 +211,8 @@ def try_direct_reuse_inspect(host, task_id, node):
     """Reuse a compatible receipt or run an eligible host-verified source inspection."""
     if node.get('kind') != 'inspect' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
-    from .scheduler import check_cross_run_reuse
+    from .node_check import ClosureBlocked, pending
+    from .scheduler import check_cross_run_reuse, host_record
     from .store import FactoryError
     from .taskgraph import plan_get, _apply_patch
 
@@ -219,6 +220,17 @@ def try_direct_reuse_inspect(host, task_id, node):
     if decision['action'] == 'reuse_receipt':
         compat_key = decision['compat_key']
         obs_id = f'reuse:{node["node_id"]}:{compat_key[:16]}'
+        task = host.get_task(task_id)
+        probe = dict(node, state='done', evidence_ids=[obs_id])
+        blocked_reason = pending(host, task, probe, closing=True)
+        if blocked_reason:
+            host_record(
+                host, task_id, 'direct_reuse_blocked',
+                dict(node_id=node['node_id'], compat_key=compat_key, reason=str(blocked_reason)[:400]),
+                by='controller', module=__name__,
+                limitations='Cross-run inspect reuse lacks passing checks for this finalized node; using normal execution.',
+            )
+            return None
         graph = plan_get(host, task_id)
         try:
             with host._transaction():
@@ -226,8 +238,13 @@ def try_direct_reuse_inspect(host, task_id, node):
                              graph['rev'], 0, scheduler=True)
             return dict(mode='direct_reuse_inspect', node_id=node['node_id'], evidence_id=obs_id,
                         reused_from=decision['record'])
-        except Exception as exc:
-            logging.getLogger(__name__).warning('direct_reuse_inspect failed for %s: %s', node.get('node_id'), exc)
+        except ClosureBlocked as exc:
+            host_record(
+                host, task_id, 'direct_reuse_blocked',
+                dict(node_id=node['node_id'], compat_key=compat_key, reason=str(exc)[:400]),
+                by='controller', module=__name__,
+                limitations='Cross-run inspect reuse was refused by node_check.gate; using normal execution.',
+            )
             return None
     if (decision['action'] != 'dispatch' or node['node_id'] != 'inspect_engine'
             or os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() not in ('1', 'true', 'yes')):
@@ -433,9 +450,219 @@ def classify_search_outcome(
     }
 
 
+def _delivery_budget(task, *, deliveries_budget=None, default=16):
+    if type(deliveries_budget) is int and 1 <= deliveries_budget <= 4096:
+        return deliveries_budget
+    try:
+        from .scheduler_contracts import delivery_budget
+        try:
+            val = delivery_budget(task, deliveries_budget=deliveries_budget, default=default)
+        except TypeError:
+            val = delivery_budget(task)
+        if type(val) is int and 1 <= val <= 4096:
+            return val
+    except ImportError:
+        pass
+    if not isinstance(task, dict):
+        return default
+    constraints = {**(task.get('constraints') or {}), **(task.get('execution_constraints') or {})}
+    for key in ('attempt_budget', 'deliveries_budget', 'deliveries_per_run', 'deliveries'):
+        val = constraints.get(key)
+        if type(val) is int and 1 <= val <= 4096:
+            return val
+    delivery = constraints.get('delivery')
+    if isinstance(delivery, dict):
+        for key in ('attempt_budget', 'max_deliveries', 'min_deliveries'):
+            val = delivery.get(key)
+            if type(val) is int and 1 <= val <= 4096:
+                return val
+    return default
+
+
+def _task_target_profile(task, *, explicit=None, selection_options=None):
+    try:
+        from .scheduler_contracts import task_target_profile
+        try:
+            resolved = task_target_profile(task, explicit=explicit, selection_options=selection_options)
+        except TypeError:
+            resolved = task_target_profile(task)
+        if resolved:
+            return str(resolved).strip()
+    except ImportError:
+        pass
+    if explicit:
+        return str(explicit).strip()
+    sel = (selection_options or {}).get('target_profile')
+    if sel:
+        return str(sel).strip()
+    if isinstance(task, dict):
+        constraints = {**(task.get('constraints') or {}), **(task.get('execution_constraints') or {})}
+        raw = (
+            constraints.get('target_profile')
+            or ((task.get('target') or {}).get('profile') if isinstance(task.get('target'), dict) else task.get('target'))
+        )
+        if raw:
+            return str(raw).strip()
+    from . import targets
+    return next(iter(targets.PROFILES))
+
+
+def _row_arm_runtime(row):
+    env_flags = {str(k): str(v) for k, v in sorted((row.get('env_flags') or {}).items())}
+    launch_args = []
+    for flag, val in sorted((row.get('launch_flags') or {}).items()):
+        if val is None:
+            launch_args.append(str(flag))
+        else:
+            launch_args.extend((str(flag), str(val)))
+    rt = {}
+    if env_flags:
+        rt['env'] = env_flags
+    if launch_args:
+        rt['args'] = launch_args
+    if row.get('activation_markers'):
+        rt['activation_markers'] = list(row['activation_markers'])
+    return rt or None
+
+
+def _cdr_row_identity(arm_id, subject_name, head_tree, row):
+    env_items = sorted((str(k), str(v)) for k, v in (row.get('env_flags') or {}).items())
+    launch_items = sorted(
+        (str(k), None if v is None else str(v))
+        for k, v in (row.get('launch_flags') or {}).items()
+    )
+    return [str(arm_id), str(subject_name), str(head_tree), env_items, launch_items]
+
+
+def _custody_manifest_kind() -> str:
+    from . import lab_manager
+    return str(getattr(lab_manager, 'CUSTODY_MANIFEST_KIND', 'custody_delivery_manifest'))
+
+
+def _custody_complete(store, task, node, evidence_ids=None):
+    """Return all current custody receipt obs_ids only once every expected fan-out key is published."""
+    from . import lab_manager
+    complete_fn = getattr(lab_manager, 'custody_complete', None)
+    if callable(complete_fn):
+        return complete_fn(store, task, node, evidence_ids=evidence_ids)
+    if not lab_manager.custody_delivery(task, node):
+        return []
+    from .final_binding import frozen_binding, require_binding_current
+    task_id, node_id = task['task_id'], node['node_id']
+    binding = frozen_binding(store, task_id, node_id)
+    if not binding:
+        return []
+    require_binding_current(store, task_id, node_id, binding)
+    allowed = set(evidence_ids) if evidence_ids is not None else None
+    receipts = []
+    seen = set()
+    cursor = 0
+    while True:
+        page = store.query(task_id, kinds=['lab_request', 'lab_compiled_custody'], since=cursor)
+        if not page['items']:
+            break
+        cursor = page['cursor']
+        for item in page['items']:
+            obs_id = item['id']
+            if obs_id in seen or (allowed is not None and obs_id not in allowed):
+                continue
+            receipt = store.read(task_id, obs_id)
+            if lab_manager.matches_custody_receipt(receipt, binding):
+                seen.add(obs_id)
+                receipts.append(obs_id)
+    if not receipts:
+        return []
+    manifest_kind = _custody_manifest_kind()
+    latest_manifest = None
+    cursor = 0
+    while True:
+        page = store.query(task_id, kinds=[manifest_kind], since=cursor)
+        if not page['items']:
+            break
+        cursor = page['cursor']
+        for item in page['items']:
+            obs = store.read(task_id, item['id'])
+            if not obs.get('host_run'):
+                continue
+            vals = obs.get('values') or {}
+            if (vals.get('node_id') == binding['node_id']
+                    and vals.get('dispatch') == binding['digest']
+                    and vals.get('final_digest') == binding['final_digest']):
+                latest_manifest = vals
+    if not latest_manifest:
+        return receipts
+    expected_keys = [k for k in (latest_manifest.get('expected_idem_keys') or ()) if isinstance(k, str) and k]
+    expected_count = max(int(latest_manifest.get('expected_count') or 0), len(expected_keys))
+    if expected_count > 0 and len(receipts) < expected_count:
+        return []
+    if expected_keys:
+        published_keys = {
+            (store.read(task_id, obs_id).get('values') or {}).get('idem_key')
+            for obs_id in receipts
+        }
+        if not all(key in published_keys for key in expected_keys):
+            return []
+    return receipts
+
+
+def _validate_bluezone_runtime_json(raw: bytes) -> None:
+    from . import bluezone_screen
+    parser = getattr(bluezone_screen, 'parse_runtime_json', None)
+    if callable(parser):
+        parser(raw)
+        return
+    if len(raw) > 4096:
+        raise ValueError('Bluezone runtime settings exceed 4096 bytes')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'Invalid JSON in factory-bluezone-runtime.json: {exc}') from None
+    if not isinstance(data, dict):
+        raise ValueError('Bluezone runtime settings must be a JSON object')
+    allowed_keys = getattr(
+        bluezone_screen,
+        '_RUNTIME_KEYS',
+        frozenset({'switches', 'env', 'speculation', 'launch', 'activation_markers'}),
+    )
+    unknown = sorted(set(data) - set(allowed_keys))
+    if unknown:
+        raise ValueError(f'Invalid Bluezone runtime settings: unknown top-level key(s) {unknown}')
+    normalized = dict(data)
+    if 'switches' in normalized and isinstance(normalized['switches'], dict):
+        switches = {}
+        for key, val in normalized['switches'].items():
+            if type(val) is bool:
+                switches[key] = val
+            elif type(val) is int and val in (0, 1):
+                switches[key] = bool(val)
+            else:
+                raise ValueError(f'Bluezone runtime switch {key} must be a boolean')
+        normalized['switches'] = switches
+    if 'env' in normalized and isinstance(normalized['env'], dict):
+        import math
+        env = {}
+        for key, val in normalized['env'].items():
+            if isinstance(val, bool):
+                env[key] = '1' if val else '0'
+            elif isinstance(val, int):
+                env[key] = str(val)
+            elif isinstance(val, float):
+                if not math.isfinite(val):
+                    raise ValueError(f'Invalid Bluezone runtime environment value for {key}')
+                env[key] = str(val)
+            else:
+                env[key] = val
+        normalized['env'] = env
+    if 'launch' in normalized and isinstance(normalized['launch'], dict):
+        normalized['launch'] = {
+            k: (str(v) if type(v) is int else v) for k, v in normalized['launch'].items()
+        }
+    bluezone_screen.launch(normalized)
+
+
 def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract, cand_arms, required_baselines,
                           baseline_subject, shared_stock, recipe):
-    """Seal and send a single multi-arm Lab custody package for a composed CDR matrix wave."""
+    """Seal and send Lab custody package(s) for a composed CDR matrix wave with compile-once bundle dedup."""
     import hashlib
     from . import requirements as req, scheduler as _sched
 
@@ -502,20 +729,19 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
                 )
             return None
         valid_rows = non_stock
-    selected_rows = valid_rows[:len(cand_arms)]
+
+    budget = _delivery_budget(task_obj)
+    selected_rows = valid_rows[:budget]
     if not selected_rows:
         return None
 
     bundles_by_key = {}
-    subjects = {}
-    arm_subjects = {}
-    arm_runtimes = {}
-    for idx, (arm_id, row) in enumerate(zip(cand_arms, selected_rows), start=1):
-        skey = row['source_key']
-        src = sources[skey]
+
+    def _bundle_for(skey):
         if skey not in bundles_by_key:
+            src = sources[skey]
             receipt = dict(base_commit=src['base_commit'], head_tree=src['tree'])
-            bundle = lm.source_bundle(
+            bundles_by_key[skey] = lm.source_bundle(
                 task_id,
                 checkout=src['worktree_dir'],
                 base=src['base_commit'],
@@ -524,52 +750,103 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
                 include_base=True,
                 worktree=True,
             )
-            subj_name = f'candidate_{len(bundles_by_key) + 1}'
-            bundles_by_key[skey] = (subj_name, bundle)
-            subjects[subj_name] = bundle['subject']
-        subj_name, _ = bundles_by_key[skey]
-        arm_subjects[arm_id] = subj_name
-        env_flags = {str(k): str(v) for k, v in (row.get('env_flags') or {}).items()}
-        launch_args = []
-        for flag, val in sorted((row.get('launch_flags') or {}).items()):
-            launch_args.extend((str(flag), str(val)))
-        if env_flags or launch_args:
-            rt = {}
-            if env_flags:
-                rt['env'] = env_flags
-            if launch_args:
-                rt['args'] = launch_args
-            arm_runtimes[arm_id] = rt
+        return bundles_by_key[skey]
 
-    if required_baselines and not shared_stock:
-        subjects['baseline'] = baseline_subject
-        arm_subjects[next(iter(required_baselines))] = 'baseline'
+    chunk_size = len(cand_arms)
+    chunks = [selected_rows[i:i + chunk_size] for i in range(0, len(selected_rows), chunk_size)]
+    purpose = node.get('objective') or node.get('title') or 'CDR matrix source delivery'
 
-    draft = lm.draft_task(
-        task_id,
-        arm_subjects,
-        subjects,
-        purpose=node.get('objective') or node.get('title') or 'CDR matrix source delivery',
-        arm_runtimes=arm_runtimes or None,
-    )
-    if not isinstance(draft, dict) or draft.get('problems') or not draft.get('lab_task'):
-        raise ValueError(f"Lab task draft rejected: {draft.get('problems') if isinstance(draft, dict) else None}")
-    composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
-    _sched.bind_dispatch(host, task_id, node)
-    digest = hashlib.sha256(
-        ','.join(f'{a}:{arm_subjects[a]}:{sources[r["source_key"]]["tree"]}'
-                 for a, r in zip(cand_arms, selected_rows)).encode('utf-8')
-    ).hexdigest()[:24]
-    idem_key = f'{task_id}:{node["node_id"]}:cdr:{digest}'
-    sent = lm.send(
-        task_id,
-        composed['package_id'],
-        idem_key,
-        wait_for_report=False,
-        actor_node=node['node_id'],
-    )
+    prepared = []
+    seen_idem_keys = set()
+    delivered_rows = 0
+    for chunk in chunks:
+        subjects = {}
+        chunk_subj_by_key = {}
+        arm_subjects = {}
+        arm_runtimes = {}
+        canonical_rows = []
+        for arm_id, row in zip(cand_arms, chunk):
+            skey = row['source_key']
+            bundle = _bundle_for(skey)
+            if skey not in chunk_subj_by_key:
+                subj_name = 'candidate' if chunk_size == 1 else f'candidate_{len(chunk_subj_by_key) + 1}'
+                chunk_subj_by_key[skey] = subj_name
+                subjects[subj_name] = bundle['subject']
+            subj_name = chunk_subj_by_key[skey]
+            arm_subjects[arm_id] = subj_name
+            rt = _row_arm_runtime(row)
+            if rt is not None:
+                arm_runtimes[arm_id] = rt
+            canonical_rows.append(_cdr_row_identity(arm_id, subj_name, sources[skey]['tree'], row))
+
+        if required_baselines and not shared_stock:
+            subjects['baseline'] = baseline_subject
+            arm_subjects[next(iter(required_baselines))] = 'baseline'
+
+        digest = hashlib.sha256(
+            json.dumps(canonical_rows, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        ).hexdigest()[:24]
+        idem_key = f'{task_id}:{node["node_id"]}:cdr:{digest}'
+        if idem_key in seen_idem_keys:
+            continue
+        seen_idem_keys.add(idem_key)
+
+        draft = lm.draft_task(
+            task_id,
+            arm_subjects,
+            subjects,
+            purpose=purpose,
+            arm_runtimes=arm_runtimes or None,
+        )
+        if not isinstance(draft, dict) or draft.get('problems') or not draft.get('lab_task'):
+            raise ValueError(f"Lab task draft rejected: {draft.get('problems') if isinstance(draft, dict) else None}")
+        composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
+        prepared.append((composed['package_id'], idem_key, len(chunk)))
+        delivered_rows += len(chunk)
+
+    if not prepared:
+        return None
+
+    binding = _sched.bind_dispatch(host, task_id, node)
+    expected_idem_keys = [idem_key for _, idem_key, _ in prepared]
+    manifest_kind = _custody_manifest_kind()
+    if (len(prepared) > 1 and hasattr(host, '_db') and isinstance(binding, dict)
+            and binding.get('digest') and binding.get('final_digest')):
+        manifest_rec = dict(
+            node_id=node['node_id'],
+            dispatch=binding['digest'],
+            final_digest=binding['final_digest'],
+            expected_count=len(expected_idem_keys),
+            expected_idem_keys=expected_idem_keys,
+        )
+        existing_manifests = [
+            rec for _, rec, _ in _sched._host_records(host, task_id, manifest_kind)
+            if rec.get('node_id') == binding['node_id']
+            and rec.get('dispatch') == binding['digest']
+            and rec.get('final_digest') == binding['final_digest']
+        ]
+        if not existing_manifests or existing_manifests[-1] != manifest_rec:
+            _sched.host_record(
+                host, task_id, manifest_kind, manifest_rec,
+                by='controller', module=__name__,
+                limitations='Expected multi-request CDR custody fan-out keys for crash-idempotent completion.',
+            )
+
+    request_ids = []
+    package_ids = []
+    for package_id, idem_key, _ in prepared:
+        sent = lm.send(
+            task_id,
+            package_id,
+            idem_key,
+            wait_for_report=False,
+            actor_node=node['node_id'],
+        )
+        request_ids.append(sent['request_id'])
+        package_ids.append(package_id)
+
     search_outcome = classify_search_outcome(
-        qualified_winners=len(selected_rows),
+        qualified_winners=delivered_rows,
         desired_deliveries=desired_deliveries,
         attempt_budget=attempt_budget,
         attempts_used=len(all_rows),
@@ -577,9 +854,13 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
     return dict(
         mode='direct_source_deliver',
         node_id=node['node_id'],
-        request_id=sent['request_id'],
-        package_id=composed['package_id'],
-        delivery_count=len(selected_rows),
+        request_id=request_ids[0],
+        request_ids=request_ids,
+        package_id=package_ids[0],
+        package_ids=package_ids,
+        expected_count=len(expected_idem_keys),
+        expected_idem_keys=expected_idem_keys,
+        delivery_count=delivered_rows,
         unique_bundles=len(bundles_by_key),
         failed_combinations=len(failed_rows),
         search_outcome=search_outcome,
@@ -601,10 +882,10 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
     task = host.get_task(task_id)
     from . import scheduler as _sched
-    from .lab_manager import LabManager, custody_delivery, custody_receipt
+    from .lab_manager import LabManager, custody_delivery
     if not custody_delivery(task, node):
         return None
-    if custody_receipt(host, task, node):
+    if _custody_complete(host, task, node):
         return None  # Already delivered; complete_verified_node will close it.
     from .lab_compiled_delivery import predecessor_attempts
     if predecessor_attempts(host, task_id, node['node_id']):
@@ -924,33 +1205,8 @@ def try_direct_combine_cdr(
         out_dir /= Path(node['node_id']) / f'{node["final_contract"][:16]}-{node.get("checks_after") or 0}'
     out_dir.mkdir(parents=True, exist_ok=True)
     constraints = {**(task.get('constraints') or {}), **(task.get('execution_constraints') or {})}
-    raw_target = (
-        target_profile
-        or (selection_options or {}).get('target_profile')
-        or constraints.get('target_profile')
-        or ((task.get('target') or {}).get('profile') if isinstance(task.get('target'), dict) else task.get('target'))
-    )
-    if raw_target:
-        target = str(raw_target).strip()
-    else:
-        from . import targets
-        target = next(iter(targets.PROFILES))
-    from . import requirements as req
-
-    def _valid_budget(val) -> int | None:
-        return val if type(val) is int and 1 <= val <= 4096 else None
-
-    budget = _valid_budget(deliveries_budget)
-    if budget is None:
-        budget = _valid_budget(constraints.get('attempt_budget'))
-    if budget is None:
-        budget = _valid_budget(constraints.get('deliveries_budget'))
-    if budget is None:
-        budget = _valid_budget(constraints.get('deliveries_per_run'))
-    if budget is None:
-        budget = _valid_budget(req.effective_attempt_budget(constraints.get('delivery')))
-    if budget is None:
-        budget = 16
+    target = _task_target_profile(task, explicit=target_profile, selection_options=selection_options)
+    budget = _delivery_budget(task, deliveries_budget=deliveries_budget)
 
     # 1. Fault-isolated patch collection across upstream integrate_* lanes
     deps = list(node.get('depends_on') or ())
@@ -1133,11 +1389,14 @@ def try_direct_combine_cdr(
 
     # 2. Actor + Checker via cdr_pipeline + official scheduler.select_cdr_wave.verify
     if predictor is None:
+        from .perf_predictor import latest_calibration
+        calibration = latest_calibration(host, target_profile=target) if host is not None else None
         roofline = DefaultRooflinePredictor()
         predictor = lambda c: roofline.score(
             c,
             target_profile=target,
             history=predictor_history,
+            calibration=calibration,
             parent_tok_s=parent_tok_s,
         ).predicted_tok_s
     wave_options = matrix_wave_options(constraints, deliveries=budget)
@@ -1159,6 +1418,7 @@ def try_direct_combine_cdr(
     composition_prefix = f'src-{uuid4().hex[:16]}'
 
     def compose_candidate(combo):
+        from dataclasses import replace as _dc_replace
         key = cdr_pipeline.source_signature_digest(combo)
         try:
             variant_matrix._merge_fields(combo.selections, 'env_flags')
@@ -1170,6 +1430,20 @@ def try_direct_combine_cdr(
         cdr_pipeline.compose_unique_sources(resolved_repo, resolved_base, [combo], composition_root,
                                             composed=composed, prefix=composition_prefix)
         result = composed[key]
+        if result.ok and new_source and result.worktree_dir:
+            rt_file = Path(result.worktree_dir) / 'factory-bluezone-runtime.json'
+            if rt_file.exists() or rt_file.is_symlink():
+                try:
+                    if rt_file.is_symlink() or not rt_file.is_file():
+                        raise ValueError('Invalid Bluezone runtime settings file')
+                    _validate_bluezone_runtime_json(rt_file.read_bytes())
+                except (OSError, ValueError) as exc:
+                    receipt = dict(stage='runtime_json', reason=sanitize(str(exc))[:400])
+                    rejected[tuple(sorted(combo.choices.items()))] = receipt
+                    composed[key] = _dc_replace(result, conflict_receipt=receipt)
+                    import shutil
+                    shutil.rmtree(result.worktree_dir, ignore_errors=True)
+                    return False
         if result.ok and new_source and task_source:
             _register(host.home, result.worktree_dir, task_id, node['node_id'])
         if not result.ok:

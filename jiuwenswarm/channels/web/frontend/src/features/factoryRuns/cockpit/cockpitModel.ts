@@ -2,6 +2,7 @@
  * Pure presentation & geometry model for the 3-Loop Cockpit (Overview + Live Benchmarking + Artifacts).
  * Kept DOM-free so every helper can be unit-tested directly with Node + esbuild.
  */
+import { safeRenderText } from './CockpitErrorBoundary';
 import type {
   ActiveTaskGraphPayload,
   BenchmarkDimensionKey,
@@ -15,6 +16,7 @@ import type {
   CockpitLineage,
   CockpitModelCatalogPayload,
   CockpitModelEntry,
+  CockpitModelPack,
   CockpitSlot,
   CockpitSnapshot,
   CockpitTargetCatalogEntry,
@@ -3462,6 +3464,572 @@ export function layoutTaskGraphNodes(graph: ActiveTaskGraphPayload | null | unde
   return { width: totalWidth, height: totalHeight, nodes: positioned, edges };
 }
 
+export type IntakeConflictKind = 'model' | 'target_profile' | 'weight_quant' | 'kv_cache';
+
+export interface IntakePromptConflict {
+  kind: IntakeConflictKind;
+  promptValue: string;
+  selectedValue: string;
+  message: string;
+}
+
+export interface DetectIntakePromptConflictsParams {
+  prompt: string;
+  targetProfile: HardwareProfileId | string;
+  activeModel?: Pick<CockpitModelEntry, 'model_id' | 'label' | 'packs'> | null;
+  weightQuant?: string | null;
+  kvCache?: string | null;
+  catalogModels?: readonly CockpitModelEntry[] | null;
+}
+
+interface TextSpanMatch {
+  start: number;
+  end: number;
+  raw: string;
+  canonical: string;
+  family?: string;
+  modelId?: string;
+}
+
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compactAlnum(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function normalizeQuantKey(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function modelIdentityTokens(
+  model: Pick<CockpitModelEntry, 'model_id' | 'label'> | null | undefined,
+): { exact: string[]; family: string | null } {
+  if (!model) return { exact: [], family: null };
+  const exact = new Set<string>();
+  let family: string | null = null;
+  for (const candidate of [model.model_id, model.label]) {
+    const trimmed = (candidate ?? '').trim();
+    if (!trimmed) continue;
+    const base = trimmed.replace(/^.*\//, '').trim();
+    const full = compactAlnum(base);
+    if (full) exact.add(full);
+    const spaceIdx = base.indexOf(' ');
+    if (spaceIdx > 0) {
+      const afterVendor = compactAlnum(base.slice(spaceIdx + 1));
+      if (afterVendor.length >= 4) exact.add(afterVendor);
+    }
+    const familySource = spaceIdx > 0 ? base.slice(spaceIdx + 1) : base;
+    const fam = familySource.toLowerCase().match(/^(lfm\s*2\.?5|[a-z][a-z0-9]{2,})(?:[-_\s.]|$)/);
+    if (fam && !family) {
+      family = compactAlnum(fam[1]);
+    }
+  }
+  return { exact: [...exact], family };
+}
+
+function buildFlexiblePhraseRegex(phrase: string): RegExp | null {
+  const parts = phrase
+    .trim()
+    .split(/[-_\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  const joined = parts.map(escapeRegexLiteral).join('[-_\\s]+');
+  return new RegExp(`(?<![a-z0-9])${joined}(?![a-z0-9])`, 'gi');
+}
+
+const KNOWN_MODEL_ALIAS_PATTERNS: ReadonlyArray<{ family: string; regex: RegExp }> = [
+  { family: 'granite', regex: /\bgranite(?:[-_. ]*4\.?0(?:[-_. ]*h(?:[-_. ]*(?:tiny|350m|micro|small))?)?)?\b/gi },
+  { family: 'lfm25', regex: /\blfm\s*2\.?5(?:[-_. ]*\d+(?:\.\d+)?[bm](?:[-_. ]*a\d+(?:\.\d+)?[bm])?)?\b/gi },
+  { family: 'mimo', regex: /\bmimo(?:[-_. ]*v?\d+(?:\.\d+)?(?:[-_. ]*flash(?:[-_. ]*mopd)?)?)?\b/gi },
+  { family: 'qwen', regex: /\bqwen\s*\d+(?:\.\d+)?(?:[-_. ]*(?:coder|instruct|moe|\d+(?:\.\d+)?[bm]|custom|a\d+[bm]))*\b/gi },
+  { family: 'llama', regex: /\bllama[-_. ]*\d+(?:\.\d+)?(?:[-_. ]*\d+[bm])?\b/gi },
+  { family: 'deepseek', regex: /\bdeepseek(?:[-_. ]*(?:r\d|v\d(?:\.\d+)?|coder|distill|\d+[bm]))*\b/gi },
+  { family: 'glm', regex: /\bglm[-_. ]*\d+(?:\.\d+)?(?:[-_. ]*(?:air|flash|\d+[bm]))?\b/gi },
+  { family: 'gptoss', regex: /\bgpt[-_. ]*oss(?:[-_. ]*\d+[bm])?\b/gi },
+  { family: 'mistral', regex: /\bmistral(?:[-_. ]*(?:nemo|large|small|\d+[bm]))?\b/gi },
+  { family: 'gemma', regex: /\bgemma[-_. ]*\d+(?:\.\d+)?(?:[-_. ]*\d+[bm])?\b/gi },
+];
+
+function dedupeSpanMatches(matches: TextSpanMatch[]): TextSpanMatch[] {
+  const sorted = [...matches].sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const kept: TextSpanMatch[] = [];
+  for (const m of sorted) {
+    if (kept.some((prev) => m.start < prev.end && m.end > prev.start)) continue;
+    kept.push(m);
+  }
+  return kept;
+}
+
+function extractMentionedModels(
+  prompt: string,
+  catalogModels?: readonly CockpitModelEntry[] | null,
+): TextSpanMatch[] {
+  const rawMatches: TextSpanMatch[] = [];
+  for (const entry of catalogModels ?? []) {
+    const phrases = new Set<string>();
+    const idTail = (entry.model_id ?? '').replace(/^.*\//, '').trim();
+    if (idTail.length >= 3) phrases.add(idTail);
+    const label = (entry.label ?? '').trim();
+    if (label.length >= 3) phrases.add(label);
+    const spaceIdx = label.indexOf(' ');
+    if (spaceIdx > 0) {
+      const stripped = label.slice(spaceIdx + 1).trim();
+      if (stripped.length >= 4) phrases.add(stripped);
+    }
+    const { family } = modelIdentityTokens(entry);
+    for (const phrase of phrases) {
+      const re = buildFlexiblePhraseRegex(phrase);
+      if (!re) continue;
+      for (const hit of prompt.matchAll(re)) {
+        if (hit.index === undefined) continue;
+        rawMatches.push({
+          start: hit.index,
+          end: hit.index + hit[0].length,
+          raw: hit[0],
+          canonical: compactAlnum(hit[0]),
+          family: family ?? undefined,
+          modelId: entry.model_id,
+        });
+      }
+    }
+  }
+  for (const pattern of KNOWN_MODEL_ALIAS_PATTERNS) {
+    for (const hit of prompt.matchAll(pattern.regex)) {
+      if (hit.index === undefined) continue;
+      rawMatches.push({
+        start: hit.index,
+        end: hit.index + hit[0].length,
+        raw: hit[0],
+        canonical: compactAlnum(hit[0]),
+        family: pattern.family,
+      });
+    }
+  }
+  return dedupeSpanMatches(rawMatches);
+}
+
+function mentionMatchesActiveModel(
+  mention: TextSpanMatch,
+  activeModel: Pick<CockpitModelEntry, 'model_id' | 'label'>,
+): boolean {
+  if (mention.modelId && mention.modelId === activeModel.model_id) return true;
+  const active = modelIdentityTokens(activeModel);
+  if (active.exact.includes(mention.canonical)) return true;
+  if (mention.family && active.family && mention.family === active.family) {
+    // Generic family mention (e.g. "Granite" for "IBM Granite-4.0-H-Tiny") matches,
+    // while a distinct sibling size/variant (e.g. "Granite-4.0-H-350M" vs "Granite-4.0-H-Tiny") conflicts.
+    if (mention.canonical === mention.family) return true;
+    if (active.exact.some((tok) => tok.startsWith(mention.canonical))) return true;
+  }
+  return false;
+}
+
+export function promptMentionsActiveModel(
+  prompt: string,
+  activeModel: Pick<CockpitModelEntry, 'model_id' | 'label'> | null | undefined,
+  catalogModels?: readonly CockpitModelEntry[] | null,
+): boolean {
+  if (!activeModel || !prompt.trim()) return false;
+  const mentions = extractMentionedModels(prompt, catalogModels);
+  return mentions.some((m) => mentionMatchesActiveModel(m, activeModel));
+}
+
+function isKvAdjacent(prompt: string, start: number, end: number): boolean {
+  const after = prompt.slice(end, Math.min(prompt.length, end + 16));
+  if (/^\s*[-_/]?\s*kv(?:\b|[-_])/i.test(after)) return true;
+  const before = prompt.slice(Math.max(0, start - 28), start);
+  if (/\bkv(?:[-_\s]+cache)?(?:[-_\s]+(?:precision|quant|format|type))?\s*(?:=|:|\b(?:of|to|with|at)\b)?\s*$/i.test(before)) {
+    return true;
+  }
+  return false;
+}
+
+const COMPOUND_QUANT_RE =
+  /(?<![a-z0-9])(?:qad|qat|awq|gptq|uniform|mixed|imatrix)[-_](?:iq[1-4](?:[-_](?:xxs|xs|s|m|l|nl))+|q[2-8](?:[-_](?:k(?:[-_](?:xs|s|m|l|xl))?|0|1))|mxfp[48]|nvfp[48]|fp[48]|bf16|f16)(?![a-z0-9])/gi;
+const STANDARD_QUANT_RE =
+  /(?<![a-z0-9])(?:iq[1-4](?:[-_](?:xxs|xs|s|m|l|nl))+|q[2-8](?:[-_](?:k(?:[-_](?:xs|s|m|l|xl))?|0|1))|mxfp[48]|nvfp[48]|fp8|int[48])(?![a-z0-9])/gi;
+
+function extractMentionedWeightQuants(
+  prompt: string,
+  catalogModels?: readonly CockpitModelEntry[] | null,
+  activeModel?: Pick<CockpitModelEntry, 'packs'> | null,
+): TextSpanMatch[] {
+  const rawMatches: TextSpanMatch[] = [];
+  const dynamicQuants = new Set<string>();
+  for (const model of [...(catalogModels ?? []), ...(activeModel ? [activeModel] : [])]) {
+    for (const pack of model.packs ?? []) {
+      const q = (pack?.quant ?? '').trim();
+      if (q.length >= 3) dynamicQuants.add(q);
+    }
+  }
+  for (const quant of dynamicQuants) {
+    const re = buildFlexiblePhraseRegex(quant);
+    if (!re) continue;
+    for (const hit of prompt.matchAll(re)) {
+      if (hit.index === undefined) continue;
+      const start = hit.index;
+      const end = start + hit[0].length;
+      if (isKvAdjacent(prompt, start, end)) continue;
+      rawMatches.push({ start, end, raw: hit[0], canonical: normalizeQuantKey(hit[0]) });
+    }
+  }
+  for (const regex of [COMPOUND_QUANT_RE, STANDARD_QUANT_RE]) {
+    for (const hit of prompt.matchAll(regex)) {
+      if (hit.index === undefined) continue;
+      const start = hit.index;
+      const end = start + hit[0].length;
+      if (isKvAdjacent(prompt, start, end)) continue;
+      rawMatches.push({ start, end, raw: hit[0], canonical: normalizeQuantKey(hit[0]) });
+    }
+  }
+  return dedupeSpanMatches(rawMatches);
+}
+
+function extractMentionedTargets(prompt: string): HardwareProfileId[] {
+  const found: HardwareProfileId[] = [];
+  if (/\b(?:bluezone-sm89|bluezone|rtx\s*4080|4080\s*super|sm_?89)\b/i.test(prompt)) {
+    found.push('bluezone-sm89');
+  }
+  if (/\b(?:spark-gb10|dgx\s+spark|gb10|sm_?121)\b|\bon\s+spark\b/i.test(prompt)) {
+    found.push('spark-gb10');
+  }
+  return found;
+}
+
+function extractMentionedKvCaches(prompt: string): Array<'f16' | 'q8_0' | 'q4_0'> {
+  const hasKvContext = /\bkv\b/i.test(prompt);
+  const found: Array<'f16' | 'q8_0' | 'q4_0'> = [];
+  for (const kv of ['f16', 'q8_0', 'q4_0'] as const) {
+    const re = new RegExp(`(?<![a-z0-9])${kv}(?![a-z0-9])`, 'gi');
+    for (const hit of prompt.matchAll(re)) {
+      if (hit.index === undefined) continue;
+      const start = hit.index;
+      const end = start + hit[0].length;
+      if (kv === 'f16' || hasKvContext || isKvAdjacent(prompt, start, end)) {
+        if (!found.includes(kv)) found.push(kv);
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+export function detectIntakePromptConflicts(
+  params: DetectIntakePromptConflictsParams,
+): IntakePromptConflict[] {
+  const prompt = (params.prompt ?? '').trim();
+  if (!prompt) return [];
+  const conflicts: IntakePromptConflict[] = [];
+
+  if (params.activeModel) {
+    const mentionedModels = extractMentionedModels(prompt, params.catalogModels);
+    if (mentionedModels.length > 0 && !mentionedModels.some((m) => mentionMatchesActiveModel(m, params.activeModel!))) {
+      const promptModel = mentionedModels[0].raw;
+      const selectedLabel = params.activeModel.label || params.activeModel.model_id;
+      conflicts.push({
+        kind: 'model',
+        promptValue: promptModel,
+        selectedValue: selectedLabel,
+        message: `Prompt mentions ${promptModel}, but selected Model is ${selectedLabel}.`,
+      });
+    }
+  }
+
+  const mentionedTargets = extractMentionedTargets(prompt);
+  const selectedTarget = (params.targetProfile ?? '').trim();
+  if (mentionedTargets.length === 1 && selectedTarget && mentionedTargets[0] !== selectedTarget) {
+    conflicts.push({
+      kind: 'target_profile',
+      promptValue: mentionedTargets[0],
+      selectedValue: selectedTarget,
+      message: `Prompt targets ${mentionedTargets[0]}, but Target Profile is set to ${selectedTarget}.`,
+    });
+  }
+
+  const mentionedQuants = extractMentionedWeightQuants(prompt, params.catalogModels, params.activeModel);
+  const weightQuant = (params.weightQuant ?? 'auto').trim();
+  if (mentionedQuants.length > 0) {
+    if (weightQuant && weightQuant.toLowerCase() !== 'auto') {
+      const selectedQuantKey = normalizeQuantKey(weightQuant);
+      if (!mentionedQuants.some((q) => q.canonical === selectedQuantKey)) {
+        conflicts.push({
+          kind: 'weight_quant',
+          promptValue: mentionedQuants[0].raw,
+          selectedValue: weightQuant,
+          message: `Prompt mentions ${mentionedQuants[0].raw}, but Advanced Quantization Lock is set to ${weightQuant}.`,
+        });
+      }
+    } else if (params.activeModel) {
+      const resolvedPacks =
+        Array.isArray(params.activeModel.packs) && params.activeModel.packs.length > 0
+          ? params.activeModel.packs
+          : (params.catalogModels?.find((m) => m.model_id === params.activeModel?.model_id)?.packs ?? []);
+      const activePackQuants = resolvedPacks
+        .map((p) => (p?.quant ?? '').trim())
+        .filter(Boolean);
+      const activePackKeys = new Set(activePackQuants.map(normalizeQuantKey));
+      if (activePackKeys.size > 0 && !mentionedQuants.some((q) => activePackKeys.has(q.canonical))) {
+        const selectedDesc = [...new Set(activePackQuants)].join(', ');
+        conflicts.push({
+          kind: 'weight_quant',
+          promptValue: mentionedQuants[0].raw,
+          selectedValue: selectedDesc,
+          message: `Prompt mentions ${mentionedQuants[0].raw}, which is not in ${params.activeModel.label || params.activeModel.model_id}'s staged packs (${selectedDesc}).`,
+        });
+      }
+    }
+  }
+
+  const kvCache = (params.kvCache ?? 'auto').trim().toLowerCase();
+  if (kvCache && kvCache !== 'auto') {
+    const mentionedKv = extractMentionedKvCaches(prompt);
+    if (mentionedKv.length > 0 && !mentionedKv.includes(kvCache as 'f16' | 'q8_0' | 'q4_0')) {
+      conflicts.push({
+        kind: 'kv_cache',
+        promptValue: mentionedKv[0],
+        selectedValue: kvCache,
+        message: `Prompt mentions ${mentionedKv[0]} KV, but Advanced KV Cache Precision is set to ${kvCache}.`,
+      });
+    }
+  }
+
+  return conflicts;
+}
+
+export interface ResolveIntakeLaunchOverridesParams {
+  prompt: string;
+  activeModel?: Pick<CockpitModelEntry, 'model_id' | 'label' | 'packs'> | null;
+  activePack?: Pick<CockpitModelPack, 'pack_id' | 'quant'> | null;
+  selectedModelId?: string;
+  selectedPackId?: string;
+  modelManuallySelected?: boolean;
+  packManuallySelected?: boolean;
+  followPromptAuto?: boolean;
+  promptManuallyEdited?: boolean;
+  weightQuant: 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+  kvCache: 'auto' | 'f16' | 'q8_0' | 'q4_0';
+  resident?: boolean;
+  freshBluezone?: boolean;
+  catalogModels?: readonly CockpitModelEntry[] | null;
+}
+
+export interface ResolvedIntakeLaunchOverrides {
+  model_id?: string;
+  pack_id?: string;
+  weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+  kv_cache?: 'f16' | 'q8_0' | 'q4_0';
+  bluezone_resident?: true;
+}
+
+export function resolveIntakeLaunchOverrides(
+  params: ResolveIntakeLaunchOverridesParams,
+): ResolvedIntakeLaunchOverrides {
+  if (params.followPromptAuto) {
+    return {};
+  }
+  if (params.freshBluezone) {
+    const out: ResolvedIntakeLaunchOverrides = {};
+    const allowDefaultFreshLocks = !params.promptManuallyEdited;
+    if (params.weightQuant !== 'auto') {
+      out.weight_quant = params.weightQuant;
+    } else if (allowDefaultFreshLocks) {
+      out.weight_quant = 'Q4_K_M';
+    }
+    if (params.kvCache !== 'auto') {
+      out.kv_cache = params.kvCache;
+    } else if (allowDefaultFreshLocks) {
+      out.kv_cache = 'f16';
+    }
+    if (params.modelManuallySelected && (params.selectedModelId || params.activeModel?.model_id)) {
+      out.model_id = params.selectedModelId || params.activeModel?.model_id;
+    }
+    if (params.packManuallySelected && params.selectedPackId) {
+      out.pack_id = params.selectedPackId;
+    }
+    return out;
+  }
+
+  const out: ResolvedIntakeLaunchOverrides = {};
+  const promptMatchesModel = promptMentionsActiveModel(params.prompt, params.activeModel, params.catalogModels);
+  const includeModel = Boolean(params.activeModel && (params.modelManuallySelected || promptMatchesModel));
+  if (includeModel) {
+    const modelId = (params.selectedModelId || params.activeModel?.model_id || '').trim();
+    if (modelId) out.model_id = modelId;
+  }
+  if (params.weightQuant !== 'auto') {
+    out.weight_quant = params.weightQuant;
+  }
+  if (params.kvCache !== 'auto') {
+    out.kv_cache = params.kvCache;
+  }
+  if (params.packManuallySelected && params.selectedPackId) {
+    out.pack_id = params.selectedPackId;
+  } else if (includeModel && (params.weightQuant !== 'auto' || params.resident) && params.activePack?.pack_id) {
+    out.pack_id = params.activePack.pack_id;
+  }
+  if (params.resident) {
+    out.bluezone_resident = true;
+  }
+  return out;
+}
+
+export interface RunLaunchErrorInput {
+  status: number;
+  code?: string | null;
+  detail?: unknown;
+  message?: unknown;
+  conflicts?: readonly unknown[] | null;
+  surface?: 'intake' | 'optimize';
+}
+
+export interface FormattedRunLaunchError {
+  tone: 'info' | 'err';
+  message: string;
+}
+
+export function formatRunLaunchError(params: RunLaunchErrorInput): FormattedRunLaunchError {
+  const surface = params.surface ?? 'intake';
+  const code = safeRenderText(params.code, '').trim();
+  const detailText = safeRenderText(params.detail, '').trim();
+  const messageText = safeRenderText(params.message, '').trim();
+  const conflictsText =
+    Array.isArray(params.conflicts) && params.conflicts.length > 0
+      ? safeRenderText(params.conflicts, '').trim()
+      : '';
+  const combined = [code, detailText, messageText, conflictsText].filter(Boolean).join(' ');
+  const combinedLower = combined.toLowerCase();
+
+  // Check bridge_auth_required before operator 401 so agy relay token skew is never misrouted as operator sign-in.
+  if (
+    code.toLowerCase() === 'bridge_auth_required' ||
+    /bridge_auth_required|agy relay auth|bridge.*auth.*token/i.test(combined)
+  ) {
+    return {
+      tone: 'err',
+      message: 'agy relay auth token out of sync — restart local bridge via bluezone-e2e.ps1 agy',
+    };
+  }
+
+  if (params.status === 401 || params.status === 403) {
+    const readOnly =
+      params.status === 403 &&
+      (/read.?only|disabled|preview/i.test(combined) || !/operator|sign.?in|auth/i.test(combined));
+    if (readOnly) {
+      return {
+        tone: 'info',
+        message:
+          surface === 'optimize'
+            ? 'This port is running in read-only preview mode. Open the operator Cockpit (:19210 or local factory-cockpit) to start optimizations.'
+            : 'This Cockpit is read-only. Use Copy run request to export your request.',
+      };
+    }
+    return {
+      tone: 'info',
+      message:
+        surface === 'optimize'
+          ? 'Operator sign-in is required to start an optimization.'
+          : 'You need operator access to start a run. Open the operator Cockpit and sign in, then try again.',
+    };
+  }
+
+  if (
+    params.status === 413 ||
+    /max_input_bytes|payload_too_large|body is too large|request.*too large/i.test(combined)
+  ) {
+    return {
+      tone: 'err',
+      message:
+        'Request exceeded agy relay input size cap — launch bridge with 1 MB limit (bluezone-e2e.ps1 agy) or shrink prompt context',
+    };
+  }
+
+  if (
+    params.status === 409 ||
+    code.toLowerCase() === 'prompt_override_conflict' ||
+    /prompt_override_conflict/i.test(combined)
+  ) {
+    const parts: string[] = [];
+    if (messageText && messageText !== code) parts.push(messageText);
+    if (conflictsText && !parts.includes(conflictsText)) parts.push(conflictsText);
+    if (parts.length === 0 && detailText && detailText !== code && detailText !== 'HTTP 409') {
+      parts.push(detailText);
+    }
+    const summary =
+      parts.join(' — ') ||
+      'Prompt conflicts with selected model or overrides. Choose Follow Prompt (Auto) or adjust overrides.';
+    return {
+      tone: 'err',
+      message: `Prompt/override conflict: ${summary.slice(0, 320)}`,
+    };
+  }
+
+  if (params.status === 422) {
+    const validation =
+      messageText || (detailText && detailText !== 'HTTP 422' ? detailText : '');
+    return {
+      tone: 'err',
+      message: validation
+        ? `Validation error: ${validation.slice(0, 320)}`
+        : 'Validation error (HTTP 422). Check prompt and run settings before retrying.',
+    };
+  }
+
+  if (code === 'planner_java_unavailable' || detailText === 'planner_java_unavailable') {
+    return {
+      tone: 'err',
+      message: 'Run blocked. On the worker, set FACTORY_JAVA to a Java 11+ executable or add Java 11+ to PATH.',
+    };
+  }
+  if (code === 'planner_tlc_unavailable' || detailText === 'planner_tlc_unavailable') {
+    return {
+      tone: 'err',
+      message: 'TLC failed. Set FACTORY_TLA2TOOLS to the full path of tla2tools.jar and check worker temp permissions.',
+    };
+  }
+  if (params.status === 400 && /already running/i.test(combined)) {
+    return {
+      tone: 'err',
+      message: 'A run is already active. Wait for it to finish, then try again.',
+    };
+  }
+  if (
+    code.toLowerCase() === 'invalid_model' ||
+    /invalid_model|pinned provider/i.test(combined)
+  ) {
+    return {
+      tone: 'err',
+      message: 'Model routing mismatch (check Settings → Model Accounts or host FACTORY_MODEL_POOL_ROOT)',
+    };
+  }
+  if (/turn_failed|quota|credit/i.test(combinedLower)) {
+    return {
+      tone: 'err',
+      message:
+        'Model provider reported a turn failure or quota limit. Switch accounts in Settings → Model Accounts or replenish credits before retrying.',
+    };
+  }
+
+  const informative =
+    messageText || (detailText && !/^HTTP \d+$/.test(detailText) ? detailText : '');
+  if (informative) {
+    return {
+      tone: 'err',
+      message: informative.slice(0, 260),
+    };
+  }
+
+  return {
+    tone: 'err',
+    message:
+      surface === 'optimize'
+        ? 'Could not start optimization. Check Connect Lab and environment configuration.'
+        : 'The Cockpit could not start your run. Check the run status before trying again.',
+  };
+}
+
 export function describeWaveErrorRemediation(params: {
   stage?: string | null;
   errorId?: string | null;
@@ -3470,17 +4038,37 @@ export function describeWaveErrorRemediation(params: {
 }): string | null {
   const stage = (typeof params.stage === 'string' ? params.stage : '').toLowerCase();
   const errorId = (typeof params.errorId === 'string' ? params.errorId : '').toLowerCase();
-  const reason = (
-    typeof params.reason === 'string'
-      ? params.reason
-      : params.reason && typeof params.reason === 'object'
-        ? JSON.stringify(params.reason)
-        : String(params.reason ?? '')
-  ).toLowerCase();
+  const reason = safeRenderText(params.reason, '').toLowerCase();
+  const combined = `${errorId} ${reason}`;
   const exitCode = params.exitCode;
 
   if (errorId === 'worker_exited' && exitCode === -15) {
     return 'Fix hint: Worker stopped via SIGTERM (exit -15), usually from a server restart or manual stop. Safe to relaunch.';
+  }
+  if (
+    errorId === 'bridge_auth_required' ||
+    /bridge_auth_required|agy relay auth|bridge.*auth.*token/.test(combined)
+  ) {
+    return 'Fix hint: agy relay auth token out of sync — restart local bridge via bluezone-e2e.ps1 agy';
+  }
+  if (
+    errorId === 'invalid_model' ||
+    /invalid_model|pinned provider/.test(combined)
+  ) {
+    return 'Fix hint: Model routing mismatch (check Settings → Model Accounts or host FACTORY_MODEL_POOL_ROOT)';
+  }
+  if (
+    errorId === 'payload_too_large' ||
+    errorId === 'max_input_bytes' ||
+    /\b413\b|max_input_bytes|payload_too_large|body is too large|too large/.test(combined)
+  ) {
+    return 'Fix hint: Request exceeded agy relay input size cap — launch bridge with 1 MB limit (bluezone-e2e.ps1 agy) or shrink prompt context';
+  }
+  if (errorId === 'prompt_override_conflict' || combined.includes('prompt_override_conflict')) {
+    return 'Fix hint: Prompt conflicted with selected model or overrides. Choose Follow Prompt (Auto) or reconcile selected overrides before relaunching.';
+  }
+  if (/\b422\b|unprocessable entity|validation error/.test(combined)) {
+    return 'Fix hint: Request failed validation (HTTP 422). Verify prompt text, model selection, and numeric run bounds before retrying.';
   }
   if (errorId === 'intent_clarification_required' || reason.includes('clarification') || reason.includes('mismatches target')) {
     return 'Fix hint: Prompt quant/model wording conflicted with the pinned target profile. Keep Advanced Quant on Auto and avoid contradicting the selected Model in the prompt.';

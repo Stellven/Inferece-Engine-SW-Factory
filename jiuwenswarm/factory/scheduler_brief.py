@@ -908,6 +908,42 @@ def _source_access(task, prelim, known, advisory):
                 node_source_reads=reads, purpose='Pinned file anchors, symbols and call paths.')
 
 
+def _past_run_deltas(store, task_id, task, contract, limit=8):
+    """Summarize measured history only for this model, target and task's read scope."""
+    from .controller import read_tasks
+    from .redact import sanitize
+    from .store import NotFound
+    from .tactics_ledger import list_tactics
+
+    constraints = task.get('constraints') or {}
+    target = task.get('target') or contract.get('target')
+    profile = constraints.get('target_profile') or (target.get('profile') if isinstance(target, dict) else target)
+    if not profile:
+        return []
+    host = getattr(store, '_store', store)
+    try:
+        wave = json.loads(host.artifact_bytes(task_id, 'gui:wave-context.json'))
+    except (NotFound, OSError, ValueError, TypeError):
+        wave = None
+    subject = contract.get('subject') or task.get('subject') or {}
+    model = subject.get('model') if isinstance(subject, dict) else None
+    source = task.get('source') or {}
+    model_id = ((wave.get('model_id') if isinstance(wave, dict) else None)
+                or constraints.get('model_id') or (source.get('model_id') if isinstance(source, dict) else None)
+                or (model.get('model_id') or model.get('name') if isinstance(model, dict) else model))
+    if not isinstance(model_id, str) or not model_id:
+        return []
+    allowed = {task_id, *read_tasks(task)}
+    if hasattr(store, 'readable'):
+        allowed &= {store.task_id, *store.readable}
+    rows = list_tactics(host, task_ids=allowed, target_profile=profile, model_id=model_id,
+                        include_defaults=False, limit=limit)
+    fields = ('task_id', 'obs_id', 'tactic_id', 'cc', 'env_gate', 'measured_decode_tok_s',
+              'decode_gain_pct', 'outcome', 'quality_evidence_id')
+    return [sanitize({k: v[:128] if isinstance(v, str) else v for k in fields
+                      if isinstance(v := row.get(k), (str, int, float)) and v != ''}) for row in rows]
+
+
 def _nsys_kernel_profile_summary(host, task_id):
     """Extract a compact, bounded summary of gui:kernel-profile.json when present."""
     if host is None or not hasattr(host, 'artifact_bytes'):
@@ -1005,11 +1041,10 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  task=_task_view(task, contract, contracts), plan=plan, neighbours=neighbours,
                  briefing=prelim.get('briefing'), preliminary=prelim, draft_final=draft_final(prelim),
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
-                 latest_operator_note=None, budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
+                 source_access=_source_access(task, prelim, known, planner_advice), latest_operator_note=None,
+                 budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
     if model_packet:
-        if access := _source_access(task, prelim, known, planner_advice):
-            fixed['source_access'] = access
         notes = _operator_notes(host, task_id, 1200)
         current_note = next((note for scope in (node_id, None) for note in reversed(notes)
                              if note.get('text') and note.get('node_id') == scope), None)
@@ -1018,6 +1053,9 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     nsys_summary = _nsys_kernel_profile_summary(host, task_id)
     if nsys_summary is not None:
         performance = dict(performance or {}, nsys_kernel_profile=nsys_summary)
+    past_deltas = _past_run_deltas(store, task_id, task, contract)
+    if past_deltas:
+        performance = dict(performance or {}, past_run_deltas=past_deltas)
     if performance:
         fixed['performance_context'] = performance
     from itertools import islice

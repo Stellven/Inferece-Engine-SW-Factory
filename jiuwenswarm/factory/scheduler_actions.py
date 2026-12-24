@@ -116,6 +116,16 @@ def fix_progress(host, task_id, node, final):
                and v['final_digest'] == node.get('final_contract')
                for _, v, _ in _records(host, task_id, FIX_TURN_KIND))
     limit = final.get('node_limits', {}).get('fix_turns', DEFAULT_FIX_TURNS)
+    # Cap actual repair reservations, leaving ordinary work and verifier handoffs alone.
+    raw_cap = os.getenv('FACTORY_LANE_MAX_REPAIR_TURNS', '').strip()
+    if raw_cap:
+        from .parallel import settings
+        try:
+            repair_cap = int(raw_cap)
+        except ValueError:
+            repair_cap = -1
+        if 0 <= repair_cap < limit and settings(host.get_task(task_id))[0] > 1:
+            limit = repair_cap
     preflight = current_source_preflight(host, task_id, node)
     repair = _source_repair_finding(host, task_id, node, preflight)
     if repair and used < limit:

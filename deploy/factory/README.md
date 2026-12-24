@@ -115,6 +115,15 @@ rsi_status
 
 RSI can start on an empty installation. A one-shot initializer creates the scheduler directory on the existing `studio-data` volume. The long-running process mounts only that directory, read-only, at the original Studio path and persists its own SQLite journal in `rsi-observer-state`. The service has Node 24, Python, no network or GPU, and defaults to half a CPU and 512 MiB of RAM. `RSI_OBSERVER_CPUS`, `RSI_OBSERVER_MEMORY` and `RSI_OBSERVER_TMP_SIZE` control the service limits. The temporary filesystem must fit a copy of the largest active Factory SQLite index and its WAL. Keep the journal volume when restarting or recreating the service.
 
+### Non-blocking Core E2E / RSI boundary
+
+On live Core E2E hosts (such as Bluezone `:19210` / `:19216`):
+
+- Leave `FACTORY_PLANNER_RELEASES` **unset** so `planner_versions.head(None)` stays `(0, 'builtin')` with zero `bwrap` subprocess overhead on the E2E critical path. `host_revision()` and `bwrap` remain enabled inside isolated RSI admission trials.
+- RSI observes `factory.sqlite` strictly read-only (`mode=ro`) and writes only to its own operations journal (`~/.local/share/rsidemo/operations`) or an explicitly targeted RSI staging workspace (`--rsi-staging`). `rsi_cc_requests` refuses writes into read-only or active E2E-owned Factory homes.
+- Post-Lab CC scorecard attribution persists single-CC and multi-CC (`combine_cdr`) wave findings and `rsi_nominations` into `factory.sqlite` as a best-effort non-fatal step (bookkeeping errors record a `scorecard_warning` observation without failing completed Lab waves).
+- Graduating any RSI improvement into Core E2E happens strictly through PR review and normal release deployment, never by mutating live E2E Factory homes in place.
+
 **Verify the producer on the installation.** Studio runs the scheduler and workers. The separate `factory` operator shell writes its own home. With Studio running, check the scheduler's resolved root and the homes where the demo actually created a database:
 
 ```sh

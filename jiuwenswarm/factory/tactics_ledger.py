@@ -160,6 +160,8 @@ def list_tactics(
     pack_id: str | None = None,
     cc: str | None = None,
     category: str | None = None,
+    target_profile: str | None = None,
+    model_id: str | None = None,
     task_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     include_defaults: bool = True,
     limit: int | None = 20,
@@ -175,6 +177,13 @@ def list_tactics(
             if scoped_ids is not None:
                 query += ' AND task_id IN (' + ','.join('?' for _ in scoped_ids) + ')'
                 params += tuple(scoped_ids)
+            # Match before limiting so newer, unrelated model runs cannot evict the requested history.
+            if target_profile is not None:
+                query += """ AND json_extract("values", '$.target_profile') = ?"""
+                params += (target_profile,)
+            if model_id is not None:
+                query += """ AND json_extract("values", '$.model_id') = ?"""
+                params += (model_id,)
             query += ' ORDER BY created DESC, rowid DESC'
             if limit is not None:
                 query += ' LIMIT ?'
@@ -185,7 +194,7 @@ def list_tactics(
                 rows.append(vals)
         except Exception:
             pass
-    if include_defaults:
+    if include_defaults and target_profile is None and model_id is None:
         seen = {r.get('tactic_id') for r in rows}
         for d in DEFAULT_GB10_LESSONS:
             if d['tactic_id'] not in seen:

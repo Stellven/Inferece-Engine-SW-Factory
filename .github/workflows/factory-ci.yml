@@ -38,6 +38,7 @@ jobs:
             tests/factory/test_source_recertification.py \
             tests/factory/test_lab_stats.py \
             tests/factory/test_direct_source_deliver_multicandidate.py \
+            tests/factory/test_planner_revisable_work_orders_578.py \
             tests/factory/test_lab_quality.py \
             tests/factory/test_lab_quality_report.py \
             tests/factory/test_lab_quality_run.py \
@@ -66,6 +67,8 @@ jobs:
             tests/factory/test_cdr_patch_checks.py \
             tests/factory/test_cdr_build_streaming.py \
             tests/factory/test_inspector_evidence_scope.py \
+            tests/factory/test_scheduler_lean_hardening.py \
+            tests/factory/test_scheduler_brief_budget.py \
             tests/factory/test_cdr_matrix_pipeline.py \
             tests/factory/test_cockpit_launch_unblock.py \
             tests/factory/test_cockpit_stop_persisted_campaign.py \
@@ -73,6 +76,7 @@ jobs:
             tests/factory/test_cockpit_model_catalog.py \
             tests/factory/test_gui_wave_objective_model_binding.py \
             tests/factory/test_gemini_model_pool_and_auth_api.py \
+            tests/factory/test_rsi_594_nonblocking_boundary_scorecard.py \
             tests/factory/test_openjiuwen_deep_agent_architecture_guard.py
 
   deterministic-agent-replay:

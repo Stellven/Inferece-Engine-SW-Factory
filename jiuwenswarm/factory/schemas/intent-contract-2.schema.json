@@ -463,6 +463,8 @@
       "properties": {
         "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 4096},
         "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 4096},
+        "attempt_budget": {"type": "integer", "minimum": 1, "maximum": 4096},
+        "desired_deliveries": {"type": "integer", "minimum": 1, "maximum": 4096},
         "mode": {"enum": ["source_only", "built"]},
         "distinct": {"type": "boolean"}
       }

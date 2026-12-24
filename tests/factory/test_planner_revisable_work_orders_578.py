@@ -20,7 +20,9 @@ from jiuwenswarm.factory import (
     plan_compile,
     plan_ir,
     plan_select,
+    planner,
     requirements as req,
+    scheduler,
     scheduler_direct,
 )
 from jiuwenswarm.factory.store import Store
@@ -369,6 +371,8 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
         assert res['delivery_count'] == 2
         assert res['unique_bundles'] == 1  # Acceptance #3: 1 source build serves both runtime combos!
         assert res['failed_combinations'] == 1  # Acceptance #1: bad combo isolated, healthy delivered!
+        assert res['search_outcome']['outcome'] == 'completed'
+        assert res['search_outcome']['qualified_winners'] == 2
         pkg = json.loads(store.artifact_bytes('t-578', f"lab-package:{res['package_id']}"))
         assert set(pkg['lab_task']['arms']) == {'stock', 'candidate-1', 'candidate-2'}
         assert pkg['lab_task']['arms']['candidate-1']['subject'] == pkg['lab_task']['arms']['candidate-2']['subject']
@@ -392,7 +396,7 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
         )
         assert res_stock is None
 
-        # Acceptance #2: All combinations failing returns None (no fabricated delivery) and honest search outcome.
+        # Acceptance #2: All combinations failing returns None (no fabricated delivery) and records honest search outcome.
         manifest_all_bad = {
             'sources': {'src-bad': {'ok': False, 'worktree_dir': '', 'base_commit': base_commit, 'tree': ''}},
             'deliveries': [{'combo_id': 'c-bad-1', 'source_key': 'src-bad', 'composition_error': {'stage': 'merge'}}],
@@ -403,6 +407,13 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
             required_baselines={'stock'}, baseline_subject=baseline_subject,
             shared_stock=False, recipe='source-only',
         ) is None
+        recorded_outcomes = [
+            rec for _, rec, _ in _sched._host_records(store, 't-578', 'cdr_search_outcome')
+        ]
+        assert recorded_outcomes
+        assert recorded_outcomes[-1]['outcome'] == 'no_qualified_candidate'
+        assert recorded_outcomes[-1]['completed'] is True
+        assert recorded_outcomes[-1]['usable_engines_valid'] is False
 
         zero = scheduler_direct.classify_search_outcome(
             qualified_winners=0, desired_deliveries=2, attempt_budget=4, attempts_used=4,
@@ -428,9 +439,13 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
         store.close()
 
 
-def test_578_acceptance_6_scheduler_revises_work_orders_preserving_immutable_constraints():
-    """Acceptance #6: Scheduler can revise decomposition, ordering, capability hints, and optional work
-    without altering model identity, target profile, or final Lab correctness requirements.
+def test_578_acceptance_6_contract_gate_optional_work_orders(tmp_path: Path):
+    """Acceptance #6 + #593: planner.contract_gate is the single authoritative runtime boundary.
+    - Dropping an optional non-deliver node (e.g. optional inspect, or optional integrate_b when
+      deliver_b is explicitly rewired to an active diff producer) succeeds.
+    - Dropping an optional producer while leaving a downstream consumer dangling or without an
+      artifact producer is rejected.
+    - Dropping any non-optional node or any deliver sink is strictly rejected.
     """
     doc = _granite_lab_first_contract(attempt_budget=4, desired_deliveries=1)
     cat = plan_catalog.load()
@@ -439,13 +454,21 @@ def test_578_acceptance_6_scheduler_revises_work_orders_preserving_immutable_con
         'format': 'factory.plan-ir/1',
         'steps': [
             {
+                'id': 'inspect_opt',
+                'kind': 'inspect',
+                'optional': True,
+                'parts': ['layer-compute'],
+                'objective': 'Optional inspection of target files.',
+                'depends_on': [],
+            },
+            {
                 'id': 'integrate_a',
                 'kind': 'integrate',
                 'relation': 'independent_alternative',
                 'branch': 'alt_a',
                 'parts': ['layer-compute'],
                 'objective': 'Implement CUDA decode optimization A.',
-                'depends_on': [],
+                'depends_on': ['inspect_opt'],
             },
             {
                 'id': 'deliver_a',
@@ -473,83 +496,210 @@ def test_578_acceptance_6_scheduler_revises_work_orders_preserving_immutable_con
                 'optional': True,
                 'branch': 'alt_b',
                 'arm': 'candidate-2',
-                'objective': 'Deliver optional variant B.',
+                'objective': 'Deliver variant B.',
                 'depends_on': ['integrate_b'],
             },
         ],
     }
+    compiled_doc, _, _ = plan_compile.compile_plan(ir, sel, doc, catalog=cat)
+    contract_file = tmp_path / 'contract-593.json'
+    contract_file.write_text(json.dumps({
+        'contract_id': 'c-593',
+        'version': 1,
+        'tolerance': 'byte-identical stdout',
+        'extensions': {node_contract.EXTENSION: compiled_doc},
+    }), encoding='utf-8')
+
+    store = Store(tmp_path / 'home')
+    try:
+        task = {
+            'task_id': 't-593-gate',
+            'objective': 'contract_gate optional work order test',
+            'contract_id': str(contract_file),
+            'constraints': {},
+            'allowed_effects': ['workspace.read', 'workspace.write'],
+            'target': 'bluezone-sm89',
+            'budget': {'max_steps': 16},
+        }
+        store.create_task(task)
+
+        def _graph_state():
+            return {
+                c['node_id']: {
+                    'node_id': c['node_id'],
+                    'node_contract': c['node_id'],
+                    'kind': c['kind'],
+                    'state': 'ready',
+                    'check': node_contract.check_spec(c),
+                    'depends_on': list(c.get('predecessors') or ()),
+                }
+                for c in compiled_doc['nodes']
+            }
+
+        # Baseline full graph passes contract_gate.
+        planner.contract_gate(store, 't-593-gate', _graph_state(), task=task)
+
+        # 1. Dropping optional inspect_opt and removing it from downstream depends_on PASSES.
+        after_drop_inspect = _graph_state()
+        after_drop_inspect['inspect_opt']['state'] = 'cancelled'
+        for n in after_drop_inspect.values():
+            n['depends_on'] = [d for d in n['depends_on'] if d != 'inspect_opt']
+        planner.contract_gate(store, 't-593-gate', after_drop_inspect, task=task)
+
+        # 2. Dropping optional integrate_b while leaving deliver_b pointing at cancelled integrate_b FAILS.
+        after_dangling = _graph_state()
+        after_dangling['integrate_b']['state'] = 'cancelled'
+        with pytest.raises(ValueError, match='still depends on dropped optional contract integrate_b'):
+            planner.contract_gate(store, 't-593-gate', after_dangling, task=task)
+
+        # 3. Dropping optional integrate_b and clearing deliver_b.depends_on (no artifact producer) FAILS.
+        after_orphaned_deliver = _graph_state()
+        after_orphaned_deliver['integrate_b']['state'] = 'cancelled'
+        after_orphaned_deliver['deliver_b']['depends_on'] = []
+        with pytest.raises(ValueError, match='without an upstream artifact producer'):
+            planner.contract_gate(store, 't-593-gate', after_orphaned_deliver, task=task)
+
+        # 4. Dropping optional integrate_b AND explicitly rewiring deliver_b to active integrate_a PASSES.
+        after_rewired = _graph_state()
+        after_rewired['integrate_b']['state'] = 'cancelled'
+        after_rewired['deliver_b']['depends_on'] = ['integrate_a']
+        planner.contract_gate(store, 't-593-gate', after_rewired, task=task)
+
+        # 5. Dropping non-optional integrate_a FAILS.
+        after_drop_required = _graph_state()
+        after_drop_required['integrate_a']['state'] = 'cancelled'
+        with pytest.raises(ValueError, match='Uncovered: integrate_a'):
+            planner.contract_gate(store, 't-593-gate', after_drop_required, task=task)
+
+        # 6. Dropping any deliver sink (even one marked optional_work=true) FAILS.
+        after_drop_deliver = _graph_state()
+        after_drop_deliver['deliver_b']['state'] = 'cancelled'
+        with pytest.raises(ValueError, match='Uncovered: deliver_b'):
+            planner.contract_gate(store, 't-593-gate', after_drop_deliver, task=task)
+    finally:
+        store.close()
+
+
+def test_593_system_prompt_has_no_inspect_engine_code_change_templates():
+    """#593 negative control: ai_planner.SYSTEM_PROMPT must not teach inspect_engine -> integrate/merge
+    templates for code-changing plans (inspect_engine is only allowed for no_code_change plans).
+    """
+    prompt = ai_planner.SYSTEM_PROMPT
+    assert 'inspect_engine -> integrate' not in prompt
+    assert 'inspect_engine -> {integrate' not in prompt
+    assert 'inspect_engine` ->' not in prompt
+    assert 'branch orthogonally off inspect_engine' not in prompt
+    assert not hasattr(ai_planner, 'revise_work_order_plan')
+
+
+def test_593_attempt_budget_propagates_from_task_bundle_to_scheduler_and_direct_cdr(tmp_path: Path):
+    """#593 negative control: real ai_planner._task_bundle() output with attempt_budget=8,
+    desired_deliveries=2, mode='source_only', dimension_shape='auto' must propagate 8 (never
+    defaulting to 16 or None) into _infer_auto_deliveries, matrix_wave_options, plan_matrix_batch,
+    and try_direct_combine_cdr.
+    """
+    from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec
+
+    doc = _granite_lab_first_contract(attempt_budget=8, desired_deliveries=2)
+    doc['execution_constraints']['dimension_shape'] = 'auto'
+    cat = plan_catalog.load()
+    sel = plan_select.context(doc, catalog=cat)
+    ir = {
+        'format': 'factory.plan-ir/1',
+        'steps': [
+            {
+                'id': 'integrate_a',
+                'kind': 'integrate',
+                'parts': ['layer-compute'],
+                'objective': 'Implement CUDA decode optimization.',
+                'depends_on': [],
+            },
+            {
+                'id': 'deliver_a',
+                'kind': 'deliver',
+                'arm': 'candidate-1',
+                'objective': 'Deliver candidate to Lab.',
+                'depends_on': ['integrate_a'],
+            },
+        ],
+    }
     compiled_doc, plan, _ = plan_compile.compile_plan(ir, sel, doc, catalog=cat)
+    cpath = tmp_path / 'contract.json'
+    ppath = tmp_path / 'plan.json'
+    cpath.write_text(json.dumps(doc), encoding='utf-8')
+    ppath.write_text(json.dumps(plan), encoding='utf-8')
 
-    # Valid Scheduler revision: drop optional alternative B and add a capability hint on integrate_a.
-    revised = ai_planner.revise_work_order_plan(
-        compiled_doc,
-        task_input=doc,
-        drop_optional_nodes=['integrate_b', 'deliver_b'],
-        capability_hints={'integrate_a': ['factory.source_workbench']},
-        reorder=['integrate_a', 'deliver_a'],
+    bundle = ai_planner._task_bundle(doc, {'node_contracts': compiled_doc}, cpath, ppath)
+    constraints = bundle['constraints']
+    assert constraints['delivery']['attempt_budget'] == 8
+    assert constraints['delivery']['desired_deliveries'] == 2
+    assert 'max_deliveries' not in constraints['delivery']
+    assert 'min_deliveries' not in constraints['delivery']
+
+    # 1. _infer_auto_deliveries reads attempt_budget=8 from _task_bundle constraints.
+    assert scheduler._infer_auto_deliveries(constraints) == 8
+    assert scheduler._infer_auto_deliveries({'delivery': constraints['delivery']}) == 8
+
+    # 2. matrix_wave_options resolves auto dimension_shape to product <= 8 (not 16).
+    auto_constraints = dict(constraints, dimension_shape='auto')
+    wave_opts = scheduler.matrix_wave_options(auto_constraints)
+    shape = wave_opts['dimension_shape']
+    assert shape['C'] * shape['D'] * shape['R'] == 8
+
+    # 3. plan_matrix_batch with auto shape and max_combos=None caps selected combos to 8 (not 16).
+    slots = [
+        SlotSpec(name='C_a', dimension='C', owned_paths=(), options=(SlotOption('stock'), SlotOption('opt_a'))),
+        SlotSpec(name='C_b', dimension='C', owned_paths=(), options=(SlotOption('stock'), SlotOption('opt_b'))),
+        SlotSpec(name='D_data', dimension='D', owned_paths=(), options=(SlotOption('stock'), SlotOption('q8'))),
+        SlotSpec(name='R_rt', dimension='R', owned_paths=(), options=(
+            SlotOption('stock'), SlotOption('fa'), SlotOption('cg'), SlotOption('ub512'),
+        )),
+    ]
+    batch = scheduler.plan_matrix_batch(
+        slots,
+        task={'constraints': auto_constraints},
+        target_profile='bluezone-sm89',
     )
-    assert [n['node_id'] for n in revised['nodes']] == ['integrate_a', 'deliver_a']
-    assert 'factory.source_workbench' in revised['nodes'][0]['work']['helpful_ccs']
-    # Final Lab correctness requirement O1 stays intact on deliver_a!
-    assert 'O1' in revised['nodes'][1]['requirement_ids']
-    assert revised['nodes'][0]['hands_to'] == 'deliver_a'
-    assert revised['nodes'][1]['hands_to'] == 'lab_manager'
+    assert len(batch) == 8
 
-    # Correction #1a: dropping an optional producer without dropping or rewiring its delivery MUST be rejected!
-    with pytest.raises(ValueError, match='dangling'):
-        ai_planner.revise_work_order_plan(
-            compiled_doc,
-            task_input=doc,
-            drop_optional_nodes=['integrate_b'],
+    # 4. try_direct_combine_cdr reads attempt_budget=8 (not fallback 16) when deliveries_budget is omitted.
+    base_commit, _, _, _, _ = _init_repo_with_two_candidates(tmp_path)
+    store = Store(tmp_path / 'home')
+    try:
+        store.create_task({
+            'task_id': 't-593-cdr',
+            'objective': 'attempt_budget propagation into try_direct_combine_cdr',
+            'constraints': auto_constraints,
+            'allowed_effects': ['workspace.read', 'workspace.write'],
+            'target': 'bluezone-sm89',
+            'budget': {'max_steps': 16},
+        })
+        cdr_res = scheduler_direct.try_direct_combine_cdr(
+            store,
+            't-593-cdr',
+            {'node_id': 'combine_cdr', 'kind': 'merge', 'state': 'ready', 'depends_on': []},
+            wave_dir=tmp_path / 'wave',
+            base_repo=tmp_path / 'base_repo',
+            base_ref=base_commit,
+            sealed_slots=slots,
+            target_profile='bluezone-sm89',
         )
+        assert cdr_res is not None
+        assert cdr_res['selected_count'] == 8
+    finally:
+        store.close()
 
-    # Correction #1b: dropping optional producer with explicit rewiring recomputes hands_to & validates routes!
-    int_a_node = next(n for n in compiled_doc['nodes'] if n['node_id'] == 'integrate_a')
-    int_a_port = next(o['name'] for o in int_a_node['outputs'] if o['kind'] == 'diff')
-    rewired = ai_planner.revise_work_order_plan(
-        compiled_doc,
-        task_input=doc,
-        drop_optional_nodes=['integrate_b'],
-        rewire_inputs={'deliver_b': [{'name': int_a_port, 'from': f'integrate_a.{int_a_port}'}]},
-    )
-    rewired_by_id = {n['node_id']: n for n in rewired['nodes']}
-    assert set(rewired_by_id) == {'integrate_a', 'deliver_a', 'deliver_b'}
-    assert rewired_by_id['deliver_b']['predecessors'] == ['integrate_a']
-    assert rewired_by_id['deliver_b']['inputs'] == [{'name': int_a_port, 'from': f'integrate_a.{int_a_port}'}]
-    assert rewired_by_id['integrate_a']['hands_to'] in {'deliver_a', 'deliver_b'}
-    assert rewired_by_id['deliver_b']['hands_to'] == 'lab_manager'
-    assert node_contract.problems(rewired) == []
 
-    # Correction #1c: dropping optional consumer while leaving a dead-end producer MUST be rejected!
-    with pytest.raises(ValueError, match='dead-end'):
-        ai_planner.revise_work_order_plan(
-            compiled_doc,
-            task_input=doc,
-            drop_optional_nodes=['deliver_b'],
-        )
-
-    # Correction #1d: rewiring to an unknown port MUST be rejected!
-    with pytest.raises(ValueError, match='unknown output port'):
-        ai_planner.revise_work_order_plan(
-            compiled_doc,
-            task_input=doc,
-            drop_optional_nodes=['integrate_b'],
-            rewire_inputs={'deliver_b': [{'name': 'change', 'from': 'integrate_a.nonexistent'}]},
-        )
-
-    # Invalid revision: attempting to mutate model identity or drop final correctness requirement is rejected!
-    with pytest.raises(ValueError, match='immutable'):
-        ai_planner.revise_work_order_plan(
-            compiled_doc,
-            task_input=doc,
-            override_model_id='model/other-model',
-        )
-    with pytest.raises(ValueError, match='immutable'):
-        ai_planner.revise_work_order_plan(
-            compiled_doc,
-            task_input=doc,
-            drop_requirement_ids=['O1'],
-        )
+def test_593_legacy_dimension_shape_below_min_deliveries_sets_matrix_wave_and_effective_cap():
+    """#586 / #593 negative control: legacy dimension_shape='2x1x4' (total=8) with min_deliveries=16
+    must still mark matrix_wave=True and expose effective_cap=8 rather than silently omitting it.
+    """
+    doc = _granite_lab_first_contract()
+    doc['delivery'] = {'mode': 'source_only', 'distinct': True, 'min_deliveries': 16, 'max_deliveries': 16}
+    doc['execution_constraints']['dimension_shape'] = '2x1x4'
+    dinfo = req.delivery_info(doc)
+    assert dinfo['matrix_wave'] is True
+    assert dinfo['effective_cap'] == 8
 
 
 def test_578_correction_2_preserves_outputs_review_and_explicit_reviews_across_all_kinds():

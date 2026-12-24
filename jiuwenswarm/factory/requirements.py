@@ -286,6 +286,21 @@ def delivery_problems(document) -> list[dict]:
     return found
 
 
+def effective_attempt_budget(delivery_cfg) -> int | None:
+    """Canonical delivery attempt-budget reader shared by Planner and Scheduler (#578/#593).
+
+    Reads ``attempt_budget`` first, falling back to legacy ``max_deliveries`` then
+    ``min_deliveries``. Returns a strict integer in ``1..MAX_DELIVERIES`` or ``None``.
+    """
+    if not isinstance(delivery_cfg, dict) and not hasattr(delivery_cfg, 'get'):
+        return None
+    for key in ('attempt_budget', 'max_deliveries', 'min_deliveries'):
+        val = delivery_cfg.get(key)
+        if _is_strict_int(val) and 1 <= val <= MAX_DELIVERIES:
+            return val
+    return None
+
+
 def delivery_info(document) -> dict:
     """Normalized delivery policy from ``delivery`` (or compatible defaults with provenance audit)."""
     raw, src_field = _raw_delivery_block(document)
@@ -378,6 +393,11 @@ def delivery_info(document) -> dict:
                 info['matrix_wave'] = True
         elif uses_attempt_budget or spec.total >= min_d:
             info['matrix_wave'] = True
+        elif spec.total > 1:
+            # #586/#593: a declared multi-cell dimension_shape (e.g. 2x1x4=8) with legacy
+            # min_deliveries > spec.total must never silently drop matrix_wave; expose explicit cap.
+            info['matrix_wave'] = True
+            info['effective_cap'] = spec.total
     return info
 
 

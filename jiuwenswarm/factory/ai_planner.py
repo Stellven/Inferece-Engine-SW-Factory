@@ -71,7 +71,7 @@ Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 RULES = """How to decide (Task-Driven Decoupled Planning):
 1. Use optional steps[*].cc_hints to suggest installed IDs from the Full CC Library for Scheduler consideration. Hints do not pin releases or stand in for changed parts. Steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead). When selection.open_means is true (an improve/open-means contract with no fixed changed parts in scope.parts), pick 1-2 concrete optimization means that fit the model/engine misfit and put their recommended node_type, unit, or exact eligible CC ID in steps[*].parts on integrate steps—NEVER select observability-only capsules or unrelated weight-format converters for an improve objective. When selection.no_code_change is true (scope.parts has no changed engine parts and selection.open_means is false), do NOT select or bind any source-changing builder/converter capsules (weights.*, observability.*, engine.build_*, etc.) and do NOT emit integrate/merge/tune steps; design a pure build-and-delivery DAG (inspect_engine -> build_candidate -> deliver) using factory.* helpers.
 2. Capability gap escalation: if any REQUIRED changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: Optional missing CCs in selection.optional_missing_capabilities are already skipped by the host with a warning — NEVER emit missing_capabilities or dead steps for optional_missing_capabilities; keep planning around the resolved CC bindings. Likewise, when selection.missing_capabilities is empty and either every required changed part is already resolved in selection.cc_resolution.part_to_capsule OR selection.open_means is true with non-empty selection.cc_resolution.open_means_candidates, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
-3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every chosen/resolved part or unit whose bound capsule has a hardware risk in selection.risks (do NOT add preflight entries for unchosen open_means_candidates). When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
+3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every chosen/resolved part or unit whose bound capsule has a hardware risk in selection.risks (do NOT add preflight entries for unchosen open_means_candidates). When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=[]) reading task:source directly before those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units converge onto a shared downstream build or deliver sink (never pick an option absent from selection.merge_options); omit when 0 or 1 diff unit OR when separate candidate branches deliver independently to their own terminal deliver nodes without converging. Declare a single combine step (id="combine", kind="merge") depending on the converging integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
 6. steps: concise ordered list of AT MOST 16 TaskGraph steps total (keeping total node turns within the task's max_turns budget and TLC state exploration fast). Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "branch", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
@@ -80,21 +80,23 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - kind must be one of inspect, investigate, integrate, merge, build, tune, deliver.
    - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at delivery. When selection.delivery.mode is source_only, deliver the checked source for custody without building a candidate image or requiring a lab report. For built delivery, leave runtime benchmarking, baseline calibration, and acceptance verification to factory.lab_manager, lab_agent, and the verifier. NEVER emit measure, accept, report, or decide steps.
    - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
-     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
-     * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
-     * Compact combinatorial matrix wave (selection.delivery.matrix_wave=true): do NOT emit max_deliveries parallel deliver_candidate_* leaves (which cause TLC state-space explosion). Instead emit inspect_engine -> 2 to 4 orthogonal integrate_<lane> steps -> a single combine_cdr merge step (id="combine_cdr", kind="merge", cc_hints=["scheduler.select_cdr_wave"], depends_on=[all integrate steps]) -> a single deliver step (depends_on=["combine_cdr"]). Scheduler expands combine_cdr into the campaign's C x D x R deliveries_budget at dispatch.
+     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially starting directly from task:source (integrate_1 [depends_on=[]] -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
+     * Independent multi-lane delivery (e.g. 2 or 4 source candidates): root each integrate_<variant> directly on task:source (depends_on=[]) and end in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
+     * Compact combinatorial matrix wave (selection.delivery.matrix_wave=true): do NOT emit max_deliveries parallel deliver_candidate_* leaves (which cause TLC state-space explosion). Instead emit 2 to 4 orthogonal integrate_<lane> steps (depends_on=[]) -> a single combine_cdr merge step (id="combine_cdr", kind="merge", cc_hints=["scheduler.select_cdr_wave"], depends_on=[all integrate steps]) -> a single deliver step (depends_on=["combine_cdr"]). Scheduler expands combine_cdr into the campaign's C x D x R attempt_budget/deliveries_budget at dispatch.
      * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
      * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
-   - Typical structures (3-9 steps):
-     * Single sequential source lane: inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver (arm="candidate").
-     * Single packaged candidate: inspect_engine -> optional preflight -> integrate_<part> -> combine (only when >=2 diffs converge) -> build_candidate -> deliver.
-     * Independent source candidates: inspect_engine -> [integrate_a (branch="variant_a") -> deliver_a, integrate_b (branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
-     * Multi-pack comparison routes: inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
+   - Typical structures (2-8 steps):
+     * Single sequential source lane: integrate_1 (depends_on=[]) -> integrate_2 -> integrate_3 -> deliver (arm="candidate").
+     * Single packaged candidate: optional preflight (depends_on=[]) -> integrate_<part> -> combine (only when >=2 diffs converge) -> build_candidate -> deliver.
+     * Independent source candidates: [integrate_a (depends_on=[], branch="variant_a") -> deliver_a, integrate_b (depends_on=[], branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
+     * Multi-pack comparison routes (no_code_change=true only): inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults.
 9. Respect selection.residency_regime: prefer axis C+R capsules when regime is "resident", and axis D+R capsules when regime is "out_of_core". On open-means waves, give sibling integrate steps distinct axis-aligned feature/parts (e.g., compute vs data vs runtime) so they bind complementary CCs across axes.
 10. When ranking open_means_candidates for short or open-ended prompts, weigh each candidate's prior evidence (state, measured_waves, median_tok_s_delta, best_speedup, build/parity pass rates) and avoid archive or rsi_repair releases.
-11. Revisable Lab-first work orders (#578): do NOT create mandatory inventory, opinion, declaration-proof, or pre-Lab review nodes; inspection belongs inside candidate implementation when needed (inspect_engine is optional). Explicitly identify independent alternatives (relation="independent_alternative") versus composed changes (relation="composed"), keep stock/control separate from candidates, preserve attempt_budget separately from desired_deliveries, and allow Scheduler to revise decomposition, ordering, capability selection, and optional work within genuine task constraints."""
+11. Revisable Lab-first work orders (#578/#593): do NOT create mandatory inspect_engine, inventory, opinion, declaration-proof, or pre-Lab review nodes on code-changing tasks; inspection belongs inside candidate implementation (integrate steps start directly from task:source with depends_on=[]). Explicitly identify independent alternatives (relation="independent_alternative") versus composed changes (relation="composed"), keep stock/control separate from candidates, preserve attempt_budget separately from desired_deliveries, and allow Scheduler to revise decomposition, ordering, capability selection, and optional work within genuine task constraints."""
+
+SYSTEM_PROMPT = f"{SYSTEM}\n\n{RULES}"
 
 
 def _sha(data):
@@ -2394,217 +2396,6 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
         'contract_version': next_ver,
         'replan_dir': str(replan_dir),
     }
-
-
-def revise_work_order_plan(
-    document: dict,
-    *,
-    task_input: dict,
-    drop_optional_nodes: list[str] | tuple[str, ...] = (),
-    rewire_inputs: dict[str, list[dict]] | None = None,
-    capability_hints: dict[str, list[str]] | None = None,
-    reorder: list[str] | tuple[str, ...] | None = None,
-    override_model_id: str | None = None,
-    override_target_profile: str | None = None,
-    drop_requirement_ids: list[str] | tuple[str, ...] = (),
-) -> dict:
-    """Apply a Scheduler work-order revision while enforcing immutable task constraints (#578).
-
-    Scheduler may adjust decomposition (dropping optional work), explicitly rewire artifact
-    inputs, adjust node ordering, and add capability hints within genuine task constraints.
-    Mutations to model identity, target profile, or final Lab correctness requirements, as well
-    as dropping an optional producer without dropping or explicitly rewiring its consumers, are
-    strictly rejected. ``hands_to`` and all dependency/artifact routes are recomputed and
-    validated before returning.
-    """
-    import copy
-    from collections import deque
-
-    subject = (task_input.get('subject') or {}) if isinstance(task_input, dict) else {}
-    orig_model = str((subject.get('model') or {}).get('id') or (subject.get('model') or {}).get('name') or '')
-    orig_target = str((req.target_info(task_input) or {}).get('profile') or '')
-    if override_model_id is not None and str(override_model_id) != orig_model:
-        raise ValueError(f'Work-order revision cannot change immutable model identity ({orig_model!r} -> {override_model_id!r})')
-    if override_target_profile is not None and str(override_target_profile) != orig_target:
-        raise ValueError(f'Work-order revision cannot change immutable target profile ({orig_target!r} -> {override_target_profile!r})')
-
-    lab_correctness_ids = {
-        str(o['id'])
-        for o in req.obligations_list(task_input)
-        if not plan_compile._is_prelab_paperwork_obligation(o)
-        and (o.get('form') == 'invariant' or o.get('judged_by') == 'lab')
-    }
-    forbidden_drops = sorted(set(str(r) for r in (drop_requirement_ids or ())) & lab_correctness_ids)
-    if forbidden_drops:
-        raise ValueError(f'Work-order revision cannot drop immutable final correctness requirement(s): {forbidden_drops}')
-
-    revised = copy.deepcopy(document)
-    nodes = list(revised.get('nodes') or [])
-    by_id = {n['node_id']: n for n in nodes}
-
-    drop_set = set(drop_optional_nodes or ())
-    for nid in sorted(drop_set):
-        node = by_id.get(nid)
-        if node is None:
-            raise ValueError(f'Unknown node in drop_optional_nodes: {nid!r}')
-        facts = (node.get('briefing') or {}).get('facts') or []
-        if 'optional_work=true' not in facts:
-            raise ValueError(f'Cannot drop non-optional node {nid!r} during work-order revision')
-    nodes = [n for n in nodes if n['node_id'] not in drop_set]
-    remaining_by_id = {n['node_id']: n for n in nodes}
-    remaining_ids = set(remaining_by_id)
-
-    rewired_ids: set[str] = set()
-    if rewire_inputs:
-        for nid, new_inputs in rewire_inputs.items():
-            target_node = remaining_by_id.get(nid)
-            if target_node is None:
-                raise ValueError(f'Unknown or dropped node in rewire_inputs: {nid!r}')
-            if not isinstance(new_inputs, list) or not new_inputs or not all(
-                isinstance(inp, dict) and isinstance(inp.get('name'), str) and isinstance(inp.get('from'), str)
-                for inp in new_inputs
-            ):
-                raise ValueError(f'rewire_inputs[{nid!r}] must be a non-empty list of {{name, from}} input bindings')
-            target_node['inputs'] = copy.deepcopy(new_inputs)
-            rewired_preds: list[str] = []
-            for p in target_node.get('predecessors') or ():
-                if p not in drop_set and p not in rewired_preds:
-                    rewired_preds.append(p)
-            for inp in new_inputs:
-                ref = str(inp.get('from') or '')
-                if '.' in ref and not ref.startswith(('task:', 'contract:')):
-                    src_id = ref.partition('.')[0]
-                    if src_id not in rewired_preds:
-                        rewired_preds.append(src_id)
-            if rewired_preds:
-                target_node['predecessors'] = rewired_preds
-            else:
-                target_node.pop('predecessors', None)
-            rewired_ids.add(nid)
-
-    # Reject dangling dependencies or artifact inputs to dropped optional producers.
-    for n in nodes:
-        nid = n['node_id']
-        for inp in n.get('inputs') or ():
-            ref = str(inp.get('from') or '')
-            if '.' in ref and not ref.startswith(('task:', 'contract:')):
-                src_id = ref.partition('.')[0]
-                if src_id in drop_set:
-                    raise ValueError(
-                        f'Dropping optional producer {src_id!r} leaves {nid!r} with dangling artifact input {ref!r}; '
-                        f'drop {nid!r} as well or explicitly rewire it via rewire_inputs'
-                    )
-        dangling_preds = [p for p in (n.get('predecessors') or ()) if p in drop_set]
-        if dangling_preds:
-            raise ValueError(
-                f'Dropping optional producer(s) {dangling_preds} leaves {nid!r} with dangling predecessor(s); '
-                f'drop {nid!r} as well or explicitly rewire it via rewire_inputs'
-            )
-
-    if capability_hints:
-        for nid, hints in capability_hints.items():
-            target_node = remaining_by_id.get(nid)
-            if target_node is None:
-                raise ValueError(f'Unknown node in capability_hints: {nid!r}')
-            work = target_node.setdefault('work', {})
-            merged = list(dict.fromkeys([*(work.get('helpful_ccs') or []), *hints]))[:12]
-            work['helpful_ccs'] = merged
-
-    # Validate every dependency and artifact route across the revised DAG.
-    outputs_by_node = {
-        nid: {o['name']: o for o in (node.get('outputs') or ())}
-        for nid, node in remaining_by_id.items()
-    }
-    in_degree = {nid: 0 for nid in remaining_ids}
-    children: dict[str, list[str]] = {nid: [] for nid in remaining_ids}
-    for n in nodes:
-        nid = n['node_id']
-        nkind = n.get('kind', '')
-        accepted_kinds = plan_checks.ACCEPTS.get(nkind, set())
-        preds = list(n.get('predecessors') or ())
-        for pred in preds:
-            if pred == nid:
-                raise ValueError(f'Node {nid!r} cannot depend on itself')
-            if pred not in remaining_by_id:
-                raise ValueError(f'Node {nid!r} references unknown predecessor {pred!r}')
-            in_degree[nid] += 1
-            children[pred].append(nid)
-        upstream_artifact_inputs = 0
-        for inp in n.get('inputs') or ():
-            ref = str(inp.get('from') or '')
-            if ref.startswith(('task:', 'contract:')):
-                continue
-            src_id, sep, port = ref.partition('.')
-            if not sep or src_id not in remaining_by_id:
-                raise ValueError(f'Node {nid!r} input {ref!r} references missing producer {src_id!r}')
-            if src_id not in preds:
-                raise ValueError(f'Node {nid!r} input {ref!r} producer {src_id!r} is not in predecessors {preds}')
-            out_spec = outputs_by_node[src_id].get(port)
-            if out_spec is None:
-                raise ValueError(f'Node {nid!r} input {ref!r} references unknown output port {port!r} on {src_id!r}')
-            if accepted_kinds and out_spec.get('kind') not in accepted_kinds:
-                raise ValueError(
-                    f'Node {nid!r} ({nkind}) cannot accept output kind {out_spec.get("kind")!r} from {ref!r}'
-                )
-            if out_spec.get('kind') in {'diff', 'source_bundle', 'image', 'evidence'}:
-                upstream_artifact_inputs += 1
-        if nkind == 'deliver' and upstream_artifact_inputs == 0:
-            raise ValueError(
-                f'Delivery node {nid!r} has no upstream artifact input after revision; '
-                f'drop {nid!r} or rewire it to a remaining producer output'
-            )
-
-    # Reject cycles in the revised dependency graph.
-    queue = deque(nid for nid, deg in in_degree.items() if deg == 0)
-    visited = 0
-    while queue:
-        cur = queue.popleft()
-        visited += 1
-        for nxt in children[cur]:
-            in_degree[nxt] -= 1
-            if in_degree[nxt] == 0:
-                queue.append(nxt)
-    if visited != len(nodes):
-        raise ValueError('Revised work-order plan contains a dependency cycle')
-
-    if reorder is not None:
-        order_list = list(reorder)
-        if set(order_list) != remaining_ids or len(order_list) != len(nodes):
-            raise ValueError('reorder must contain every remaining node_id exactly once')
-        pos = {nid: idx for idx, nid in enumerate(order_list)}
-        for n in nodes:
-            for pred in n.get('predecessors') or ():
-                if pos[pred] >= pos[n['node_id']]:
-                    raise ValueError(f'reorder violates dependency {pred!r} -> {n["node_id"]!r}')
-        nodes.sort(key=lambda n: pos[n['node_id']])
-
-    # Recompute hands_to on all remaining nodes and reject dead-end non-deliver producers.
-    for n in nodes:
-        nid = n['node_id']
-        if n.get('kind') == 'deliver':
-            n['hands_to'] = 'lab_manager'
-        else:
-            downstream = next((m['node_id'] for m in nodes if nid in (m.get('predecessors') or ())), '')
-            if not downstream:
-                raise ValueError(
-                    f'Non-deliver node {nid!r} has no downstream consumer after revision (dead-end producer)'
-                )
-            n['hands_to'] = downstream
-
-    # Verify at least one deliver node survives and retains immutable Lab correctness obligations.
-    delivers = [n for n in nodes if n.get('kind') == 'deliver']
-    if not delivers:
-        raise ValueError('Work-order revision must retain at least one terminal deliver node')
-    deliver_reqs = {rid for d in delivers for rid in (d.get('requirement_ids') or ())}
-    missing_correctness = sorted(lab_correctness_ids - deliver_reqs)
-    if missing_correctness:
-        raise ValueError(f'Work-order revision dropped immutable final correctness requirement(s): {missing_correctness}')
-
-    revised['nodes'] = nodes
-    schema_probs = node_contract.problems(revised)
-    if schema_probs:
-        raise ValueError('Revised work-order plan failed node-contract schema validation: ' + '; '.join(schema_probs))
-    return revised
 
 
 def main_footage(

@@ -169,13 +169,22 @@ def plan_for_task(task, plan=None):
     return plan.get('planner', 'unnamed planner'), graph_nodes(task, plan, node_contracts)
 
 
+def _is_optional_contract(contract: dict) -> bool:
+    """Only non-deliver contracts explicitly marked optional_work=true may be dropped by Scheduler."""
+    if contract.get('kind') == 'deliver':
+        return False
+    facts = (contract.get('briefing') or {}).get('facts') or ()
+    return 'optional_work=true' in facts
+
+
 def contract_gate(host, task_id, after, *, task=None):
     """Every revision of a planned graph keeps the contracted work: called on each plan patch.
 
-    The agent may add its own nodes and reorder, retry or supersede work, but every node
-    contract stays covered by an active node that carries that contract's kind and checks
-    and depends on nodes covering the contract's predecessors; only a contracted deliver
-    node may be a deliver node.
+    The agent may add its own nodes and reorder, retry or supersede work, and may drop
+    non-deliver contracts explicitly marked ``optional_work=true`` provided no active
+    downstream node keeps a dangling dependency or loses a required artifact producer
+    without explicit rewiring. Every required node contract (and every deliver sink)
+    stays covered by an active node carrying that contract's kind and checks.
     """
     from .node_contract import check_spec, for_task
     task = task if task is not None else host.get_task(task_id)
@@ -216,12 +225,65 @@ def contract_gate(host, task_id, after, *, task=None):
             raise ValueError(f'Node {node["node_id"]} must keep the kind and checks of node contract {name}'
                              + (' (as finalized for this node)' if node.get('final_contract') else ''))
         covering.setdefault(name, []).append(node)
-    missing = [name for name in by_id if name not in covering]
+    dropped_optional = {name for name, c in by_id.items() if name not in covering and _is_optional_contract(c)}
+    missing = [name for name in by_id if name not in covering and name not in dropped_optional]
     if missing:
         raise ValueError('Every node contract stays covered by an active node; supersede with a node of the same '
                          'node_contract instead of cancelling. Uncovered: ' + ', '.join(missing))
     for name, nodes in covering.items():
+        contract = by_id[name]
         for node in nodes:
-            for predecessor in by_id[name].get('predecessors', []):
+            active_deps = [
+                dep for dep in node.get('depends_on', ())
+                if dep in after and after[dep].get('state') not in {'cancelled', 'superseded'}
+            ]
+            for predecessor in contract.get('predecessors', []):
+                if predecessor in dropped_optional:
+                    if any(
+                        dep in after
+                        and after[dep].get('node_contract') == predecessor
+                        and after[dep].get('state') in {'cancelled', 'superseded'}
+                        for dep in node.get('depends_on', ())
+                    ):
+                        raise ValueError(
+                            f'Node {node["node_id"]} still depends on dropped optional contract {predecessor}; '
+                            'rewire its dependencies to an active producer'
+                        )
+                    pred_outputs = {
+                        o.get('name'): o.get('kind')
+                        for o in (by_id[predecessor].get('outputs') or ())
+                        if isinstance(o, dict)
+                    }
+                    consumed_artifact_kinds = {
+                        pred_outputs.get(str(inp.get('from', '')).partition('.')[2])
+                        for inp in (contract.get('inputs') or ())
+                        if isinstance(inp, dict)
+                        and str(inp.get('from', '')).startswith(f'{predecessor}.')
+                        and pred_outputs.get(str(inp.get('from', '')).partition('.')[2])
+                        in {'diff', 'source_bundle', 'image'}
+                    }
+                    if consumed_artifact_kinds:
+                        has_replacement = False
+                        for dep in active_deps:
+                            dep_contract_id = after[dep].get('node_contract')
+                            if dep_contract_id and dep_contract_id in by_id:
+                                dep_out_kinds = {
+                                    o.get('kind')
+                                    for o in (by_id[dep_contract_id].get('outputs') or ())
+                                    if isinstance(o, dict)
+                                }
+                                if dep_out_kinds & consumed_artifact_kinds:
+                                    has_replacement = True
+                                    break
+                            elif after[dep].get('kind') in {'integrate', 'merge', 'build', 'tune'}:
+                                has_replacement = True
+                                break
+                        if not has_replacement:
+                            raise ValueError(
+                                f'Dropping optional producer {predecessor} leaves active node {node["node_id"]} '
+                                f'without an upstream artifact producer for {sorted(consumed_artifact_kinds)}; '
+                                'explicitly rewire depends_on to an active producer'
+                            )
+                    continue
                 if not any(dep in after and after[dep].get('node_contract') == predecessor for dep in node['depends_on']):
                     raise ValueError(f'Node {node["node_id"]} must depend on a node covering its contract predecessor {predecessor}')

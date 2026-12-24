@@ -136,23 +136,20 @@ def _fixed_axes_from_contract(task_input) -> dict[str, int] | None:
 def _infer_auto_deliveries(constraints, *, task_input=None, deliveries=None) -> int:
     if type(deliveries) is int and 1 <= deliveries <= 4096:
         return deliveries
+    from . import requirements as req
+
     if isinstance(constraints, Mapping):
-        for key in ('deliveries_per_run', 'deliveries'):
+        for key in ('attempt_budget', 'deliveries_per_run', 'deliveries'):
             val = constraints.get(key)
             if type(val) is int and 1 <= val <= 4096:
                 return val
-        deliv = constraints.get('delivery')
-        if isinstance(deliv, Mapping):
-            for key in ('max_deliveries', 'min_deliveries'):
-                val = deliv.get(key)
-                if type(val) is int and 1 <= val <= 4096:
-                    return val
+        val = req.effective_attempt_budget(constraints.get('delivery'))
+        if type(val) is int and 1 <= val <= 4096:
+            return val
     if isinstance(task_input, Mapping):
-        from . import requirements as req
-
         dinfo = req.delivery_info(task_input)
         if dinfo.get('declared'):
-            val = dinfo.get('max_deliveries') or dinfo.get('min_deliveries')
+            val = req.effective_attempt_budget(dinfo)
             if type(val) is int and 1 <= val <= 4096:
                 return val
     return 16
@@ -231,11 +228,13 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     ):
         wave['dimension_shape'] = 'auto'
         if max_combos is None:
-            deliv = constraints.get('delivery')
-            if isinstance(deliv, Mapping):
-                val = deliv.get('max_deliveries') or deliv.get('min_deliveries')
-                if type(val) is int and 1 <= val <= 4096:
-                    max_combos = val
+            from . import requirements as req
+
+            val = constraints.get('attempt_budget')
+            if not (type(val) is int and 1 <= val <= 4096):
+                val = req.effective_attempt_budget(constraints.get('delivery'))
+            if type(val) is int and 1 <= val <= 4096:
+                max_combos = val
     if model_fully_resident is None and isinstance(constraints, Mapping):
         model_fully_resident = constraints.get('model_fully_resident')
     if dimension_shape is not None:

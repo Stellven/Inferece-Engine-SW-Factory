@@ -14,8 +14,7 @@ Schema example (decoupled mode):
   "merge": {"option": "M1|M2|M3", "why": "..."},
   "priority": [["<part_a>", "<part_b>"]],
   "steps": [
-    {"id": "inspect_engine", "kind": "inspect", "objective": "...", "depends_on": []},
-    {"id": "preflight_unit", "kind": "investigate", "parts": ["<part>"], "objective": "...", "depends_on": ["inspect_engine"]},
+    {"id": "preflight_unit", "kind": "investigate", "parts": ["<part>"], "objective": "...", "depends_on": []},
     {"id": "integrate_unit", "kind": "integrate", "parts": ["<part>"], "objective": "...", "depends_on": ["preflight_unit"]},
     {"id": "combine", "kind": "merge", "objective": "...", "depends_on": ["integrate_unit"]},
     {"id": "build_candidate", "kind": "build", "objective": "...", "depends_on": ["combine"]},
@@ -1110,8 +1109,8 @@ def problems(ir, selection, catalog=None):
                             ]
                             if chained:
                                 found.append(
-                                    f'steps: matrix_wave=true integrate lanes {chained} must branch orthogonally off '
-                                    'inspect_engine (not chain on sibling integrate steps) so each lane edits pinned stock'
+                                    f'steps: matrix_wave=true integrate lanes {chained} must branch orthogonally from '
+                                    'pinned task:source (not chain on sibling integrate steps) so each lane edits pinned stock'
                                 )
         if delivery.get('mode') == 'source_only':
             for step in steps_raw:

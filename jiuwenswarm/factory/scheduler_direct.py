@@ -362,7 +362,18 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
                           baseline_subject, shared_stock, recipe):
     """Seal and send a single multi-arm Lab custody package for a composed CDR matrix wave."""
     import hashlib
-    from . import scheduler as _sched
+    from . import requirements as req, scheduler as _sched
+
+    task_obj = host.get_task(task_id) if host is not None and hasattr(host, 'get_task') else {}
+    task_constraints = {
+        **((task_obj or {}).get('constraints') or {}),
+        **((task_obj or {}).get('execution_constraints') or {}),
+    }
+    deliv_cfg = task_constraints.get('delivery') if isinstance(task_constraints.get('delivery'), dict) else {}
+    attempt_budget = req.effective_attempt_budget(deliv_cfg) or len(cand_arms)
+    desired_deliveries = deliv_cfg.get('desired_deliveries')
+    if not (type(desired_deliveries) is int and desired_deliveries >= 1):
+        desired_deliveries = 1
 
     sources = manifest.get('sources') or {}
     all_rows = list(manifest.get('deliveries') or [])
@@ -376,6 +387,19 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
         and Path(sources[row['source_key']]['worktree_dir']).is_dir()
     ]
     if not valid_rows:
+        if host is not None and hasattr(host, '_db'):
+            outcome = classify_search_outcome(
+                qualified_winners=0,
+                desired_deliveries=desired_deliveries,
+                attempt_budget=attempt_budget,
+                attempts_used=len(all_rows),
+            )
+            _sched.host_record(
+                host, task_id, 'cdr_search_outcome',
+                dict(outcome, node_id=node['node_id'], failed_combinations=len(failed_rows)),
+                by='controller', module=__name__,
+                limitations='All composed CDR combinations failed; no candidate was delivered.',
+            )
         return None
     if required_baselines and not shared_stock:
         ref_tree = (baseline_subject.get('identity') or {}).get('head_tree') if isinstance(baseline_subject, dict) else None
@@ -388,6 +412,19 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
             or bool(row.get('launch_flags'))
         ]
         if not non_stock:
+            if host is not None and hasattr(host, '_db'):
+                outcome = classify_search_outcome(
+                    qualified_winners=0,
+                    desired_deliveries=desired_deliveries,
+                    attempt_budget=attempt_budget,
+                    attempts_used=len(all_rows),
+                )
+                _sched.host_record(
+                    host, task_id, 'cdr_search_outcome',
+                    dict(outcome, node_id=node['node_id'], reason='all_candidates_stock_identical'),
+                    by='controller', module=__name__,
+                    limitations='No candidate differed from stock control; nothing was delivered.',
+                )
             return None
         valid_rows = non_stock
     selected_rows = valid_rows[:len(cand_arms)]
@@ -456,6 +493,12 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
         wait_for_report=False,
         actor_node=node['node_id'],
     )
+    search_outcome = classify_search_outcome(
+        qualified_winners=len(selected_rows),
+        desired_deliveries=desired_deliveries,
+        attempt_budget=attempt_budget,
+        attempts_used=len(all_rows),
+    )
     return dict(
         mode='direct_source_deliver',
         node_id=node['node_id'],
@@ -464,6 +507,7 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
         delivery_count=len(selected_rows),
         unique_bundles=len(bundles_by_key),
         failed_combinations=len(failed_rows),
+        search_outcome=search_outcome,
     )
 
 
@@ -816,11 +860,17 @@ def try_direct_combine_cdr(
     else:
         from . import targets
         target = next(iter(targets.PROFILES))
+    from . import requirements as req
+
     budget = deliveries_budget
+    if budget is None:
+        budget = constraints.get('attempt_budget')
     if budget is None:
         budget = constraints.get('deliveries_budget', constraints.get('deliveries_per_run'))
     if budget is None:
-        budget = (constraints.get('delivery') or {}).get('max_deliveries', 16)
+        budget = req.effective_attempt_budget(constraints.get('delivery'))
+    if budget is None:
+        budget = 16
 
     # 1. Fault-isolated patch collection across upstream integrate_* lanes
     deps = list(node.get('depends_on') or ())

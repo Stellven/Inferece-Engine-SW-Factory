@@ -11,7 +11,10 @@ from statistics import mean
 import sys
 import time
 
-from . import bluezone_resident, bluezone_screen, bluezone_wave_worker, contract_v2, gui_kernel_profile, gui_wave_lab
+from . import (
+    bluezone_resident, bluezone_screen, bluezone_wave_worker, contract_v2, fresh_bluezone,
+    gui_kernel_profile, gui_wave_lab,
+)
 from .contract import atomic_json
 from .gui_wave_executor import BLUEZONE, _ranked, _speed, campaign_report, read_object, write_json
 from .gui_wave_isolation import GpuLeaseBusy
@@ -67,8 +70,29 @@ def _dispatcher(gpus, runner=None):
     return dispatcher
 
 
+def _wave_timeout():
+    try:
+        timeout = float(os.environ.get('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', 6 * 3600))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError('FACTORY_BLUEZONE_WAVE_TIMEOUT_S must be positive and finite') from None
+    return timeout
+
+
+def _check_runtime(runtime, *, measured):
+    try:
+        bluezone_screen.launch(runtime)
+        if measured:
+            # Fresh certification also checks the narrower seed contract after building.
+            fresh_bluezone.runtime_launch(runtime)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'invalid_runtime_schema: {exc}') from exc
+
+
 def preflight(directory, gpus):
     """Fail on invalid inventory or HTTP settings before Planner work or GPU execution."""
+    _wave_timeout()
     _dispatcher(gpus)
     _mailboxes(directory / 'wave-lab')
 
@@ -650,18 +674,23 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
         raise ValueError('Managed runtime options cannot be used for fresh or release qualification')
     if handoff.get('release_gate') != release or handoff.get('fresh_inputs') != fresh:
         raise ValueError('Bluezone qualification inputs differ from the admitted wave')
+    timeout = _wave_timeout()
+    if fresh is not None:
+        _check_runtime(fresh.get('seed_runtime', {}), measured=True)
+    if seed is not None:
+        _check_runtime(seed.get('runtime', {}), measured=True)
     # Compare the original identities before redacting repository URLs in the retained handoff.
     for row, delivery in zip(deliveries, handoff['deliveries'], strict=True):
         if (row['id'] != delivery['combo_id']
                 or any(row[key] != delivery[key] for key in ('package_id', 'source', 'bundle_sha256'))):
             raise ValueError('Wave does not match source custody')
+        _check_runtime(row.get('runtime', {}), measured=fresh is not None)
         if managed:
             if (not isinstance(row.get('arm'), str) or not row['arm'] or row['arm'] != delivery.get('arm')
                     or not isinstance(row.get('runtime'), dict) or digest_of(row['runtime']) != digest_of(delivery.get('runtime'))
                     or row.get('gate_policy', 'bit_exact') != delivery.get('gate_policy', 'bit_exact')
                     or delivery.get('executable_sha256') is not None or 'resident' in delivery):
                 raise ValueError('Managed Bluezone arm differs from source custody')
-            bluezone_screen.launch(row['runtime'])
     with Store(directory / 'wave-lab') as store:
         factory, lab = _mailboxes(store.home)
         wait = gui_wave_lab.GpuLeaseWait(on_stage)
@@ -675,25 +704,37 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
                                  required_gpus=2, idempotency_key=runner.wave_task_id)
         if job.state == 'failed' and job.bluezone_collection_pending:
             job = dispatcher.retry_bluezone_collection(job)
+        deadline = time.monotonic() + timeout
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError(f'Bluezone wave {directory.name} dispatch timed out after {timeout:g} s')
+            return seconds
+
         try:
             while job.state in ('queued', 'leased', 'running'):
+                remaining()
                 try:
                     dispatcher.dispatch_next(target_profile=BLUEZONE, raise_on_contention=True)
                 except GpuLeaseBusy as busy:
+                    wait.delay = min(wait.delay, remaining())
                     wait.retry(busy)
                     continue
                 job = dispatcher.get_job(job.job_id)
                 if retry_collection and job.state == 'failed' and job.bluezone_collection_pending:
                     # Back off outside the leases and allow just one more collection cycle here.
                     retry_collection = False
-                    time.sleep(4)
+                    time.sleep(min(4, remaining()))
+                    remaining()
                     job = dispatcher.retry_bluezone_collection(job)
                 elif job.state in ('queued', 'leased', 'running'):
                     # Waiting behind another job does not start the physical lock timeout.
                     wait.queued()
-                    time.sleep(0.5)
-        except GpuLeaseBusy:
-            dispatcher.abandon_bluezone_wave(runner.wave_task_id)
+                    time.sleep(min(0.5, remaining()))
+        except (GpuLeaseBusy, TimeoutError):
+            # A failed collection can still be retried against its existing report pins.
+            dispatcher.abandon_bluezone_wave(runner.wave_task_id, cancelled=False)
             raise
         finally:
             wait.finish()

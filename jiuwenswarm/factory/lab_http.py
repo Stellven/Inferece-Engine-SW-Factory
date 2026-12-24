@@ -65,6 +65,7 @@ import threading
 import time
 import urllib.parse
 
+from .lab_submission import SubmissionError
 from .lab_mailbox import (BLOCK, FORMAT, REQUEST_ID, SHA256, Mailbox, MailboxError, canonical,
                           check_reference, diagnosis_inbox, fold, sha256_file)
 
@@ -212,8 +213,9 @@ class _Handler(BaseHTTPRequestHandler):
                     if role != 'factory':
                         self._drain()
                         return self._error(403, 'Only the factory opens requests')
-                    created = mailbox.open_request(request_id, self._json_body())
-                    return self._send(201 if created else 200, dict(created=created))
+                    package = self._json_body()
+                    created = mailbox.open_request(request_id, package)
+                    return self._send(201 if created and 'idempotency_key' not in package else 200, dict(created=created))
             if what == 'close-if-unclaimed' and method == 'PUT':
                 if role != 'factory':
                     self._drain()
@@ -250,7 +252,8 @@ class _Handler(BaseHTTPRequestHandler):
                             receipt = json.dumps(row, ensure_ascii=True, separators=(',', ':'))
                             if len(receipt) <= MAX_DELIVERY_RECEIPT:
                                 headers = {DELIVERY_RECEIPT_HEADER: receipt}
-                    return self._send(201, message, headers)
+                    status = 200 if message['type'] == 'request' and 'idempotency_key' in mailbox.package(request_id) else 201
+                    return self._send(status, message, headers)
             if what == 'files' and sha is not None:
                 if method in {'GET', 'HEAD'}:
                     if role == 'factory' and mailbox.file_size(request_id, sha) is None:
@@ -281,6 +284,8 @@ class _Handler(BaseHTTPRequestHandler):
             if method in {'PUT', 'POST'}:
                 self._drain()
             return self._error(405, 'Method not allowed here')
+        except SubmissionError as exc:
+            return self._send(exc.status, dict(error=str(exc), code=exc.code))
         except MailboxError as exc:
             status = 404 if 'Unknown lab request' in str(exc) else 409
             return self._error(status, str(exc))

@@ -1046,8 +1046,10 @@ class LabManager:
         return moved
 
     def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None, *,
-                compiled_engine=None, actor_node=None):
+                compiled_engine=None, actor_node=None, origin=None):
         lab_task = parse_lab_task(lab_task)
+        if origin is not None and (compiled_engine is not None or 'arm' in lab_task):
+            raise ValueError('Compiled custody uses its own pinned delivery origin')
         if compiled_engine is not None:
             if not isinstance(compiled_engine, dict) or set(compiled_engine) != {'build_attempt_id'}:
                 raise ValueError('compiled_engine must supply exactly one build_attempt_id')
@@ -1067,6 +1069,8 @@ class LabManager:
         compiled_subjects = {name: attempt for name, subject in lab_task['subjects'].items()
                              if (attempt := lab_compiled_delivery.subject_attempt(self.store, task_id, subject))}
         if compiled_subjects:
+            if origin is not None:
+                raise ValueError('Compiled custody uses its own pinned delivery origin')
             attempt, compiled_task = lab_compiled_delivery.from_subjects(
                 self, task_id, lab_task, compiled_subjects, contract)
             return lab_compiled_delivery.compose(
@@ -1123,11 +1127,17 @@ class LabManager:
         if 'spark.agent-v1' not in lab_task.get('extensions', {}):
             run_id = self._factory_run_id(task_id)
             lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': run_id}
+        from .lab_submission import bind_candidate, validate_submission
+        if origin is not None:
+            bind_candidate(package, origin)
+        else:
+            validate_submission(package)
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
                     contract_sha256=digest, tests=[t['id'] for t in lab_task['tests']],
                     **({'run_id': run_id} if run_id is not None else {}),
+                    **({'idempotency_key': package['idempotency_key']} if origin is not None else {}),
                     **({'release_digest': release} if release else {}),
                     subjects={name: s['verification'] for name, s in subjects.items()},
                     payloads={name: {k: s['payload'][k] for k in ('name', 'sha256', 'size', 'format')}
@@ -1217,6 +1227,10 @@ class LabManager:
             package = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + package_id))
         except NotFound:
             raise ValueError('Unknown lab package; compose it first') from None
+        from .lab_submission import conflict, validate_submission
+        key = validate_submission(package)
+        if key and idem_key != key:
+            raise conflict()
         compiled = package.get('schema') == lab_compiled_delivery.PACKAGE
         if not compiled and any(
                 lab_compiled_delivery.subject_attempt(self.store, task_id, subject)
@@ -1830,7 +1844,7 @@ def dispatch(store, task_id, operation, inputs):
                {'arm_subjects', 'subjects'})
         return manager.draft_task(task_id, **inputs)
     if operation == 'compose':
-        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release', 'compiled_engine'}, {'lab_task'})
+        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release', 'compiled_engine', 'origin'}, {'lab_task'})
         actor_node = os.environ.get('FACTORY_NODE_ID', '') if host is not store else None
         return manager.compose(task_id, **inputs, actor_node=actor_node)
     if operation == 'release':

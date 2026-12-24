@@ -17,6 +17,7 @@ from uuid import uuid4
 from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, share_gpu_locks
 from .lab_http import RemoteError, RemoteMailbox
 from .lab_mailbox import MailboxError, canonical, manager_url, now
+from .lab_submission import SubmissionError, candidate_key, conflict, validate_submission
 from .redact import sanitize
 from .telemetry import home_path
 
@@ -139,8 +140,8 @@ class BluezoneLocalLabBackend:
 class SparkRemoteLabBackend:
     """Submit a sealed, report-producing Lab package through the existing Manager.
 
-    Job payloads name task_id, package_id and optionally actor_node. The job ID
-    is the Manager's idempotency key so an interrupted submission can resume.
+    Job payloads name task_id, package_id and optionally actor_node. Wave
+    submissions retain their sealed key. Legacy submissions use the job ID.
     """
 
     replay_submission = True
@@ -163,6 +164,19 @@ class SparkRemoteLabBackend:
             mailbox = RemoteMailbox(self.endpoint, self.token)
         with Store(self.factory_home) as store:
             yield LabManager(store, mailbox, route='mailbox')
+
+    def submission_key(self, payload, campaign_id, wave_id):
+        """Check the local artifact before a device can be reserved. No remote I/O."""
+        from .store import Store
+
+        with Store(self.factory_home) as store:
+            package = json.loads(store.artifact_bytes(payload['task_id'], 'lab-package:' + payload['package_id']))
+        key = validate_submission(package)
+        if key:
+            origin = package['origin']
+            if (origin['campaign_id'], origin['wave_id']) != (campaign_id, wave_id):
+                raise conflict()
+        return key
 
     @staticmethod
     def _admission(mailbox, status, package_sha256):
@@ -197,7 +211,8 @@ class SparkRemoteLabBackend:
             if profile != job.target_profile:
                 raise ValueError('The sealed package profile differs from the queued target profile')
             try:
-                status = manager.send(task_id, package_id, job.job_id, actor_node=job.payload.get('actor_node'))
+                status = manager.send(task_id, package_id, package.get('idempotency_key', job.job_id),
+                                      actor_node=job.payload.get('actor_node'))
             except MailboxError as exc:
                 # Reconciliation wraps a failed read of an existing send receipt.
                 transport = exc if isinstance(exc, RemoteError) else exc.__cause__
@@ -336,6 +351,19 @@ class HeterogeneousLabDispatcher:
                 raise ValueError('bluezone_wave_task must be a nonempty string')
         if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
             raise ValueError('idempotency_key must be a nonempty string')
+        # Bind the job to the same inputs as the eventual execution package.
+        keys = {idempotency_key} if idempotency_key else set()
+        if 'combo_id' in payload or 'runtime' in payload:
+            origin = dict(campaign_id=campaign_id, wave_id=wave_id, combo_id=payload.get('combo_id'))
+            keys.add(candidate_key(origin, payload.get('head_tree'), payload.get('runtime')))
+        target = self._targets.get(target_profile)
+        if target and isinstance(target[1], SparkRemoteLabBackend) and 'package_id' in payload:
+            sealed = target[1].submission_key(payload, campaign_id, wave_id)
+            if sealed:
+                keys.add(sealed)
+        if len(keys) > 1:
+            raise conflict()
+        idempotency_key = next(iter(keys), None)
         job_id = uuid4().hex if idempotency_key is None else _job_id(idempotency_key)
         stamp = now()
         with self._db(write=True) as db:
@@ -344,7 +372,7 @@ class HeterogeneousLabDispatcher:
                 if ((prior.campaign_id, prior.wave_id, prior.target_profile, prior.model_id, prior.priority,
                      prior.required_gpus) != (campaign_id, wave_id, target_profile, model_id, priority, required_gpus)
                         or json.dumps(prior.payload, sort_keys=True) != json.dumps(payload, sort_keys=True)):
-                    raise ValueError('idempotency_key already belongs to a different Lab job')
+                    raise SubmissionError('idempotency_conflict', 'idempotency_key already belongs to a different Lab job')
                 return prior
             if target_profile in self._targets and required_gpus > len(self._targets[target_profile][0].gpu_ids):
                 raise ValueError(f'{target_profile} cannot provide {required_gpus} GPUs')

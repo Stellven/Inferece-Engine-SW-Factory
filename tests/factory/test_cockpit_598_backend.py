@@ -2233,8 +2233,8 @@ def test_cli_empty_rsi_url_does_not_fallback_to_19207(
     """Passing --rsi-url "" to cockpit_tailnet_server.main() must keep rsi_url=''
     and MUST NOT fall back to http://127.0.0.1:19207.
     """
+    import types
     import cockpit_tailnet_server
-    import uvicorn
 
     monkeypatch.delenv('RSI_COCKPIT_URL', raising=False)
     monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
@@ -2249,7 +2249,9 @@ def test_cli_empty_rsi_url_does_not_fallback_to_19207(
         captured['app'] = app
         captured['kwargs'] = kwargs
 
-    monkeypatch.setattr(uvicorn, 'run', fake_uvicorn_run)
+    fake_uvicorn = types.ModuleType('uvicorn')
+    fake_uvicorn.run = fake_uvicorn_run  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'uvicorn', fake_uvicorn)
     cockpit_tailnet_server.main()
 
     app = captured['app']

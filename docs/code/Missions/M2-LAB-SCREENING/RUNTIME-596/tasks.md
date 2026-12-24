@@ -83,3 +83,16 @@ PYTHONPATH=.:"$(python -m site --user-site)" BLUEZONE_LIVE_E2E=0 python -m pytes
 The M2 base at `d7b89baf2` did not export the [#597](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/597) process helper. The Lab callers share `lab_process.py` pending that export. It starts a private session, observes exit without releasing the leader PID, sends TERM and then KILL to the group, and bounds the final wait at five seconds. Consolidate the entry points with #597 when its implementation is available. No #597 files changed.
 
 Host probes allow up to two seconds for driver accounting to settle and warn about remaining new PIDs or memory more than 64 MiB above baseline. A missing memory counter still allows PID checks. These thresholds need live hardware verification. V04 used real Linux processes and file locks with simulated GPU readings. No live CUDA run, staging GUI session or shared M2 deployment took place.
+
+## Review follow-up on M2 de24d162c
+
+Replayed the runtime change on M2 including #561 and #603. Retained the scalar normalization, speculation handling and installed lock directory fallback. The only Scheduler edit is the opt-in discovery call requested in [the pre-scan](https://github.com/Stellven/Inferece-Engine-SW-Factory/pull/602#pullrequestreview-6499790482). It consumes the runtime key policy and drops its duplicate token list.
+
+Before the fix the Linux run reproduced five false rejections, six skipped custody checks and one invalid mode acceptance. The separate Scheduler control missed both valid optimization switches. After the fix all 56 focused cases passed, with the same two lifecycle-stop failures reproduced separately on unmodified M2. Reproduce from the repository root with the Factory test dependencies installed.
+
+```sh
+python -m pytest -o addopts="" -q tests/factory/test_bluezone_runtime_prebuild.py \
+  tests/factory/test_node_check.py::test_bluezone_custody_checks_the_captured_runtime_diff_before_verification \
+  tests/factory/test_node_check.py::test_runtime_custody_rejects_invalid_profile \
+  tests/factory/test_cdr_patch_checks.py::test_extract_patch_opt_in_env_flags_generalizes_and_filters
+```

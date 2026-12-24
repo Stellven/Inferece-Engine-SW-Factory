@@ -105,12 +105,28 @@ def test_spec_validation():
             validate_spec(bad)
 
 
+@pytest.mark.parametrize('target', [None, {}, {'profile': 'spark-gb10', 'sm': '89'}])
+def test_runtime_custody_rejects_invalid_profile(setup, monkeypatch, target):
+    store, _, _ = setup
+    task = {'target': target, 'constraints': {'lab_delivery': 'custody'}}
+    monkeypatch.setattr(store, 'get_task', lambda task_id: task)
+    with pytest.raises(node_check.CheckError, match='Invalid custody target'):
+        node_check._check_bluezone_runtime(store, {'task_id': 't', 'working': False}, b'', None)
+
+
+@pytest.mark.parametrize('target', [
+    'bluezone-sm89',
+    {'profile': 'bluezone-sm89', 'architecture': 'amd64', 'cuda': '12.8', 'sm': '89'},
+    'spark-gb10',
+    {'profile': 'spark-gb10', 'architecture': 'arm64', 'cuda': '13', 'sm': '121'},
+], ids=['bluezone', 'bluezone-object', 'spark', 'spark-object'])
 @pytest.mark.parametrize('explicit', [True, False])
-def test_bluezone_custody_checks_the_captured_runtime_diff_before_verification(setup, monkeypatch, tmp_path, explicit):
+def test_bluezone_custody_checks_the_captured_runtime_diff_before_verification(
+        setup, monkeypatch, tmp_path, explicit, target):
     from jiuwenswarm.factory.fresh_bluezone import RUNTIME_FILE
 
     store, ccs, checkout = setup
-    task = dict(store.get_task('t'), target='bluezone-sm89', constraints={'lab_delivery': 'custody'})
+    task = dict(store.get_task('t'), target=target, constraints={'lab_delivery': 'custody'})
     monkeypatch.setattr(store, 'get_task', lambda task_id: task)
     (checkout / RUNTIME_FILE).write_text('{"LLAMA_BLUEZONE_CUDA_DECODE":true}')
     patch = None

@@ -991,6 +991,7 @@ def working_diff(checkout, *, base=None, read_only=False):
 
 
 def _check_bluezone_runtime(store, request, diff, patch):
+    from . import targets
     from .bluezone_runtime import runtime_from_patch
     from .fresh_bluezone import RUNTIME_FILE
 
@@ -998,8 +999,14 @@ def _check_bluezone_runtime(store, request, diff, patch):
     if request['working'] and RUNTIME_FILE.encode() not in diff:
         return
     task = store.get_task(request['task_id'])
-    if task.get('target') != 'bluezone-sm89' or (task.get('constraints') or {}).get('lab_delivery') != 'custody':
+    constraints = task.get('constraints')
+    if not isinstance(constraints, dict) or constraints.get('lab_delivery') != 'custody':
         return
+    try:
+        if targets.profile(task.get('target')) not in (targets.BLUEZONE, targets.SPARK):
+            return
+    except (TypeError, ValueError) as exc:
+        raise CheckError(f'Invalid custody target: {exc}') from exc
     try:
         runtime_from_patch(request['checkout'], request['head'], patch)
     except ValueError as exc:

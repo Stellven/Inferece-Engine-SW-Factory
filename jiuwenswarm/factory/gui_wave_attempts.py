@@ -12,6 +12,8 @@ from .redact import sanitize
 
 
 STAGES = ('setup', 'source', 'intent', 'planner', 'factory', 'lab_queued', 'lab', 'worker')
+ATTEMPT_STATUSES = ('running', 'awaiting_lifecycle', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete')
+STAGE_STATUSES = ('running', 'succeeded', 'failed', 'rejected', 'awaiting_cc')
 DELIVERY_FIELDS = ('requested_deliveries', 'actual_deliveries', 'unsettled_batches', 'batch_failures')
 _REMEDIES = {
     'source_clone_failed': 'Source clone failed. Check access to the pinned revision and source mirror.',
@@ -22,6 +24,7 @@ _REMEDIES = {
     'intent_ontology_not_ready': 'Intent Compiler target spec or ontology is not ready on this worker. Check the target profile and workspace ontology directory.',
     'planner_rejected': 'Planner rejected the plan. Check the graph requirements and delivery budget.',
     'planner_failed': 'Planning failed. Check the retained Planner status and proof setup.',
+    'planner_awaiting_cc': 'Planner awaiting missing capability capsules',
     'planner_java_unavailable': 'Check the worker Java runtime and FACTORY_JAVA.',
     'planner_tlc_unavailable': 'Check FACTORY_TLA2TOOLS and the worker temporary directory.',
     'model_endpoint_unavailable': 'Configure FACTORY_AGENT_OPENAI_BASE_URL for the worker.',
@@ -220,8 +223,8 @@ def failed_result(result):
         details = diagnostic(result['error_id'], stage, result.get('exit_code'))
     else:
         details = failure_details(result.get('error') or 'worker failed', stage=stage, exit_code=result.get('exit_code'))
-    if stage in ('intent', 'planner') and result.get('stage_status') in ('running', 'succeeded', 'failed', 'rejected'):
-        details['stage_status'] = result['stage_status']
+    raw_stage_status = result.get('stage_status')
+    details['stage_status'] = raw_stage_status if raw_stage_status in STAGE_STATUSES else 'failed'
     return details
 
 
@@ -281,14 +284,13 @@ def _recorded(campaign):
                 or row.get('wave_id') != f"gui-wave-{campaign['campaign_id']}-iter{number}"
                 or not isinstance(aid, str) or not re.fullmatch('attempt-[a-f0-9]{32}', aid) or aid in seen
                 or stage not in STAGES or not valid_time(row.get('started_at'))
-                or status not in ('running', 'awaiting_lifecycle', 'failed', 'completed', 'incomplete',
-                                  'abandoned', 'superseded')
+                or status not in ATTEMPT_STATUSES
                 or row.get('terminal') is not (status in ('failed', 'completed'))):
             continue
         seen.add(aid)
         public = {key: row[key] for key in ('campaign_id', 'wave_id', 'iteration', 'attempt_id', 'started_at',
                                              'status', 'stage', 'source', 'terminal')}
-        if stage in ('intent', 'planner') and row.get('stage_status') in ('running', 'succeeded', 'failed', 'rejected'):
+        if row.get('stage_status') in STAGE_STATUSES:
             public['stage_status'] = row['stage_status']
         if valid_time(row.get('finished_at')):
             public['finished_at'] = row['finished_at']
@@ -319,6 +321,8 @@ def with_history(root, campaign, *, managed=False):
         view['iterations'] = []
         for iteration in campaign.get('iterations', []):
             item = {'note': '', 'best_decode_tok_s': None, **iteration}
+            raw_note = item.get('note')
+            item['note'] = raw_note if isinstance(raw_note, str) else ('' if raw_note is None else str(raw_note))
             if item.get('status') == 'failed' and item['note']:
                 item['note'] = public_error(item['note'])
             view['iterations'].append(item)

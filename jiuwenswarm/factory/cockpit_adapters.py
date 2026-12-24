@@ -12,21 +12,25 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 import uuid
 
 from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
@@ -90,6 +94,184 @@ def public_cockpit_value(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> 
     """Redact credentials, extra server-side tokens, and host absolute paths."""
     cleaned = sanitize(value, extra_secrets=tuple(s for s in extra_secrets if s))
     return _scrub_host_paths(cleaned)
+
+
+SQLITE_READONLY_TIMEOUT_S = 5.0
+SQLITE_BUSY_TIMEOUT_MS = 5000
+DEPLOYMENT_PROVENANCE_KEYS = (
+    'schema',
+    'release',
+    'port',
+    'base_ref',
+    'base_sha',
+    'tree_sha',
+    'merged_prs',
+    'deployed_at',
+    'dist_source',
+    'host',
+    'read_only',
+    'source',
+)
+
+
+@contextmanager
+def _open_readonly_sqlite(db_file: Path, *, row_factory: Any = sqlite3.Row):
+    """Open any SQLite database strictly read-only with WAL busy_timeout."""
+    uri = Path(db_file).expanduser().resolve().as_uri() + '?mode=ro'
+    con = sqlite3.connect(uri, uri=True, timeout=SQLITE_READONLY_TIMEOUT_S)
+    try:
+        if row_factory is not None:
+            con.row_factory = row_factory
+        con.execute(f'PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}')
+        con.execute('PRAGMA query_only=ON')
+        yield con
+    finally:
+        con.close()
+
+
+def _safe_str(value: Any, *, max_len: int = 160) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:max_len] if text else None
+
+
+_GIT_PROVENANCE_CACHE_LOCK = threading.Lock()
+_GIT_PROVENANCE_CACHE: dict[str, tuple[str | None, str | None]] = {}
+
+
+def _cached_git_provenance(resolved_root: Path) -> tuple[str | None, str | None]:
+    key = str(resolved_root)
+    with _GIT_PROVENANCE_CACHE_LOCK:
+        cached = _GIT_PROVENANCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base_sha: str | None = None
+    base_ref: str | None = None
+    try:
+        sha_proc = subprocess.run(
+            ['git', '-C', key, 'rev-parse', '--short', 'HEAD'],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if sha_proc.returncode == 0 and sha_proc.stdout.strip():
+            base_sha = sha_proc.stdout.strip()[:64]
+            ref_proc = subprocess.run(
+                ['git', '-C', key, 'rev-parse', '--abbrev-ref', 'HEAD'],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+                base_ref = ref_proc.stdout.strip()[:120]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    result = (base_sha, base_ref)
+    with _GIT_PROVENANCE_CACHE_LOCK:
+        if len(_GIT_PROVENANCE_CACHE) >= 64:
+            _GIT_PROVENANCE_CACHE.clear()
+        _GIT_PROVENANCE_CACHE[key] = result
+    return result
+
+
+def read_deployment_provenance(
+    repo_root: Path | str | None = None,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    read_only: bool | None = None,
+) -> dict[str, Any]:
+    """Read allowlisted DEPLOYED_MANIFEST.json provenance with safe git/hostname fallback."""
+    default_root = Path(__file__).resolve().parents[2]
+    raw_root = Path(repo_root).expanduser() if repo_root is not None else default_root
+    try:
+        resolved_root = raw_root.resolve()
+    except OSError:
+        resolved_root = raw_root
+
+    env_manifest = (os.environ.get('FACTORY_DEPLOYED_MANIFEST') or '').strip()
+    candidates: list[Path] = []
+    if env_manifest:
+        candidates.append(Path(env_manifest).expanduser())
+    else:
+        candidates.append(raw_root / 'DEPLOYED_MANIFEST.json')
+        if resolved_root != raw_root:
+            candidates.append(resolved_root / 'DEPLOYED_MANIFEST.json')
+        if raw_root.is_symlink():
+            candidates.append(raw_root.parent / 'DEPLOYED_MANIFEST.json')
+            candidates.append(resolved_root.parent / 'DEPLOYED_MANIFEST.json')
+
+    manifest: dict[str, Any] | None = None
+    for candidate in candidates:
+        try:
+            if not candidate.is_file() or candidate.stat().st_size > 65536:
+                continue
+            parsed = json.loads(candidate.read_text(encoding='utf-8'))
+            if isinstance(parsed, dict) and parsed.get('schema') == 'e2e-deploy-manifest/1':
+                manifest = parsed
+                break
+        except (OSError, ValueError):
+            continue
+
+    resolved_host = _safe_str(host) or socket.gethostname()
+    resolved_port = port if type(port) is int else None
+    resolved_ro = bool(read_only) if read_only is not None else None
+
+    if manifest is not None:
+        raw_prs = manifest.get('merged_prs')
+        merged_prs: list[int | str | dict[str, Any]] = []
+        if isinstance(raw_prs, list):
+            for entry in raw_prs[:64]:
+                if type(entry) is int:
+                    merged_prs.append(entry)
+                elif isinstance(entry, str) and entry.strip():
+                    merged_prs.append(entry.strip()[:32])
+                elif isinstance(entry, dict):
+                    pr_num = entry.get('pr')
+                    pr_sha = _safe_str(entry.get('sha'), max_len=64)
+                    if type(pr_num) is int:
+                        pr_item: dict[str, Any] = {'pr': pr_num}
+                        if pr_sha is not None:
+                            pr_item['sha'] = pr_sha
+                        merged_prs.append(pr_item)
+        manifest_port = manifest.get('port') if type(manifest.get('port')) is int else None
+        manifest_ro = manifest.get('read_only') if type(manifest.get('read_only')) is bool else None
+        raw_result: dict[str, Any] = {
+            'schema': 'e2e-deploy-manifest/1',
+            'release': _safe_str(manifest.get('release')),
+            'port': resolved_port if resolved_port is not None else manifest_port,
+            'base_ref': _safe_str(manifest.get('base_ref')),
+            'base_sha': _safe_str(manifest.get('base_sha'), max_len=64),
+            'tree_sha': _safe_str(manifest.get('tree_sha'), max_len=64),
+            'merged_prs': merged_prs,
+            'deployed_at': _safe_str(manifest.get('deployed_at'), max_len=64),
+            'dist_source': _safe_str(manifest.get('dist_source'), max_len=120),
+            'host': _safe_str(host) or _safe_str(manifest.get('host')) or socket.gethostname(),
+            'read_only': resolved_ro if resolved_ro is not None else manifest_ro,
+            'source': 'deployed_manifest',
+        }
+    else:
+        base_sha, base_ref = _cached_git_provenance(resolved_root)
+        raw_result = {
+            'schema': 'factory.deployment-provenance/1',
+            'release': None,
+            'port': resolved_port,
+            'base_ref': base_ref,
+            'base_sha': base_sha,
+            'tree_sha': None,
+            'merged_prs': [],
+            'deployed_at': None,
+            'dist_source': None,
+            'host': resolved_host,
+            'read_only': resolved_ro,
+            'source': 'git_fallback' if base_sha else 'fallback',
+        }
+
+    sanitized = public_cockpit_value(raw_result)
+    return {key: sanitized.get(key) for key in DEPLOYMENT_PROVENANCE_KEYS}
 
 
 def _read_json_file(path: Path) -> Any:
@@ -321,25 +503,145 @@ def _bound_mailbox_thread(request_id, package, messages, invalid):
     return lab_mailbox.fold(request_id, matched, problems)
 
 
+_CHECK_PASS_TOKENS = frozenset({'pass', 'passed', 'ok', 'true', 'succeeded', 'success'})
+_CHECK_FAIL_TOKENS = frozenset({'fail', 'failed', 'error', 'blocked', 'false', 'rejected'})
+_CHECK_NOT_RUN_TOKENS = frozenset({'not_run', 'not-run', 'skipped', 'skip', 'unrun', 'pending', 'omitted'})
+_FAILED_OUTCOME_TOKENS = frozenset({
+    'fail', 'failed', 'error', 'blocked', 'rejected', 'cancelled',
+    'partial', 'incomplete', 'not_run', 'not-run', 'skipped', 'unrun', 'omitted',
+})
+
+
+def _derive_run_verdict_and_valid(
+    raw_state: str,
+    outcome: Any,
+    raw_report_valid: Any,
+    *,
+    has_measurements: bool,
+) -> tuple[bool | None, Any, bool | None]:
+    outcome_l = str(outcome or '').strip().lower()
+    non_passing = outcome_l in _FAILED_OUTCOME_TOKENS
+    report_valid = (
+        raw_report_valid
+        if isinstance(raw_report_valid, bool)
+        else (True if (has_measurements and not non_passing) else None)
+    )
+    verdict_val = (
+        'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+        else 'fail' if (
+            outcome_l in {'failed', 'fail', 'blocked', 'error', 'rejected', 'cancelled'}
+            or raw_state == 'failed'
+        )
+        else outcome
+    )
+    if report_valid is False or verdict_val == 'fail' or non_passing:
+        valid_val: bool | None = False
+    elif report_valid is True and verdict_val == 'pass':
+        valid_val = True
+    else:
+        valid_val = None
+    return report_valid, verdict_val, valid_val
+
+
+def _classify_check_entry(raw: Any) -> str:
+    if isinstance(raw, bool):
+        return 'pass' if raw else 'fail'
+    if isinstance(raw, dict):
+        passed = raw.get('passed')
+        verdict = str(raw.get('verdict') or raw.get('outcome') or raw.get('status') or '').strip().lower()
+        if passed is False or verdict in _CHECK_FAIL_TOKENS:
+            return 'fail'
+        if verdict in _CHECK_NOT_RUN_TOKENS:
+            return 'not_run'
+        if passed is True and (not verdict or verdict in _CHECK_PASS_TOKENS):
+            return 'pass'
+        if passed is None and verdict in _CHECK_PASS_TOKENS:
+            return 'pass'
+        return 'unknown'
+    if isinstance(raw, str):
+        tok = raw.strip().lower()
+        if tok in _CHECK_FAIL_TOKENS:
+            return 'fail'
+        if tok in _CHECK_NOT_RUN_TOKENS:
+            return 'not_run'
+        if tok in _CHECK_PASS_TOKENS:
+            return 'pass'
+        return 'unknown'
+    return 'unknown'
+
+
 def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
     if not isinstance(report_body, dict):
         return None
     checks = report_body.get('checks')
+    entries: list[tuple[str, str]] = []
     if isinstance(checks, dict) and checks:
-        failed = [str(k) for k, v in checks.items() if v is False or str(v).strip().lower() in {'fail', 'failed'}]
-        return f'checks[{failed[0]}]: fail' if failed else 'checks: all pass'
-    if isinstance(checks, list) and checks:
-        failed_ids: list[str] = []
+        for key, val in checks.items():
+            entries.append((str(key), _classify_check_entry(val)))
+    elif isinstance(checks, list) and checks:
         for item in checks:
-            if not isinstance(item, dict):
-                continue
-            cid = str(item.get('id') or item.get('name') or item.get('check') or 'check')
-            passed = item.get('passed')
-            verdict = str(item.get('verdict') or item.get('outcome') or '').strip().lower()
-            if passed is False or verdict in {'fail', 'failed', 'error', 'blocked'}:
-                failed_ids.append(cid)
-        return f'checks[{failed_ids[0]}]: fail' if failed_ids else 'checks: all pass'
-    return None
+            if isinstance(item, dict):
+                cid = str(item.get('id') or item.get('test_id') or item.get('name') or item.get('check') or 'check')
+                entries.append((cid, _classify_check_entry(item)))
+            else:
+                entries.append(('check', _classify_check_entry(item)))
+
+    existing_not_run_ids = {cid for cid, bucket in entries if bucket == 'not_run'}
+    top_not_run = report_body.get('not_run')
+    if isinstance(top_not_run, dict):
+        for key in top_not_run:
+            cid = str(key)
+            if cid not in existing_not_run_ids:
+                entries.append((cid, 'not_run'))
+                existing_not_run_ids.add(cid)
+    elif isinstance(top_not_run, list):
+        for item in top_not_run:
+            if isinstance(item, dict):
+                cid = str(item.get('id') or item.get('test_id') or item.get('name') or item.get('check') or 'check')
+            elif isinstance(item, str) and item.strip():
+                cid = item.strip()
+            else:
+                cid = 'check'
+            if cid not in existing_not_run_ids:
+                entries.append((cid, 'not_run'))
+                existing_not_run_ids.add(cid)
+    elif isinstance(top_not_run, str) and top_not_run.strip():
+        cid = top_not_run.strip()
+        if cid not in existing_not_run_ids:
+            entries.append((cid, 'not_run'))
+    elif top_not_run is True:
+        entries.append(('report', 'not_run'))
+
+    outcome = str(report_body.get('outcome') or '').strip().lower()
+    top_status = str(report_body.get('status') or '').strip().lower()
+    non_pass_outcome = (
+        outcome if outcome in _FAILED_OUTCOME_TOKENS
+        else (top_status if top_status in _FAILED_OUTCOME_TOKENS else None)
+    )
+    if not entries:
+        if outcome in _CHECK_NOT_RUN_TOKENS or top_status in _CHECK_NOT_RUN_TOKENS:
+            return f'checks: not_run (outcome={non_pass_outcome})'
+        if non_pass_outcome in {'partial', 'incomplete'}:
+            return f'checks: none (outcome={non_pass_outcome})'
+        return None
+
+    outcome_failed = non_pass_outcome is not None
+    suffix = f' (outcome={non_pass_outcome})' if outcome_failed else ''
+    total = len(entries)
+    failed = [cid for cid, bucket in entries if bucket == 'fail']
+    not_run = [cid for cid, bucket in entries if bucket == 'not_run']
+    unknown = [cid for cid, bucket in entries if bucket == 'unknown']
+    passed_n = sum(1 for _, bucket in entries if bucket == 'pass')
+
+    if failed:
+        return f'checks[{failed[0]}]: fail'
+    if not_run:
+        return f'checks: {len(not_run)}/{total} not_run{suffix}'
+    if unknown:
+        return f'checks[{unknown[0]}]: unknown{suffix}'
+    if passed_n == total and not outcome_failed:
+        return 'checks: all pass'
+    return f'checks: {passed_n}/{total} pass{suffix}'
 
 
 def _benchmark_observation(row, receipt, pointer=None):
@@ -548,6 +850,7 @@ class FactoryLoopAdapter:
             if extra_store_dirs is not None else None
         )
         self._wave_dir_index: dict[str, Path] = {}
+        self._db_unavailable: list[dict[str, Any]] = []
 
     def _extra_store_roots(self) -> list[Path]:
         raw_roots: list[Path] = []
@@ -606,16 +909,17 @@ class FactoryLoopAdapter:
             recently_active = False
 
         try:
-            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
-            con.row_factory = sqlite3.Row
-            try:
+            with _open_readonly_sqlite(db_file) as con:
                 rows = con.execute(
                     'SELECT task_id, objective, target, revision, evidence_cursor, created, contract_id '
                     'FROM tasks ORDER BY rowid DESC LIMIT 12'
                 ).fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            self._db_unavailable.append({
+                'store': folder.name,
+                'error': type(exc).__name__,
+                'reason': 'sqlite_unavailable',
+            })
             return [], 0, [], []
 
         for idx, row in enumerate(rows):
@@ -683,7 +987,16 @@ class FactoryLoopAdapter:
         if not (folder / 'factory.sqlite').is_file():
             return deliveries, stored_lab
 
-        store = Store(folder)
+        try:
+            store = Store.open_readonly(folder)
+        except sqlite3.Error as exc:
+            self._db_unavailable.append({
+                'store': folder.name,
+                'task_id': task_id,
+                'error': type(exc).__name__,
+                'reason': 'sqlite_unavailable',
+            })
+            return deliveries, stored_lab
         try:
             if scheduler_run is not None and (rejection := _last_evidence_rejection(store, task_id)):
                 scheduler_run['last_evidence_rejection'] = rejection
@@ -904,6 +1217,13 @@ class FactoryLoopAdapter:
                             lab_state='delivered',
                         )
                     )
+        except sqlite3.Error as exc:
+            self._db_unavailable.append({
+                'store': folder.name,
+                'task_id': task_id,
+                'error': type(exc).__name__,
+                'reason': 'sqlite_unavailable',
+            })
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -923,16 +1243,13 @@ class FactoryLoopAdapter:
             if not database.is_file():
                 continue
             try:
-                con = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
-                try:
+                with _open_readonly_sqlite(database, row_factory=None) as con:
                     matches = con.execute(
                         "SELECT DISTINCT task_id FROM observations WHERE kind IN ('lab_request', 'lab_report') "
                         """AND (json_extract("values", '$.request_id') = ? OR
                             (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?)))""",
                         (request_id, f'{request_id}:report', f'{request_id}:request'),
                     ).fetchall()
-                finally:
-                    con.close()
             except sqlite3.Error:
                 continue
             for (task_id,) in matches:
@@ -1196,6 +1513,7 @@ class FactoryLoopAdapter:
         return None
 
     def collect(self) -> dict[str, Any]:
+        self._db_unavailable = []
         intents: list[dict[str, Any]] = []
         plans: list[dict[str, Any]] = []
         scheduler_runs: list[dict[str, Any]] = []
@@ -1366,6 +1684,7 @@ class FactoryLoopAdapter:
             'deliveries': deliveries,
             'stored_lab_requests': stored_lab_requests,
             'cdr_waves': cdr_waves,
+            **({'db_unavailable': list(self._db_unavailable)} if self._db_unavailable else {}),
         }
 
     @staticmethod
@@ -1460,7 +1779,274 @@ class FactoryLoopAdapter:
         return None
 
     @staticmethod
-    def _retained_campaign_phase(root: Path, campaign: dict[str, Any]) -> str | None:
+    def _is_terminal_campaign_status(status: Any) -> bool:
+        return str(status or '').strip().lower() in {
+            'completed', 'failed', 'cancelled', 'stopped_gracefully', 'stopped',
+        }
+
+    @classmethod
+    def _read_wave_sqlite_state(
+        cls,
+        root: Path,
+        campaign: dict[str, Any],
+        *,
+        db_errors: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Derive wave stage, delivery counts, and receipts directly from factory.sqlite."""
+        campaign_id = str(campaign.get('campaign_id') or '').strip()
+        iteration = campaign.get('current_iteration') or 1
+        wave_name = str(campaign.get('wave_id') or (f'gui-wave-{campaign_id}-iter{iteration}' if campaign_id else '')).strip()
+        if not campaign_id and not wave_name:
+            return None
+
+        candidates: list[tuple[Path, bool]] = []
+        if campaign_id:
+            candidates.append((root / campaign_id / 'factory' / 'factory.sqlite', False))
+        if wave_name:
+            wave_dir = root / wave_name
+            if not wave_dir.is_symlink() and wave_dir.is_dir():
+                candidates.append((wave_dir / 'factory.sqlite', True))
+                candidates.append((wave_dir / 'factory' / 'factory.sqlite', True))
+                try:
+                    for sub in sorted(wave_dir.glob('factory-*/factory.sqlite')):
+                        candidates.append((sub, True))
+                except OSError:
+                    pass
+
+        db_files: list[tuple[Path, bool]] = []
+        seen_resolved: set[Path] = set()
+        for db_file, wave_scoped in candidates:
+            if db_file.is_symlink() or not db_file.is_file():
+                continue
+            try:
+                if any(
+                    part.is_symlink()
+                    for part in db_file.parents
+                    if part != root and root in part.parents
+                ):
+                    continue
+                resolved = db_file.resolve()
+            except OSError:
+                continue
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                db_files.append((db_file, wave_scoped))
+
+        if not db_files:
+            return None
+
+        receipts_by_key: dict[str, dict[str, Any]] = {}
+        task_ids_seen: set[str] = set()
+        deliver_done = 0
+        deliver_running = 0
+        deliver_total = 0
+        reported_keys: set[str] = set()
+        has_cc_commit = False
+
+        for db_file, wave_scoped in db_files:
+            try:
+                with _open_readonly_sqlite(db_file) as con:
+                    tables = {
+                        str(r[0])
+                        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    if 'tasks' not in tables or 'observations' not in tables:
+                        continue
+                    task_rows = con.execute('SELECT task_id FROM tasks').fetchall()
+                    scoped_tasks: list[str] = []
+                    for tr in task_rows:
+                        tid = str(tr['task_id'] or '').strip()
+                        if not tid:
+                            continue
+                        if (
+                            wave_scoped
+                            or (wave_name and tid.startswith(wave_name))
+                            or (campaign_id and (tid == campaign_id or campaign_id in tid))
+                        ):
+                            scoped_tasks.append(tid)
+                            task_ids_seen.add(tid)
+                    if not scoped_tasks:
+                        continue
+
+                    placeholders = ','.join('?' for _ in scoped_tasks)
+                    obs_rows = con.execute(
+                        f'SELECT task_id, obs_id, kind, "values", created FROM observations '
+                        f"WHERE task_id IN ({placeholders}) "
+                        f"AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker', "
+                        f"'cc_wave_finding', 'cc_campaign_wave_commit', '{taskgraph.KIND}') "
+                        'ORDER BY rowid ASC',
+                        tuple(scoped_tasks),
+                    ).fetchall()
+                    plan_patches_by_task: dict[str, list[dict[str, Any]]] = {}
+                    for row in obs_rows:
+                        tid = str(row['task_id'] or '')
+                        kind = str(row['kind'] or '')
+                        obs_id = str(row['obs_id'] or '')
+                        try:
+                            vals = json.loads(row['values'] or 'null')
+                        except (TypeError, ValueError):
+                            continue
+                        if not isinstance(vals, dict):
+                            continue
+                        if kind == taskgraph.KIND:
+                            plan_patches_by_task.setdefault(tid, []).append(vals)
+                        elif kind == 'cc_campaign_wave_commit':
+                            if not wave_name or vals.get('wave_id') == wave_name:
+                                has_cc_commit = True
+                        elif kind == 'cc_wave_finding':
+                            if wave_name and vals.get('wave_id') and vals.get('wave_id') != wave_name:
+                                continue
+                            did = str(vals.get('dispatch_id') or obs_id)
+                            receipts_by_key[f'cc:{did}'] = {
+                                'source': 'factory_sqlite',
+                                'kind': 'cc_wave_finding',
+                                'id': did,
+                                'task_id': tid,
+                                'node_id': vals.get('node_id'),
+                                'cc_id': vals.get('cc_id'),
+                                'release': vals.get('release'),
+                                'build_passed': vals.get('build_passed'),
+                                'parity_passed': vals.get('parity_passed'),
+                                'decode_tok_s': vals.get('candidate_tok_s'),
+                                'state': 'reported',
+                            }
+                            reported_keys.add(f'cc:{did}')
+                        elif kind in {'lab_request', 'lab_report', 'lab_delivery_blocker'}:
+                            rid = str(vals.get('request_id') or obs_id.split(':', 1)[0])
+                            if not rid:
+                                continue
+                            rkey = f'lab:{rid}'
+                            existing = receipts_by_key.setdefault(rkey, {
+                                'source': 'factory_sqlite',
+                                'kind': kind,
+                                'id': rid,
+                                'request_id': rid,
+                                'task_id': tid,
+                                'node_id': (vals.get('delivery') or {}).get('node_id') if isinstance(vals.get('delivery'), dict) else vals.get('node_id'),
+                                'package_id': vals.get('package_id'),
+                                'state': 'requested',
+                                'outcome': None,
+                                'verdict': None,
+                                'valid': None,
+                            })
+                            if kind == 'lab_report':
+                                existing['kind'] = 'lab_report'
+                                existing['state'] = 'reported'
+                                existing['outcome'] = vals.get('outcome') or existing.get('outcome')
+                                existing['verdict'] = vals.get('verdict') or existing.get('verdict')
+                                if vals.get('valid') is not None:
+                                    existing['valid'] = vals.get('valid')
+                                reported_keys.add(rkey)
+                            elif kind == 'lab_delivery_blocker':
+                                existing['state'] = str(vals.get('request_state') or vals.get('state') or 'failed')
+                                existing['outcome'] = existing.get('outcome') or existing['state']
+                            else:
+                                if not existing.get('node_id') and isinstance(vals.get('delivery'), dict):
+                                    existing['node_id'] = vals['delivery'].get('node_id')
+
+                    for tid, patches in plan_patches_by_task.items():
+                        try:
+                            replayed = taskgraph.replay(tid, patches)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        for node in (replayed.get('nodes') or []):
+                            if not isinstance(node, dict):
+                                continue
+                            nid = str(node.get('node_id') or '')
+                            if node.get('kind') == 'deliver' or nid.startswith('deliver'):
+                                deliver_total += 1
+                                nstate = str(node.get('state') or '').lower()
+                                if nstate == 'done':
+                                    deliver_done += 1
+                                    nkey = f'deliver:{tid}:{nid}'
+                                    if not any(
+                                        r.get('task_id') == tid and r.get('node_id') == nid
+                                        for r in receipts_by_key.values()
+                                    ):
+                                        receipts_by_key[nkey] = {
+                                            'source': 'factory_sqlite',
+                                            'kind': 'deliver_node',
+                                            'id': f'{tid}:{nid}',
+                                            'task_id': tid,
+                                            'node_id': nid,
+                                            'state': 'delivered',
+                                        }
+                                elif nstate == 'running':
+                                    deliver_running += 1
+            except sqlite3.Error as exc:
+                if db_errors is not None:
+                    db_errors.append({
+                        'store': db_file.parent.name,
+                        'campaign_id': campaign_id or None,
+                        'error': type(exc).__name__,
+                        'reason': 'sqlite_unavailable',
+                    })
+                continue
+
+        if not task_ids_seen and not receipts_by_key:
+            return None
+
+        receipts = list(receipts_by_key.values())
+        deliveries_target = int(campaign.get('deliveries_per_run') or 0)
+        delivered_count = max(len(receipts), deliver_done)
+        reported_count = len(reported_keys)
+        raw_status = str(campaign.get('status') or '').strip().lower()
+        is_terminal = cls._is_terminal_campaign_status(raw_status)
+        if is_terminal:
+            stage = 'lab' if (raw_status == 'completed' or has_cc_commit or reported_count > 0 or delivered_count > 0) else 'factory'
+            stage_status = 'succeeded' if raw_status == 'completed' else 'failed'
+        elif has_cc_commit:
+            stage = 'lab'
+            stage_status = 'succeeded'
+        elif reported_count > 0 or delivered_count > 0:
+            stage = 'lab'
+            stage_status = 'running'
+        else:
+            stage = 'factory'
+            stage_status = 'running'
+
+        batch_tasks = [t for t in task_ids_seen if '-batch' in t]
+        planning_total = len(batch_tasks) or (1 if task_ids_seen else 0)
+        build_total = max(deliveries_target, deliver_total, delivered_count)
+        tier_total = max(build_total, reported_count)
+
+        if is_terminal:
+            stage_label = f'{raw_status.title()} · {delivered_count}/{build_total} delivered (factory.sqlite)'
+        else:
+            parts: list[str] = []
+            if planning_total:
+                parts.append(f'{planning_total} SQLite batch task{"s" if planning_total != 1 else ""}')
+            if deliver_running or delivered_count:
+                parts.append(f'{deliver_running} active ({delivered_count}/{build_total} delivered)')
+            if reported_count:
+                parts.append(f'Lab {reported_count}/{tier_total} reported')
+            stage_label = ' · '.join(parts) if parts else 'Factory SQLite active'
+
+        return {
+            'source': 'factory_sqlite',
+            'stage': stage,
+            'stage_status': stage_status,
+            'delivered_count': delivered_count,
+            'reported_count': reported_count,
+            'receipt_count': len(receipts),
+            'receipts': receipts[:64],
+            'planning_batch_current': planning_total,
+            'planning_batch_total': planning_total,
+            'active_parallel_builders': 0 if is_terminal else deliver_running,
+            'build_completed': delivered_count,
+            'build_total': build_total,
+            'warm_build_cache_hits': 0,
+            'tier1_completed': reported_count,
+            'tier1_total': tier_total,
+            'tier2_completed': reported_count if (raw_status == 'completed' or stage_status == 'succeeded') else 0,
+            'tier2_total': tier_total,
+            'stage_label': stage_label,
+        }
+
+    @classmethod
+    def _retained_campaign_phase(cls, root: Path, campaign: dict[str, Any]) -> str | None:
+        if cls._is_terminal_campaign_status(campaign.get('status')):
+            return None
         # A retained phase can come from a worker. Never echo its free-form diagnostics.
         phases = ('grounding', 'model', 'checking', 'verifying', 'verify', 'input_validation', 'doctor', 'running')
         label = campaign.get('phase')
@@ -1487,10 +2073,46 @@ class FactoryLoopAdapter:
                 return f'{stage.title()} · {phase.replace("_", " ").title()}' if phase in phases else stage.title()
         return None
 
-    @staticmethod
-    def _retained_campaign_batch_progress(root: Path, campaign: dict[str, Any]) -> dict[str, Any] | None:
+    @classmethod
+    def _retained_campaign_batch_progress(
+        cls,
+        root: Path,
+        campaign: dict[str, Any],
+        *,
+        sqlite_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        resolved_sqlite = sqlite_state if sqlite_state is not None else cls._read_wave_sqlite_state(root, campaign)
+        if resolved_sqlite is not None:
+            return {k: v for k, v in resolved_sqlite.items() if k != 'receipts'}
         if isinstance(campaign.get('batch_progress'), dict) and campaign['batch_progress']:
             return campaign['batch_progress']
+        if cls._is_terminal_campaign_status(campaign.get('status')):
+            status = str(campaign['status']).strip().lower()
+            actual = campaign.get('actual_deliveries')
+            target = int(campaign.get('deliveries_per_run') or 0)
+            if type(actual) is int:
+                delivered = max(0, actual)
+                total = max(target, delivered)
+                return {
+                    'source': 'campaign_ledger',
+                    'stage': 'lab' if status == 'completed' else 'worker',
+                    'stage_status': 'succeeded' if status == 'completed' else 'failed',
+                    'delivered_count': delivered,
+                    'reported_count': delivered if status == 'completed' else 0,
+                    'receipt_count': delivered,
+                    'planning_batch_current': 0,
+                    'planning_batch_total': 0,
+                    'active_parallel_builders': 0,
+                    'build_completed': delivered,
+                    'build_total': total,
+                    'warm_build_cache_hits': 0,
+                    'tier1_completed': delivered if status == 'completed' else 0,
+                    'tier1_total': total,
+                    'tier2_completed': delivered if status == 'completed' else 0,
+                    'tier2_total': total,
+                    'stage_label': f'{status.title()} · {delivered}/{total} delivered',
+                }
+            return None
         campaign_id = campaign.get('campaign_id')
         iteration = campaign.get('current_iteration') or 1
         wave_name = campaign.get('wave_id') or (f'gui-wave-{campaign_id}-iter{iteration}' if campaign_id else None)
@@ -1628,30 +2250,50 @@ class FactoryLoopAdapter:
                                         signals.append(val.strip())
 
         bridge_re = re.compile(
-            r'provider_error\s*:\s*TURN_FAILED|TURN_FAILED|18768|workspace credit|credit[s]?\s+(deplet|exhaust)|insufficient[_\s]+quota|quota\s+(exceed|deplet|exhaust)',
+            r'provider_error\s*:\s*TURN_FAILED|TURN_FAILED|workspace credit|credit[s]?\s+(deplet|exhaust)|insufficient[_\s]+quota|quota\s+(exceed|deplet|exhaust)',
             re.IGNORECASE,
         )
         matched = [s for s in signals if bridge_re.search(s)]
         if not matched:
             return None
 
+        endpoint = ''
+        url_re = re.compile(r'https?://[^\s"\'`,;)}\]]+', re.IGNORECASE)
+        for sig in matched:
+            found = url_re.search(sig)
+            if found:
+                parsed = urlsplit(found.group(0).rstrip('.,;:'))
+                if parsed.scheme in {'http', 'https'} and parsed.hostname:
+                    port_part = f':{parsed.port}' if parsed.port else ''
+                    path_part = parsed.path.rstrip('/')
+                    endpoint = f'{parsed.scheme}://{parsed.hostname}{port_part}{path_part}'
+                    break
+        if not endpoint:
+            env_endpoint = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
+            if env_endpoint:
+                parsed = urlsplit(env_endpoint)
+                if parsed.scheme in {'http', 'https'} and parsed.hostname:
+                    port_part = f':{parsed.port}' if parsed.port else ''
+                    path_part = parsed.path.rstrip('/')
+                    endpoint = f'{parsed.scheme}://{parsed.hostname}{port_part}{path_part}'
+
         quota_re = re.compile(r'credit|quota|402|billing|deplet|exhaust', re.IGNORECASE)
         is_quota = any(quota_re.search(s) for s in matched)
         return {
             'code': 'model_bridge_quota_depleted' if is_quota else 'model_bridge_turn_failed',
             'severity': 'error',
-            'endpoint': 'http://127.0.0.1:18768',
+            'endpoint': endpoint,
             'failure_count': len(matched),
             'summary': (
-                'Local model bridge (:18768) reported workspace credit/quota depletion (provider_error:TURN_FAILED).'
+                'Model bridge reported workspace credit/quota depletion (provider_error:TURN_FAILED).'
                 if is_quota
-                else 'Local model bridge (:18768) returned repeated provider_error:TURN_FAILED responses.'
+                else 'Model bridge returned repeated provider_error:TURN_FAILED responses.'
             ),
             'guidance': (
-                'Replenish workspace credits or switch the active model route on :18768 (studio-route.env), '
+                'Replenish workspace credits or switch the active model route/endpoint, '
                 'then resume or restart the continuous run — retries will keep failing until quota is restored.'
                 if is_quota
-                else 'Inspect the local :18768 model bridge health/logs and upstream provider quota, '
+                else 'Inspect the configured model bridge health/logs and upstream provider quota, '
                 'then pause/resume the wave once provider turns succeed.'
             ),
             'raw_error': matched[-1][:180],
@@ -1679,17 +2321,50 @@ class FactoryLoopAdapter:
                     previous = campaigns.get(path.stem)
                     if previous is not None and previous['updated_at'] >= updated:
                         continue
-                    active = campaign['status'] in {'running', 'stopping_after_current'}
+                    active = campaign['status'] in {'running', 'stopping_after_current', 'cancelling'}
                     wave_root = path.parent.parent
+                    sqlite_state = self._read_wave_sqlite_state(
+                        wave_root, campaign, db_errors=self._db_unavailable,
+                    )
                     phase = self._retained_campaign_phase(wave_root, campaign) if active else None
-                    batch_progress = self._retained_campaign_batch_progress(wave_root, campaign)
+                    batch_progress = self._retained_campaign_batch_progress(
+                        wave_root, campaign, sqlite_state=sqlite_state,
+                    )
                     bridge_diag = self._detect_bridge_diagnostic(wave_root, campaign)
+                    terminal_status = campaign['status'] if self._is_terminal_campaign_status(campaign['status']) else None
+                    resolved_stage = (
+                        sqlite_state.get('stage')
+                        if sqlite_state and sqlite_state.get('stage') in attempts.STAGES
+                        else ('lab' if terminal_status == 'completed' else None)
+                    )
+                    resolved_stage_status = (
+                        sqlite_state.get('stage_status')
+                        if sqlite_state and sqlite_state.get('stage_status') in attempts.STAGE_STATUSES
+                        else (
+                            'succeeded'
+                            if terminal_status == 'completed'
+                            else ('failed' if terminal_status else None)
+                        )
+                    )
+                    sqlite_receipts = (sqlite_state.get('receipts') or []) if sqlite_state else None
+                    extra_fields: dict[str, Any] = {}
+                    if resolved_stage:
+                        extra_fields['stage'] = resolved_stage
+                    if resolved_stage_status:
+                        extra_fields['stage_status'] = resolved_stage_status
+                    if batch_progress:
+                        extra_fields['batch_progress'] = batch_progress
+                    if sqlite_receipts is not None:
+                        extra_fields['sqlite_receipts'] = sqlite_receipts
+                        if campaign.get('actual_deliveries') is None and sqlite_state.get('delivered_count'):
+                            extra_fields['actual_deliveries'] = sqlite_state['delivered_count']
+                    if bridge_diag:
+                        extra_fields['bridge_diagnostic'] = bridge_diag
                     retained = dict(
                         campaign,
                         phase=phase,
                         observed=True,
-                        **({'batch_progress': batch_progress} if batch_progress else {}),
-                        **({'bridge_diagnostic': bridge_diag} if bridge_diag else {}),
+                        **extra_fields,
                         iterations=engineering_report._records(campaign.get('iterations')),
                     )
                     campaigns[path.stem] = retained
@@ -1697,7 +2372,7 @@ class FactoryLoopAdapter:
         # A long-running campaign can predate a full page of failed launches.
         ordered = sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)
         recent = ordered[:16]
-        active = next((row for row in ordered if row['status'] in {'running', 'stopping_after_current'}), None)
+        active = next((row for row in ordered if row['status'] in {'running', 'stopping_after_current', 'cancelling'}), None)
         if active and active not in recent:
             recent[-1] = active
         return [attempts.with_history(roots[row['campaign_id']], row) for row in recent]
@@ -1972,6 +2647,22 @@ class FactoryLoopAdapter:
                     and (cand.vram, dec) in frontier_keys
                 )
                 diagnostic = evidence(folder, cand.id, references.get(cand.id))
+                raw_screen_status = cand.data.get('status')
+                screen_status = (
+                    raw_screen_status.strip()
+                    if isinstance(raw_screen_status, str) and raw_screen_status.strip()
+                    else None
+                )
+                has_screen = (
+                    'screen_ok' in cand.data
+                    or screen_status in engineering_report.SCREEN_OUTCOMES
+                    or screen_status == 'tier1_only'
+                )
+                screen_fields: dict[str, Any] = {}
+                if has_screen:
+                    if screen_status is not None:
+                        screen_fields['screen_status'] = screen_status
+                    screen_fields['screen_ok'] = cand.data.get('screen_ok')
                 cand_rows.append({
                     **partial_metrics,
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
@@ -1994,10 +2685,7 @@ class FactoryLoopAdapter:
                     'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
-                    **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
-                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
-                       or cand.data.get('status') == 'tier1_only'
-                       else {}),
+                    **screen_fields,
                     'eligible': cand.eligible and not partial,
                     'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
@@ -2781,7 +3469,7 @@ class LabBridgeAdapter:
             'advisories': advisories,
             'outcome': str(outcome) if outcome else None,
             'verdict': verdict,
-            'valid': None,
+            'valid': False if raw_report_valid is False else None,
             'report_valid': raw_report_valid,
             'checks_summary': _summarize_report_checks(report_body),
             'report_sha256': report_sha256,
@@ -2935,7 +3623,7 @@ class LabBridgeAdapter:
         """Keep the queue timeout and response limit identical for connection tests and refreshes."""
         if not url:
             return 0, {}
-        if path == '/v1/queue':
+        if urlsplit(path).path == '/v1/queue':
             limit = 4 << 20
             if self._queue_token and url == self._resolved_url():
                 # The other probes run concurrently with the same headers.
@@ -2980,8 +3668,117 @@ class LabBridgeAdapter:
             summary += '. ' + queue['unavailable_reason']
         return dict(result, status='connected', summary=summary, targets_count=len(targets), hardware=hardware)
 
-    def _fetch_remote_requests(self, url: str) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    MAX_DETAIL_PROBES = 32
+
+    @staticmethod
+    def _normalize_scope_filters(
+        *,
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+        scope: str | None = None,
+    ) -> tuple[str, str | None, str | None, str | None]:
+        cid = str(campaign_id or '').strip() or None
+        wid = str(wave_id or '').strip() or None
+        prof = str(target_profile or '').strip() or None
+        raw_scope = str(scope or '').strip().lower()
+        if raw_scope and raw_scope not in {'campaign', 'all'}:
+            raise ValueError("Invalid scope: expected 'campaign' or 'all'")
+        has_filter = bool(cid or wid or prof)
+        resolved_scope = raw_scope or ('campaign' if has_filter else 'all')
+        if resolved_scope == 'all':
+            return 'all', None, None, None
+        return 'campaign', cid, wid, prof
+
+    @staticmethod
+    def _matches_scope_metadata(
+        req_id: str,
+        records: list[dict[str, Any]],
+        target_profiles: dict[str, str],
+        *,
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+    ) -> bool:
+        if not (campaign_id or wave_id or target_profile):
+            return True
+
+        text_fields: list[str] = [req_id]
+        explicit_campaigns: set[str] = set()
+        explicit_waves: set[str] = set()
+        profiles: set[str] = set()
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            for key in ('campaign_id', 'continuous_campaign_id'):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    explicit_campaigns.add(val.strip())
+                    text_fields.append(val.strip())
+            for key in ('wave_id',):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    explicit_waves.add(val.strip())
+                    text_fields.append(val.strip())
+            for key in ('task_id', 'run_id', 'factory_run_id', 'request_id', 'package_id'):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    text_fields.append(val.strip())
+            for key in ('target_profile', 'accepted_profile', 'profile'):
+                val = rec.get(key)
+                if isinstance(val, str) and val.strip():
+                    profiles.add(val.strip().lower())
+            hw = rec.get('hardware')
+            if isinstance(hw, str) and '/' in hw:
+                profiles.add(hw.rsplit('/', 1)[-1].strip().lower())
+            tid = rec.get('target_id') or rec.get('accepted_by') or rec.get('target_affinity')
+            if isinstance(tid, str) and tid.strip():
+                mapped = target_profiles.get(tid.strip())
+                if mapped:
+                    profiles.add(mapped.lower())
+                profiles.add(tid.strip().lower())
+
+        def _token_present(needle: str, haystack: str) -> bool:
+            if needle == haystack:
+                return True
+            return bool(re.search(rf'(?<![A-Za-z0-9]){re.escape(needle)}(?![A-Za-z0-9])', haystack))
+
+        if campaign_id:
+            if campaign_id not in explicit_campaigns and not any(_token_present(campaign_id, t) for t in text_fields):
+                return False
+        if wave_id:
+            if wave_id not in explicit_waves and not any(_token_present(wave_id, t) for t in text_fields):
+                return False
+        if target_profile:
+            want = target_profile.lower()
+            if want not in profiles:
+                return False
+        return True
+
+    def _fetch_remote_requests(
+        self,
+        url: str,
+        *,
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+        stored_lab_requests: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
         headers = self._remote_headers()
+        filter_params = {
+            k: v
+            for k, v in (
+                ('campaign_id', campaign_id),
+                ('wave_id', wave_id),
+                ('target_profile', target_profile),
+            )
+            if v
+        }
+        filter_qs = f'?{urlencode(filter_params)}' if filter_params else ''
+        req_path = f'/v1/requests{filter_qs}'
+        queue_path = f'/v1/queue{filter_qs}'
+        runs_path = f'/v1/runs{filter_qs}'
+        meas_path = '/v1/measurements?' + urlencode({'measurement_status': 'measured', 'limit': '200', **filter_params})
 
         def probe(path):
             return self._lab_get(url, path, headers)
@@ -2990,11 +3787,12 @@ class LabBridgeAdapter:
         # costs one timeout per refresh instead of one timeout per index.
         with ThreadPoolExecutor(max_workers=4) as pool:
             (h_status, health), (r_status, req_resp), (qs, qbody), (ts_code, tbody) = pool.map(
-                probe, ('/v1/health', '/v1/requests', '/v1/queue', '/v1/targets'),
+                probe, ('/v1/health', req_path, queue_path, '/v1/targets'),
             )
         # A Manager can serve its protected queue while worker health or
         # request discovery is unavailable. Each response describes only its own endpoint.
         req_ids: list[str] = []
+        req_entry_by_id: dict[str, dict[str, Any]] = {}
         seen_rids: set[str] = set()
         requests_ok = r_status == 200 and isinstance(req_resp, dict) and isinstance(req_resp.get('requests'), list)
         if requests_ok:
@@ -3005,6 +3803,8 @@ class LabBridgeAdapter:
                 elif rid not in seen_rids:
                     seen_rids.add(rid)
                     req_ids.append(rid)
+                    if isinstance(entry, dict):
+                        req_entry_by_id[rid] = entry
 
         # Non-invasive optional probes for existing N-Spark Lab Loop Manager (:19220) endpoints
         health_ok = h_status == 200 and isinstance(health, dict) and 'raw' not in health
@@ -3037,10 +3837,92 @@ class LabBridgeAdapter:
             gw_caps['targets'] = True
             targets_body = tbody
 
+        targets = self._normalize_gateway_targets(targets_body, health_dict)
+        if targets and not gw_caps['targets']:
+            gw_caps['targets'] = True
+        target_profiles: dict[str, str] = {
+            str(t['target_id']): str(t['profile'])
+            for t in targets
+            if t.get('target_id') and t.get('profile')
+        }
+
+        # Fetch runs/measurements/retries BEFORE firing per-request detail probes so
+        # campaign/wave/target scoping can drop out-of-scope requests with ZERO N+1 HTTP calls.
+        if any((h_status, r_status, qs, ts_code)):
+            with ThreadPoolExecutor(max_workers=3) as meta_pool:
+                (ms_code, mbody), (rs_code, rbody), (rts_code, rtbody) = meta_pool.map(
+                    probe, (meas_path, runs_path, '/v1/retries'),
+                )
+            if ms_code == 200 and isinstance(mbody, dict) and isinstance(mbody.get('measurements'), list):
+                gw_caps['measurements'] = True
+                for row in mbody['measurements']:
+                    if (isinstance(row, dict)
+                            and str(row.get('measurement_status') or 'measured').lower() == 'measured'
+                            and isinstance(row.get('value'), (int, float))):
+                        measured_rows.append(row)
+
+            if rs_code == 200 and isinstance(rbody, dict) and isinstance(rbody.get('runs'), list):
+                gw_caps['runs'] = True
+                for run_rec in rbody['runs']:
+                    if isinstance(run_rec, dict) and run_rec.get('request_id'):
+                        runs_by_req[str(run_rec['request_id'])] = run_rec
+
+            if rts_code == 200 and isinstance(rtbody, dict) and isinstance(rtbody.get('retries'), list):
+                gw_caps['retries'] = True
+
+        # Enrich request summaries with :19220 manager run records & measurement-index rows when available
+        meas_by_req: dict[str, list[dict[str, Any]]] = {}
+        for row in measured_rows:
+            rid = str(row.get('request_id') or '')
+            if rid:
+                meas_by_req.setdefault(rid, []).append(row)
+
+        queue_by_req: dict[str, dict[str, Any]] = {}
+        for qrow in queue_info.get('deliveries') or ():
+            if isinstance(qrow, dict) and qrow.get('request_id'):
+                queue_by_req[str(qrow['request_id'])] = qrow
+        if not self._queue_token and isinstance(qbody, dict) and isinstance(qbody.get('pending'), list):
+            for job in qbody['pending']:
+                if isinstance(job, dict) and job.get('request_id'):
+                    queue_by_req.setdefault(str(job['request_id']), job)
+
+        stored_by_req: dict[str, dict[str, Any]] = {
+            str(s['request_id']): s
+            for s in (stored_lab_requests or ())
+            if isinstance(s, dict) and s.get('request_id')
+        }
+
+        def _candidate_in_scope(rid: str) -> bool:
+            if not filter_params:
+                return True
+            sources: list[dict[str, Any]] = []
+            if rid in req_entry_by_id:
+                sources.append(req_entry_by_id[rid])
+            if rid in runs_by_req:
+                sources.append(runs_by_req[rid])
+            if rid in meas_by_req:
+                sources.extend(meas_by_req[rid])
+            if rid in queue_by_req:
+                sources.append(queue_by_req[rid])
+            if rid in stored_by_req:
+                sources.append(stored_by_req[rid])
+            if assigned_tid := assignments.get(rid):
+                sources.append({'target_id': assigned_tid})
+            return self._matches_scope_metadata(
+                rid,
+                sources,
+                target_profiles,
+                campaign_id=campaign_id,
+                wave_id=wave_id,
+                target_profile=target_profile,
+            )
+
+        selected_rids = [rid for rid in req_ids if _candidate_in_scope(rid)][:self.MAX_DETAIL_PROBES]
+
         offline = {row['target_id'] for row in queue_info.get('devices', [])
                    if row['state'] == 'offline' and row['target_id'] in queue_info['unavailable_targets']}
-        items: list[dict[str, Any]] = []
-        for req_id in req_ids:
+
+        def _fetch_detail(req_id: str) -> tuple[dict[str, Any] | None, bool]:
             pkg = None
             msgs: list[dict[str, Any]] = []
             inv: list[Any] = []
@@ -3065,51 +3947,30 @@ class LabBridgeAdapter:
                 thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
                 item = self._summarize_thread(req_id, pkg, thread, diags, source='lab_http')
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-                # Leave corrupt detail out of the live results. Stored evidence
-                # for this request can still be displayed by collect().
-                gw_caps['requests'] = False
-                continue
+                return None, True
             # Aliases of a GPU share its lease. Only the assignment identifies
             # the receiving mailbox, and it does not imply acceptance.
             if assigned and not item.get('target_id'):
                 item['target_id'] = assigned
-            items.append(item)
+            return item, False
 
-        # If none of the concurrent probes reached the server, avoid another
-        # three serial timeouts before showing the local fallback.
-        if any((h_status, r_status, qs, ts_code)):
-            ms_code, mbody = probe('/v1/measurements?measurement_status=measured&limit=200')
-            if ms_code == 200 and isinstance(mbody, dict) and isinstance(mbody.get('measurements'), list):
-                gw_caps['measurements'] = True
-                for row in mbody['measurements']:
-                    if (isinstance(row, dict)
-                            and str(row.get('measurement_status') or 'measured').lower() == 'measured'
-                            and isinstance(row.get('value'), (int, float))):
-                        measured_rows.append(row)
-
-            rs_code, rbody = probe('/v1/runs')
-            if rs_code == 200 and isinstance(rbody, dict) and isinstance(rbody.get('runs'), list):
-                gw_caps['runs'] = True
-                for run_rec in rbody['runs']:
-                    if isinstance(run_rec, dict) and run_rec.get('request_id'):
-                        runs_by_req[str(run_rec['request_id'])] = run_rec
-
-            rts_code, rtbody = probe('/v1/retries')
-            if rts_code == 200 and isinstance(rtbody, dict) and isinstance(rtbody.get('retries'), list):
-                gw_caps['retries'] = True
-
-        # Enrich request summaries with :19220 manager run records & measurement-index rows when available
-        meas_by_req: dict[str, list[dict[str, Any]]] = {}
-        for row in measured_rows:
-            rid = str(row.get('request_id') or '')
-            if rid:
-                meas_by_req.setdefault(rid, []).append(row)
+        items: list[dict[str, Any]] = []
+        if selected_rids:
+            max_workers = min(6, len(selected_rids))
+            with ThreadPoolExecutor(max_workers=max_workers) as detail_pool:
+                for item, corrupt in detail_pool.map(_fetch_detail, selected_rids):
+                    if corrupt:
+                        # Leave corrupt detail out of the live results. Stored evidence
+                        # for this request can still be displayed by collect().
+                        gw_caps['requests'] = False
+                    elif item is not None:
+                        items.append(item)
 
         # Synthesize request summaries for :19220 runs/measurements absent from /v1/requests (e.g. read-only mode)
         items_by_rid = {str(it['request_id']): it for it in items if it.get('request_id')}
         extra_rids: list[str] = []
         for rid in (*runs_by_req.keys(), *meas_by_req.keys()):
-            if rid and rid not in items_by_rid and rid not in extra_rids:
+            if rid and rid not in items_by_rid and rid not in extra_rids and _candidate_in_scope(rid):
                 extra_rids.append(rid)
         for rid in extra_rids:
             mrun = runs_by_req.get(rid) or {}
@@ -3117,21 +3978,15 @@ class LabBridgeAdapter:
             first_row = mrows[0] if mrows else {}
             raw_state = str(mrun.get('state') or ('reported' if mrows else 'queued')).strip().lower()
             outcome = mrun.get('outcome') or first_row.get('outcome')
-            report_valid = mrun.get('report_valid') if isinstance(mrun.get('report_valid'), bool) else (True if mrows else None)
+            report_valid, verdict_val, valid_val = _derive_run_verdict_and_valid(
+                raw_state,
+                outcome,
+                mrun.get('report_valid'),
+                has_measurements=bool(mrows),
+            )
             ts = parse_timestamp(first_row.get('recorded_at') or mrun.get('updated_at') or mrun.get('created_at'))
             diag_req = mrun.get('diagnosis_request')
             diag_count = 1 if diag_req else 0
-            outcome_l = str(outcome or '').strip().lower()
-            verdict_val = (
-                'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
-                else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
-                else outcome
-            )
-            valid_val = (
-                True if (report_valid is True and verdict_val == 'pass')
-                else False if (report_valid is False or verdict_val == 'fail')
-                else None
-            )
             synth = {
                 'request_id': rid,
                 'task_id': mrun.get('task_id') or first_row.get('task_id'),
@@ -3194,8 +4049,64 @@ class LabBridgeAdapter:
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
                     item['report_valid'] = mrun['report_valid']
+                if item.get('report_valid') is False:
+                    item['valid'] = False
                 if not item.get('report_sha256') and mrun.get('report_sha256'):
                     item['report_sha256'] = str(mrun['report_sha256'])
+            # Preserve verified campaign_id, wave_id, and target_profile from Lab metadata
+            # so collect() can recheck scope filters even when task_ids are opaque.
+            scope_sources: list[dict[str, Any]] = []
+            if rid in req_entry_by_id:
+                scope_sources.append(req_entry_by_id[rid])
+            if rid in runs_by_req:
+                scope_sources.append(runs_by_req[rid])
+            if rid in meas_by_req:
+                scope_sources.extend(meas_by_req[rid])
+            if rid in queue_by_req:
+                scope_sources.append(queue_by_req[rid])
+            if rid in stored_by_req:
+                scope_sources.append(stored_by_req[rid])
+
+            seen_campaigns: list[str] = []
+            seen_waves: list[str] = []
+            seen_profiles: dict[str, str] = {}
+            for src in scope_sources:
+                if not isinstance(src, dict):
+                    continue
+                for ckey in ('campaign_id', 'continuous_campaign_id'):
+                    cval = src.get(ckey)
+                    if isinstance(cval, str) and cval.strip() and cval.strip() not in seen_campaigns:
+                        seen_campaigns.append(cval.strip())
+                wval = src.get('wave_id')
+                if isinstance(wval, str) and wval.strip() and wval.strip() not in seen_waves:
+                    seen_waves.append(wval.strip())
+                for pkey in ('target_profile', 'accepted_profile', 'profile'):
+                    pval = src.get(pkey)
+                    if isinstance(pval, str) and pval.strip():
+                        seen_profiles.setdefault(pval.strip().lower(), pval.strip())
+                rt = receipt_target(src)
+                if isinstance(rt, str) and rt.strip():
+                    seen_profiles.setdefault(rt.strip().lower(), rt.strip())
+                tid = src.get('target_id') or src.get('accepted_by') or src.get('target_affinity')
+                if isinstance(tid, str) and tid.strip():
+                    mapped_prof = target_profiles.get(tid.strip())
+                    if mapped_prof:
+                        seen_profiles.setdefault(mapped_prof.lower(), mapped_prof)
+            if not item.get('campaign_id') and len(seen_campaigns) == 1:
+                item['campaign_id'] = seen_campaigns[0]
+            if not item.get('wave_id') and len(seen_waves) == 1:
+                item['wave_id'] = seen_waves[0]
+            item_profile = item.get('target_profile') or item.get('accepted_profile')
+            if not item_profile and item.get('target_id'):
+                item_profile = target_profiles.get(str(item['target_id']).strip())
+            if isinstance(item_profile, str) and item_profile.strip():
+                seen_profiles.setdefault(item_profile.strip().lower(), item_profile.strip())
+            if len(seen_profiles) == 1:
+                verified_profile = next(iter(seen_profiles.values()))
+                if not item.get('target_profile'):
+                    item['target_profile'] = verified_profile
+                if not item.get('accepted_profile'):
+                    item['accepted_profile'] = verified_profile
             for row in meas_by_req.get(rid, []):
                 m_dict = item.setdefault('metrics', {})
                 m_dict.setdefault('benchmark_observations', []).append(
@@ -3224,10 +4135,6 @@ class LabBridgeAdapter:
                         m_dict.setdefault(orig_m, val)
                 if unif_m in safe_unified_terms and arm_l in candidate_arms:
                     m_dict.setdefault(unif_m, val)
-
-        targets = self._normalize_gateway_targets(targets_body, health_dict)
-        if targets and not gw_caps['targets']:
-            gw_caps['targets'] = True
 
         gateway_meta = {
             'gateway_capabilities': gw_caps,
@@ -3258,7 +4165,21 @@ class LabBridgeAdapter:
             items.append(self._summarize_thread(req_id, pkg, thread, diags, source='local_mailbox'))
         return items
 
-    def collect(self, *, stored_lab_requests: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def collect(
+        self,
+        *,
+        stored_lab_requests: list[dict[str, Any]] | None = None,
+        campaign_id: str | None = None,
+        wave_id: str | None = None,
+        target_profile: str | None = None,
+        scope: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_scope, eff_campaign, eff_wave, eff_target = self._normalize_scope_filters(
+            campaign_id=campaign_id,
+            wave_id=wave_id,
+            target_profile=target_profile,
+            scope=scope,
+        )
         url = self._resolved_url()
         health: dict[str, Any] = {}
         requests_list: list[dict[str, Any]] = []
@@ -3282,7 +4203,13 @@ class LabBridgeAdapter:
 
         if url:
             try:
-                health, requests_list, gateway_meta = self._fetch_remote_requests(url)
+                health, requests_list, gateway_meta = self._fetch_remote_requests(
+                    url,
+                    campaign_id=eff_campaign,
+                    wave_id=eff_wave,
+                    target_profile=eff_target,
+                    stored_lab_requests=stored_lab_requests,
+                )
                 caps = gateway_meta['gateway_capabilities']
                 gateway = 'devices' in gateway_meta['queue'] or caps['targets'] or caps['measurements'] or caps['runs']
                 if gateway or caps['requests'] or caps['queue']:
@@ -3326,6 +4253,9 @@ class LabBridgeAdapter:
                 for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'engine_id', 'package_id', 'release_digest'):
                     if item.get(key) is not None:
                         existing[key] = item[key]
+                for scope_key in ('campaign_id', 'wave_id', 'target_profile'):
+                    if not existing.get(scope_key) and item.get(scope_key):
+                        existing[scope_key] = item[scope_key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
                     merged_metrics = {**(existing.get('metrics') or {}), **(item.get('metrics') or {})}
                     if existing.get('report_sha256') == item.get('report_sha256'):
@@ -3343,6 +4273,8 @@ class LabBridgeAdapter:
                             existing[opt_key] = item[opt_key]
                     if existing.get('report_valid') is None and item.get('valid') is not None:
                         existing['report_valid'] = item['valid']
+                if existing.get('report_valid') is False:
+                    existing['valid'] = False
 
         if status == CapabilityStatus.DEGRADED_OFFLINE.value and merged_from_sqlite:
             status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
@@ -3350,6 +4282,24 @@ class LabBridgeAdapter:
             degraded_reason = degraded_reason or 'Lab HTTP offline; showing ingested Factory SQLite lab records.'
         elif status == CapabilityStatus.DEGRADED_OFFLINE.value and not degraded_reason:
             degraded_reason = 'FACTORY_LAB_MANAGER_URL and FACTORY_LAB_MAILBOX are not configured.'
+
+        if eff_campaign or eff_wave or eff_target:
+            target_profiles = {
+                str(t['target_id']): str(t['profile'])
+                for t in (gateway_meta.get('targets') or ())
+                if isinstance(t, dict) and t.get('target_id') and t.get('profile')
+            }
+            requests_list = [
+                row for row in requests_list
+                if self._matches_scope_metadata(
+                    str(row.get('request_id') or ''),
+                    [row],
+                    target_profiles,
+                    campaign_id=eff_campaign,
+                    wave_id=eff_wave,
+                    target_profile=eff_target,
+                )
+            ]
 
         requests_list.sort(key=lambda r: (parse_timestamp(r.get('updated_at')) or 0.0, str(r.get('request_id') or '')), reverse=True)
 
@@ -3392,6 +4342,12 @@ class LabBridgeAdapter:
                 'failed_count': failed_count,
                 'diagnosis_requests': diag_count,
                 'online_devices': online_devices,
+            },
+            'scope': {
+                'mode': resolved_scope,
+                'campaign_id': eff_campaign,
+                'wave_id': eff_wave,
+                'target_profile': eff_target,
             },
             'requests': requests_list,
         }
@@ -3453,48 +4409,51 @@ class LabBridgeAdapter:
             owner = factory_adapter.find_store_for_request(req_id)
             if owner is not None:
                 folder, task_id = owner
-                with Store(folder) as store:
-                    try:
-                        observation = store.read(task_id, req_id + ':report')
-                        package_id = observation['values']['package_id']
+                try:
+                    with Store.open_readonly(folder) as store:
                         try:
-                            sent = store.read(task_id, req_id + ':request')['values']
-                        except NotFound:
-                            sent = {}  # Historical stores can contain just the verified report.
-                        sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
-                        if (sent.get('request_id', req_id) == req_id
-                                and sent.get('package_id', package_id) == package_id
-                                and (not sent or sent.get('run_id') == package_run_id(sealed))):
-                            receipt, env = _cockpit_report(store, task_id, req_id, observation, sealed)
-                            stored_report = env['body']
-                            if not messages or (package and package.get('package_id') != package_id):
-                                messages = [env]
-                                invalid, diagnoses = [], []
-                            package = sealed
-                            if source == 'none':
-                                source = 'factory_sqlite'
-                                status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
-                    except (FactoryError, KeyError, OSError, TypeError, ValueError):
-                        pass
-                    if receipt is None:
-                        try:
-                            sent = store.read(task_id, req_id + ':request')
-                            blocker = store.read(task_id, req_id + ':terminal')
-                            if terminal := _bound_terminal_state(req_id, sent, blocker):
-                                package_id = sent['values']['package_id']
-                                sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
-                                if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
-                                        and sent['values'].get('run_id') == package_run_id(sealed)):
-                                    terminal_state = terminal
-                                    terminal_at = parse_timestamp(blocker['created'])
-                                    if package and package.get('package_id') != package_id:
-                                        messages, invalid, diagnoses = [], [], []
-                                    package = sealed
-                                    if source == 'none':
-                                        source = 'factory_sqlite'
-                                        status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+                            observation = store.read(task_id, req_id + ':report')
+                            package_id = observation['values']['package_id']
+                            try:
+                                sent = store.read(task_id, req_id + ':request')['values']
+                            except NotFound:
+                                sent = {}  # Historical stores can contain just the verified report.
+                            sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+                            if (sent.get('request_id', req_id) == req_id
+                                    and sent.get('package_id', package_id) == package_id
+                                    and (not sent or sent.get('run_id') == package_run_id(sealed))):
+                                receipt, env = _cockpit_report(store, task_id, req_id, observation, sealed)
+                                stored_report = env['body']
+                                if not messages or (package and package.get('package_id') != package_id):
+                                    messages = [env]
+                                    invalid, diagnoses = [], []
+                                package = sealed
+                                if source == 'none':
+                                    source = 'factory_sqlite'
+                                    status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
                         except (FactoryError, KeyError, OSError, TypeError, ValueError):
                             pass
+                        if receipt is None:
+                            try:
+                                sent = store.read(task_id, req_id + ':request')
+                                blocker = store.read(task_id, req_id + ':terminal')
+                                if terminal := _bound_terminal_state(req_id, sent, blocker):
+                                    package_id = sent['values']['package_id']
+                                    sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+                                    if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
+                                            and sent['values'].get('run_id') == package_run_id(sealed)):
+                                        terminal_state = terminal
+                                        terminal_at = parse_timestamp(blocker['created'])
+                                        if package and package.get('package_id') != package_id:
+                                            messages, invalid, diagnoses = [], [], []
+                                        package = sealed
+                                        if source == 'none':
+                                            source = 'factory_sqlite'
+                                            status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+                            except (FactoryError, KeyError, OSError, TypeError, ValueError):
+                                pass
+                except sqlite3.Error:
+                    pass
 
         if package is None and not messages and stored_report is None:
             # Fallback to :19220 Lab Loop Manager read-only /v1/runs + /v1/measurements when mailbox token is absent
@@ -3519,16 +4478,11 @@ class LabBridgeAdapter:
                         mrun_d = mrun or {}
                         outcome = mrun_d.get('outcome') or first_row.get('outcome')
                         raw_state = str(mrun_d.get('state') or ('reported' if mrows else 'queued')).strip().lower()
-                        report_valid = (
-                            mrun_d.get('report_valid')
-                            if isinstance(mrun_d.get('report_valid'), bool)
-                            else (True if mrows else None)
-                        )
-                        outcome_l = str(outcome or '').strip().lower()
-                        verdict_val = (
-                            'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
-                            else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
-                            else outcome
+                        report_valid, verdict_val, valid_val = _derive_run_verdict_and_valid(
+                            raw_state,
+                            outcome,
+                            mrun_d.get('report_valid'),
+                            has_measurements=bool(mrows),
                         )
                         metrics_map: dict[str, Any] = {}
                         results_list: list[dict[str, Any]] = []
@@ -3578,7 +4532,7 @@ class LabBridgeAdapter:
                             'advisories': [],
                             'outcome': str(outcome) if outcome else None,
                             'verdict': verdict_val,
-                            'valid': True if (report_valid is True and verdict_val == 'pass') else (False if verdict_val == 'fail' else None),
+                            'valid': valid_val,
                             'report_valid': report_valid,
                             'checks_summary': mrun_d.get('summary') if isinstance(mrun_d.get('summary'), str) else None,
                             'report_sha256': mrun_d.get('report_sha256') or first_row.get('report_sha256'),
@@ -3769,13 +4723,10 @@ class LabBridgeAdapter:
         if export_dir.parent != custody_root:
             raise ValueError('Invalid custody export destination')
 
-        store = Store(folder)
-        try:
+        with Store.open_readonly(folder) as store:
             mb_spec = self._resolved_url() or self._resolved_mailbox_dir()
             manager = LabManager(store, route='mailbox', mailbox=mb_spec) if mb_spec else LabManager(store, route='mailbox')
             receipt = lab_report_custody.export_received_report(manager, task_id, req_id, export_dir)
-        finally:
-            store.close()
 
         archive_path = (custody_root / f'{export_id}.tar.gz').resolve()
         exported_files = sorted(
@@ -4041,7 +4992,12 @@ class RsiBridgeAdapter:
             merged['triage'] = triage
         return merged
 
-    def _read_handoff_items(self, ops_dir: Path | None) -> list[dict[str, Any]]:
+    def _read_handoff_items(
+        self,
+        ops_dir: Path | None,
+        *,
+        db_errors: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Read verified report handoff items read-only from orchestrator/report-handoff.sqlite."""
         if ops_dir is None:
             return []
@@ -4050,14 +5006,17 @@ class RsiBridgeAdapter:
             return []
         items: list[dict[str, Any]] = []
         try:
-            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
-            try:
+            with _open_readonly_sqlite(db_file, row_factory=None) as con:
                 rows = con.execute(
                     'SELECT id, state, changed, details FROM items ORDER BY changed DESC LIMIT 100'
                 ).fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if db_errors is not None:
+                db_errors.append({
+                    'db': 'report-handoff.sqlite',
+                    'error': type(exc).__name__,
+                    'reason': 'sqlite_unavailable',
+                })
             return []
 
         for row in rows:
@@ -4080,7 +5039,12 @@ class RsiBridgeAdapter:
             items.append(item)
         return items
 
-    def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _read_journal_events(
+        self,
+        ops_dir: Path | None,
+        *,
+        db_errors: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Read diagnosis requests/results & planner admissions read-only from controller/journal.sqlite."""
         if ops_dir is None:
             return [], []
@@ -4088,16 +5052,19 @@ class RsiBridgeAdapter:
         if not db_file.is_file():
             return [], []
         try:
-            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
-            try:
+            with _open_readonly_sqlite(db_file, row_factory=None) as con:
                 rows = con.execute(
                     "SELECT seq, type, payload FROM events "
                     "WHERE type IN ('lab_diagnosis_requested', 'lab_diagnosis_handled', 'orchestration_result', 'planner_factory_activation') "
                     "ORDER BY seq ASC"
                 ).fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if db_errors is not None:
+                db_errors.append({
+                    'db': 'journal.sqlite',
+                    'error': type(exc).__name__,
+                    'reason': 'sqlite_unavailable',
+                })
             return [], []
 
         by_key: dict[str, dict[str, Any]] = {}
@@ -4240,9 +5207,10 @@ class RsiBridgeAdapter:
             try:
                 code, body = _http_json(url, 'GET', '/status.json', headers=headers, timeout=self.timeout)
                 if code == 200 and isinstance(body, dict):
+                    db_errors: list[dict[str, Any]] = []
                     summary = self._summarize_payload(body)
-                    handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
-                    journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                    handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir, db_errors=db_errors)
+                    journal_diags, journal_admissions = self._read_journal_events(ops_dir, db_errors=db_errors)
                     status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
                     seen_dkeys: set[str] = set()
                     diagnoses: list[dict[str, Any]] = []
@@ -4267,6 +5235,7 @@ class RsiBridgeAdapter:
                             'diagnoses': diagnoses,
                             'admissions': journal_admissions,
                             'raw_status': body,
+                            **({'db_unavailable': db_errors} if db_errors else {}),
                         },
                         extra_secrets=self.secrets(),
                     )
@@ -4277,9 +5246,10 @@ class RsiBridgeAdapter:
         if ops_dir is not None:
             fallback_data = self._read_ops_fallback(ops_dir)
             if fallback_data is not None:
+                db_errors_fb: list[dict[str, Any]] = []
                 summary = self._summarize_payload(fallback_data)
-                handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
-                journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir, db_errors=db_errors_fb)
+                journal_diags, journal_admissions = self._read_journal_events(ops_dir, db_errors=db_errors_fb)
                 status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
                 seen_dkeys2: set[str] = set()
                 diagnoses = []
@@ -4301,6 +5271,7 @@ class RsiBridgeAdapter:
                         'diagnoses': diagnoses,
                         'admissions': journal_admissions,
                         'raw_status': fallback_data,
+                        **({'db_unavailable': db_errors_fb} if db_errors_fb else {}),
                     },
                     extra_secrets=self.secrets(),
                 )
@@ -4466,6 +5437,7 @@ class ContinuousRunController:
         self._queued_launches: dict[str, tuple[list[str] | None, Any]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._history: dict[str, attempts.CampaignHistory] = {}
+        self._cancelled_ids: set[str] = set()
 
     @staticmethod
     def max_concurrent_runs() -> int:
@@ -4535,7 +5507,7 @@ class ContinuousRunController:
     def _prune_active_locked(self) -> None:
         live = {
             cid for cid in self._active_ids
-            if cid in self._campaigns and self._campaigns[cid].get('status') in {'running', 'stopping_after_current'}
+            if cid in self._campaigns and self._campaigns[cid].get('status') in {'running', 'stopping_after_current', 'cancelling'}
         }
         self._active_ids = live
         if self._active_id not in live:
@@ -4895,6 +5867,23 @@ class ContinuousRunController:
             self._launch_campaign_thread_locked(campaign_id, command, None, start=index, latest_winner=latest)
             return self._snapshot_campaign(campaign)
 
+    @staticmethod
+    def _mark_attempts_abandoned(campaign: dict[str, Any], now: float) -> str | None:
+        active_attempt_id: str | None = None
+        for att in campaign.get('wave_attempts') or ():
+            if isinstance(att, dict) and att.get('status') in {'running', 'awaiting_lifecycle'}:
+                active_attempt_id = att.get('attempt_id') or active_attempt_id
+                legal_stage = att.get('stage') if att.get('stage') in attempts.STAGES else 'worker'
+                att.update(
+                    attempts.diagnostic('worker_exited', legal_stage, -15),
+                    status='abandoned',
+                    stage=legal_stage,
+                    stage_status='failed',
+                    terminal=False,
+                    finished_at=now,
+                )
+        return active_attempt_id
+
     def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
         try:
             self._execute_campaign(campaign_id, command, start, latest_winner)
@@ -4902,13 +5891,27 @@ class ContinuousRunController:
             # Setup and receipt processing can fail outside the worker call.
             with self._lock:
                 campaign = self._campaigns[campaign_id]
-                now = time.time()
-                iteration = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
-                error = (attempts.record_exception(campaign, exc, now) if command
-                         else sanitize(str(exc))[:240] or type(exc).__name__)
-                iteration.update(status='failed', note=error, finished_at=now)
-                campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
-                self._save_campaign(campaign)
+                if campaign.get('status') in {'cancelling', 'cancelled'} or campaign_id in self._cancelled_ids:
+                    now = time.time()
+                    for it in campaign.get('iterations') or ():
+                        if it.get('status') == 'pending':
+                            it['status'] = 'skipped'
+                            it['note'] = 'Cancelled via Stop Run'
+                        elif it.get('status') in {'running', 'awaiting_lifecycle'}:
+                            it['status'] = 'cancelled'
+                            it['finished_at'] = now
+                            it['note'] = 'Cancelled mid-wave by operator'
+                    self._mark_attempts_abandoned(campaign, now)
+                    campaign.update(status='cancelled', stop_after_current=True, updated_at=now, updated_at_iso=iso_utc(now))
+                    self._save_campaign(campaign)
+                else:
+                    now = time.time()
+                    iteration = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
+                    error = (attempts.record_exception(campaign, exc, now) if command
+                             else sanitize(str(exc))[:240] or type(exc).__name__)
+                    iteration.update(status='failed', note=error, finished_at=now)
+                    campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
+                    self._save_campaign(campaign)
         finally:
             if claim is not None:
                 try:
@@ -4928,6 +5931,8 @@ class ContinuousRunController:
                 camp = self._campaigns.get(campaign_id)
                 if camp is None or idx > camp['iterations_k']:
                     break
+                if camp.get('status') in {'cancelling', 'cancelled'} or campaign_id in self._cancelled_ids:
+                    return
                 if idx > 1 and camp['stop_after_current']:
                     for rem in camp['iterations'][idx - 1:]:
                         if rem['status'] == 'pending':
@@ -5032,6 +6037,20 @@ class ContinuousRunController:
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)
                     if camp is not None:
+                        if camp.get('status') in {'cancelling', 'cancelled'} or campaign_id in self._cancelled_ids:
+                            now = time.time()
+                            for rem in camp['iterations']:
+                                if rem['status'] == 'pending':
+                                    rem['status'] = 'skipped'
+                                    rem['note'] = 'Cancelled via Stop Run'
+                                elif rem['status'] in {'running', 'awaiting_lifecycle'}:
+                                    rem['status'] = 'cancelled'
+                                    rem['finished_at'] = now
+                                    rem['note'] = 'Cancelled mid-wave by operator'
+                            self._mark_attempts_abandoned(camp, now)
+                            camp.update(status='cancelled', stop_after_current=True, updated_at=now, updated_at_iso=iso_utc(now))
+                            self._save_campaign(camp)
+                            return
                         it = camp['iterations'][idx - 1]
                         it['status'] = 'failed'
                         it['finished_at'] = time.time()
@@ -5054,6 +6073,8 @@ class ContinuousRunController:
             with self._lock:
                 camp = self._campaigns.get(campaign_id)
                 if camp is None:
+                    return
+                if camp.get('status') in {'cancelling', 'cancelled'} or campaign_id in self._cancelled_ids:
                     return
                 it = camp['iterations'][idx - 1]
                 camp.update(progress)
@@ -5083,7 +6104,13 @@ class ContinuousRunController:
                     it['note'] = str(outcome.get('note') or it['note'])[:240]
                 it['finished_at'] = time.time()
                 if command:
-                    attempt.update(status='completed', terminal=True, stage='lab', finished_at=it['finished_at'])
+                    attempt.update(
+                        status='completed',
+                        terminal=True,
+                        stage='lab',
+                        stage_status='succeeded',
+                        finished_at=it['finished_at'],
+                    )
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
@@ -5220,9 +6247,12 @@ class ContinuousRunController:
                         it['note'] = 'Interrupted by Cockpit server restart (worker process exited)'
                 for row in camp.get('wave_attempts') or ():
                     if isinstance(row, dict) and row.get('status') == 'running':
+                        legal_stage = row.get('stage') if row.get('stage') in attempts.STAGES else 'worker'
                         row.update(
-                            attempts.diagnostic('worker_exited', row.get('stage') or 'worker'),
+                            attempts.diagnostic('worker_exited', legal_stage),
                             status='abandoned',
+                            stage=legal_stage,
+                            stage_status='failed',
                             terminal=False,
                             finished_at=now,
                         )
@@ -5231,6 +6261,206 @@ class ContinuousRunController:
         camp['updated_at_iso'] = iso_utc(now)
         atomic_json(path, sanitize(camp))
         return self._snapshot_campaign(camp)
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if type(pid) is not int or pid <= 0:
+            return False
+        if os.name == 'nt':
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    @classmethod
+    def _is_external_worker_alive(cls, wave_root: Path, wave_id: str | None) -> bool:
+        if cls._is_wave_lock_held(wave_root, wave_id):
+            return True
+        if not wave_id or not isinstance(wave_id, str) or not SAFE_WAVE_ID.fullmatch(wave_id):
+            return False
+        wave_dir = wave_root / wave_id
+        pid_file = wave_dir / 'worker-pid.json'
+        if wave_dir.is_symlink() or pid_file.is_symlink() or not pid_file.is_file():
+            return False
+        meta = _read_json_file(pid_file)
+        if not isinstance(meta, dict) or meta.get('wave_id') != wave_id:
+            return False
+        pid = meta.get('pid')
+        return isinstance(pid, int) and cls._is_pid_alive(pid)
+
+    def _stop_now_persisted_campaign_locked(self, campaign_id: str) -> dict[str, Any] | None:
+        """Stop or clean up a persisted campaign not tracked in this process's memory."""
+        path = self._find_persisted_campaign_path(campaign_id)
+        if path is None:
+            return None
+        camp = _read_json_file(path)
+        if (not isinstance(camp, dict)
+                or camp.get('schema') != 'factory.continuous-run/1'
+                or camp.get('campaign_id') != campaign_id):
+            return None
+        wave_root = path.parent.parent
+        now = time.time()
+        camp['stop_after_current'] = True
+        iterations = camp.get('iterations') if isinstance(camp.get('iterations'), list) else []
+        running_wave_ids = [
+            str(it.get('wave_id'))
+            for it in iterations
+            if isinstance(it, dict) and it.get('status') in {'running', 'awaiting_lifecycle'} and it.get('wave_id')
+        ]
+        if not running_wave_ids and camp.get('wave_id'):
+            running_wave_ids.append(str(camp['wave_id']))
+        worker_alive = any(self._is_external_worker_alive(wave_root, wid) for wid in running_wave_ids)
+
+        for it in iterations:
+            if isinstance(it, dict) and it.get('status') == 'pending':
+                it['status'] = 'skipped'
+                it['note'] = 'Cancelled via Stop Run'
+
+        status = camp.get('status')
+        if status == 'queued':
+            camp['status'] = 'cancelled'
+            camp.pop('worker_alive_external', None)
+            camp.pop('cancel_state', None)
+        elif status in {'running', 'stopping_after_current', 'cancelling', 'awaiting_lifecycle'}:
+            if worker_alive:
+                camp['status'] = 'cancelling'
+                camp['worker_alive_external'] = True
+                camp['cancel_state'] = 'worker_alive_external'
+            else:
+                from .gui_wave_executor import WaveExecutor
+
+                active_attempt_id = self._mark_attempts_abandoned(camp, now)
+                abandon_errors: list[str] = []
+                for wid in running_wave_ids:
+                    wave_dir = wave_root / wid
+                    if wave_dir.is_dir() and not wave_dir.is_symlink():
+                        try:
+                            WaveExecutor._abandon_dispatch(wave_dir, active_attempt_id, cancelled=True)
+                        except (OSError, sqlite3.Error, ValueError) as exc:
+                            err_msg = sanitize(f'{type(exc).__name__}: {exc}')[:240]
+                            abandon_errors.append(err_msg)
+                            logging.getLogger(__name__).warning(
+                                'Persisted campaign %s stop failed to abandon dispatch for %s: %s',
+                                campaign_id,
+                                wid,
+                                err_msg,
+                            )
+                for it in iterations:
+                    if isinstance(it, dict) and it.get('status') in {'running', 'awaiting_lifecycle'}:
+                        it['status'] = 'cancelled'
+                        it['finished_at'] = now
+                        it['note'] = 'Cancelled (orphaned worker already exited)'
+                camp['status'] = 'cancelled'
+                camp.pop('worker_alive_external', None)
+                camp.pop('cancel_state', None)
+                if abandon_errors:
+                    camp['cancel_error'] = '; '.join(abandon_errors)[:240]
+                else:
+                    camp.pop('cancel_error', None)
+        camp['updated_at'] = now
+        camp['updated_at_iso'] = iso_utc(now)
+        atomic_json(path, sanitize(camp))
+        return self._snapshot_campaign(camp)
+
+    def stop_now(self, campaign_id: str, *, grace_s: float = 3.0) -> dict[str, Any]:
+        """Cancel an active or persisted continuous-run campaign immediately."""
+        with self._lock:
+            camp = self._campaigns.get(campaign_id)
+            if camp is None:
+                persisted = self._stop_now_persisted_campaign_locked(campaign_id)
+                if persisted is not None:
+                    return persisted
+                raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
+
+            camp['stop_after_current'] = True
+            self._cancelled_ids.add(campaign_id)
+            now = time.time()
+            if camp['status'] == 'queued':
+                try:
+                    self._queue.remove(campaign_id)
+                except ValueError:
+                    pass
+                launch = self._queued_launches.pop(campaign_id, None)
+                if launch is not None and launch[1] is not None:
+                    launch[1].__exit__(None, None, None)
+                for rem in camp['iterations']:
+                    if rem['status'] == 'pending':
+                        rem['status'] = 'skipped'
+                        rem['note'] = 'Cancelled via Stop Run'
+                camp['status'] = 'cancelled'
+                camp['updated_at'] = now
+                camp['updated_at_iso'] = iso_utc(now)
+                if camp.get('release_gate'):
+                    self.release_campaigns.save(camp)
+                elif camp.get('wave_attempts') or campaign_id in self._history:
+                    self._save_campaign(camp)
+                return self._snapshot_campaign(camp)
+
+            if camp['status'] in {'running', 'stopping_after_current', 'awaiting_lifecycle'}:
+                camp['status'] = 'cancelling'
+                camp['updated_at'] = now
+                camp['updated_at_iso'] = iso_utc(now)
+                if camp.get('release_gate'):
+                    self.release_campaigns.save(camp)
+                elif camp.get('wave_attempts') or campaign_id in self._history:
+                    self._save_campaign(camp, stopping=True)
+            wave_exec = self._wave_executor
+            thread = self._threads.get(campaign_id)
+
+        abandon_error: str | None = None
+        if wave_exec is not None and callable(getattr(wave_exec, 'cancel', None)):
+            cancel_res = wave_exec.cancel(campaign_id, grace_s=grace_s)
+            if isinstance(cancel_res, dict) and cancel_res.get('abandon_error'):
+                abandon_error = str(cancel_res['abandon_error'])
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.5, float(grace_s) + 1.0))
+
+        with self._lock:
+            camp = self._campaigns.get(campaign_id)
+            if camp is None:
+                raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
+            now = time.time()
+            for rem in camp.get('iterations') or ():
+                if rem.get('status') == 'pending':
+                    rem['status'] = 'skipped'
+                    rem['note'] = 'Cancelled via Stop Run'
+                elif rem.get('status') in {'running', 'awaiting_lifecycle'}:
+                    rem['status'] = 'cancelled'
+                    rem['finished_at'] = now
+                    rem['note'] = 'Cancelled mid-wave by operator'
+            self._mark_attempts_abandoned(camp, now)
+            camp['status'] = 'cancelled'
+            camp['stop_after_current'] = True
+            if abandon_error:
+                camp['cancel_error'] = sanitize(abandon_error)[:240]
+            else:
+                camp.pop('cancel_error', None)
+            camp['updated_at'] = now
+            camp['updated_at_iso'] = iso_utc(now)
+            self._active_ids.discard(campaign_id)
+            if camp.get('release_gate'):
+                self.release_campaigns.save(camp)
+            elif camp.get('wave_attempts') or campaign_id in self._history:
+                self._save_campaign(camp)
+            self._drain_queue_locked()
+            return self._snapshot_campaign(camp)
 
     def stop_after_current(self, campaign_id: str) -> dict[str, Any]:
         with self._lock:
@@ -5303,7 +6533,7 @@ class ContinuousRunController:
                          if row.get('wave_attempts') else row for row in campaigns]
         wave_root_for_managed = self._wave_executor.root if self._wave_executor is not None else None
         for row in campaigns:
-            if wave_root_for_managed is not None and not row.get('batch_progress'):
+            if wave_root_for_managed is not None:
                 bp = FactoryLoopAdapter._retained_campaign_batch_progress(wave_root_for_managed, row)
                 if bp:
                     row['batch_progress'] = bp
@@ -5319,7 +6549,7 @@ class ContinuousRunController:
         retained = self._factory._retained_campaigns(managed_ids) if self._factory is not None else []
         if not active_ids:
             for row in retained:
-                if row['status'] in {'running', 'stopping_after_current'}:
+                if row['status'] in {'running', 'stopping_after_current', 'cancelling'}:
                     active_ids.append(row['campaign_id'])
         if active_id is None and active_ids:
             active_id = active_ids[-1]
@@ -5363,12 +6593,14 @@ class CockpitAggregator:
         rsi_adapter: RsiBridgeAdapter,
         slot_registry: SlotRegistry | None = None,
         continuous_controller: ContinuousRunController | None = None,
+        deployment_context: dict[str, Any] | None = None,
     ):
         self.factory = factory_adapter
         self.lab = lab_adapter
         self.rsi = rsi_adapter
         self.slots = slot_registry or default_slot_registry()
         self.continuous = continuous_controller or ContinuousRunController(factory_adapter=factory_adapter)
+        self._deployment_context = dict(deployment_context or {})
 
     def _all_secrets(self) -> tuple[str, ...]:
         return (*self.lab.secrets(), *self.rsi.secrets())
@@ -5629,6 +6861,12 @@ class CockpitAggregator:
                 snap['kernel_profile'] = dict(normalized, request_id=latest['request_id'], task_id=latest['task_id'])
         elif retained:
             snap['kernel_profile'] = retained[1]
+        snap['deployment'] = read_deployment_provenance(
+            self._deployment_context.get('repo_root'),
+            host=self._deployment_context.get('host'),
+            port=self._deployment_context.get('port'),
+            read_only=self._deployment_context.get('read_only'),
+        )
         return public_cockpit_value(snap, extra_secrets=self._all_secrets())
 
     def lineage(self, ref_id: str) -> dict[str, Any] | None:

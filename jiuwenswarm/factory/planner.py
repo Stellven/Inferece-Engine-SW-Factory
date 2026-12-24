@@ -263,26 +263,32 @@ def contract_gate(host, task_id, after, *, task=None):
                         in {'diff', 'source_bundle', 'image'}
                     }
                     if consumed_artifact_kinds:
-                        has_replacement = False
+                        covered_kinds = set()
                         for dep in active_deps:
-                            dep_contract_id = after[dep].get('node_contract')
+                            dep_node = after[dep]
+                            dep_contract_id = dep_node.get('node_contract')
                             if dep_contract_id and dep_contract_id in by_id:
-                                dep_out_kinds = {
+                                covered_kinds.update(
                                     o.get('kind')
                                     for o in (by_id[dep_contract_id].get('outputs') or ())
-                                    if isinstance(o, dict)
-                                }
-                                if dep_out_kinds & consumed_artifact_kinds:
-                                    has_replacement = True
-                                    break
-                            elif after[dep].get('kind') in {'integrate', 'merge', 'build', 'tune'}:
-                                has_replacement = True
-                                break
-                        if not has_replacement:
+                                    if isinstance(o, dict) and o.get('kind')
+                                )
+                            else:
+                                declared_outs = (dep_node.get('check') or {}).get('outputs') or ()
+                                if declared_outs:
+                                    covered_kinds.update(
+                                        o.get('kind')
+                                        for o in declared_outs
+                                        if isinstance(o, dict) and o.get('kind')
+                                    )
+                                elif dep_node.get('kind') in {'integrate', 'merge'}:
+                                    covered_kinds.add('diff')
+                        missing_kinds = sorted(consumed_artifact_kinds - covered_kinds)
+                        if missing_kinds:
                             raise ValueError(
                                 f'Dropping optional producer {predecessor} leaves active node {node["node_id"]} '
-                                f'without an upstream artifact producer for {sorted(consumed_artifact_kinds)}; '
-                                'explicitly rewire depends_on to an active producer'
+                                f'without an upstream artifact producer for {missing_kinds}; '
+                                'explicitly rewire depends_on to active producer(s) covering every required artifact kind'
                             )
                     continue
                 if not any(dep in after and after[dep].get('node_contract') == predecessor for dep in node['depends_on']):

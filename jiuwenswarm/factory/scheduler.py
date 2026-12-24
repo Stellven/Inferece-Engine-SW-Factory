@@ -665,6 +665,22 @@ def _resolve(host, task, contract_node, graph_nodes, graph_node=None):
         mine = [n for n in live if n.get('node_contract') == contract_node.get('node_id')]
         graph_node = mine[0] if len(mine) == 1 else None
     depends = set((graph_node or {}).get('depends_on') or [])
+    active_contracts = {n.get('node_contract') for n in live if n.get('node_contract')}
+    contracts_by_id = None
+
+    def _contracts_map():
+        nonlocal contracts_by_id
+        if contracts_by_id is None:
+            from .node_contract import for_task
+            doc = None
+            if isinstance(task, Mapping) and task.get('contract_id'):
+                try:
+                    doc = for_task(task)
+                except (FileNotFoundError, ValueError):
+                    doc = None
+            contracts_by_id = {c['node_id']: c for c in (doc or {}).get('nodes', [])}
+        return contracts_by_id
+
     resolved = {}
     for item in contract_node.get('inputs', []):
         source = item['from']
@@ -678,11 +694,55 @@ def _resolve(host, task, contract_node, graph_nodes, graph_node=None):
             matches = [n for n in live if n['node_id'] in depends and n.get('node_contract') == producer]
             if graph_node is None:
                 value, why = None, f'no single graph node implements {contract_node.get("node_id")}'
-            elif len(matches) != 1:
+            elif len(matches) == 1:
+                value, why = _accepted(host, task['task_id'], matches[0], output)
+            elif len(matches) == 0:
+                from .planner import _is_optional_contract
+                cmap = _contracts_map()
+                prod_contract = cmap.get(producer)
+                if prod_contract is not None and _is_optional_contract(prod_contract) and producer not in active_contracts:
+                    prod_port_kind = next(
+                        (o.get('kind') for o in (prod_contract.get('outputs') or ())
+                         if isinstance(o, dict) and o.get('name') == output),
+                        None,
+                    )
+                    if prod_port_kind not in {'diff', 'source_bundle', 'image'}:
+                        resolved[item['name']] = {'from': source, 'value': None, 'dropped_optional': True}
+                        continue
+                    replacements = []
+                    for dep_node in live:
+                        if dep_node['node_id'] not in depends:
+                            continue
+                        dep_c = cmap.get(dep_node.get('node_contract'))
+                        dep_outs = [
+                            o for o in ((dep_c or {}).get('outputs') or ())
+                            if isinstance(o, dict) and o.get('kind') == prod_port_kind
+                        ]
+                        exact = [o for o in dep_outs if o.get('name') == output]
+                        chosen = exact if exact else dep_outs
+                        for out_spec in chosen:
+                            replacements.append((dep_node, out_spec['name']))
+                    if len(replacements) == 1:
+                        rep_node, rep_port = replacements[0]
+                        value, why = _accepted(host, task['task_id'], rep_node, rep_port)
+                        rep_src = f'{rep_node.get("node_contract") or rep_node["node_id"]}.{rep_port}'
+                        resolved[item['name']] = {
+                            'from': rep_src,
+                            'rewired_from': source,
+                            'value': value,
+                            **({'pending': why} if value is None else {}),
+                        }
+                        continue
+                    value, why = None, (
+                        f'{graph_node["node_id"]} needs exactly one active replacement producing '
+                        f'{prod_port_kind!r} for dropped optional {source}, found {len(replacements)}'
+                    )
+                else:
+                    value, why = None, (f'{graph_node["node_id"]} depends on 0 graph nodes implementing '
+                                        f'{producer}; exactly one is needed')
+            else:
                 value, why = None, (f'{graph_node["node_id"]} depends on {len(matches)} graph nodes implementing '
                                     f'{producer}; exactly one is needed')
-            else:
-                value, why = _accepted(host, task['task_id'], matches[0], output)
             resolved[item['name']] = {'from': source, 'value': value, **({'pending': why} if value is None else {})}
     return resolved
 

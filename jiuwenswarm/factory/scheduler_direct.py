@@ -862,13 +862,18 @@ def try_direct_combine_cdr(
         target = next(iter(targets.PROFILES))
     from . import requirements as req
 
-    budget = deliveries_budget
+    def _valid_budget(val) -> int | None:
+        return val if type(val) is int and 1 <= val <= 4096 else None
+
+    budget = _valid_budget(deliveries_budget)
     if budget is None:
-        budget = constraints.get('attempt_budget')
+        budget = _valid_budget(constraints.get('attempt_budget'))
     if budget is None:
-        budget = constraints.get('deliveries_budget', constraints.get('deliveries_per_run'))
+        budget = _valid_budget(constraints.get('deliveries_budget'))
     if budget is None:
-        budget = req.effective_attempt_budget(constraints.get('delivery'))
+        budget = _valid_budget(constraints.get('deliveries_per_run'))
+    if budget is None:
+        budget = _valid_budget(req.effective_attempt_budget(constraints.get('delivery')))
     if budget is None:
         budget = 16
 

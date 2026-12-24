@@ -1830,8 +1830,9 @@ def grounding_problems(
     # 5. Delivery block validation (#115 / #133)
     delivery_errors = delivery_problems(document)
     found.extend(delivery_errors)
-    if (delivery_errors and isinstance(document.get('delivery'), dict)
-            and ({'attempt_budget', 'desired_deliveries'} & document['delivery'].keys())):
+    raw_delivery, _ = _raw_delivery_block(document)
+    if (delivery_errors and isinstance(raw_delivery, dict)
+            and ({'attempt_budget', 'desired_deliveries'} & raw_delivery.keys())):
         return found
     dinfo = delivery_info(document)
     prov = provenance_info(document)

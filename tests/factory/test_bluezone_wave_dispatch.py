@@ -876,11 +876,10 @@ def test_staged_standard_report_with_legacy_receipt_cannot_publish_on_retry(wave
 @pytest.fixture
 def published_outage(wave, server, monkeypatch, request):
     """Exhaust the runner's read budget after the Agent successfully posts its report."""
-    from functools import partial
     from types import SimpleNamespace
 
     from jiuwenswarm.factory import bluezone_wave_dispatch
-    from jiuwenswarm.factory.lab_http import RemoteMailbox, _Handler
+    from jiuwenswarm.factory.lab_http import _Handler
     from jiuwenswarm.factory.store import Store
 
     args, calls = wave
@@ -901,9 +900,17 @@ def published_outage(wave, server, monkeypatch, request):
             return handler._error(503, 'Mailbox briefly unavailable')
         return get(handler)
 
+    make_mailboxes = bluezone_wave_dispatch._mailboxes
+
+    def single_attempt(home):
+        # Keep the real transport and wave deadline, disabling only GET retries.
+        clients = make_mailboxes(home)
+        for client in clients:
+            client.retries = 1
+        return clients
+
     with monkeypatch.context() as patch:
-        # Make each runner read issue one GET instead of retrying inside the transport.
-        patch.setattr(bluezone_wave_dispatch, 'RemoteMailbox', partial(RemoteMailbox, retries=1))
+        patch.setattr(bluezone_wave_dispatch, '_mailboxes', single_attempt)
         patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
         patch.setattr(_Handler, 'do_GET', unavailable)
         with pytest.raises(RuntimeError, match='503'):

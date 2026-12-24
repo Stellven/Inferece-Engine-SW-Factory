@@ -23,7 +23,7 @@ export function WaveAttemptHistory({ runs }: { runs?: ContinuousRunsPayload }) {
   const groups = (runs?.campaigns ?? []).flatMap((campaign) => {
     const attempts = campaign.wave_attempts?.filter((attempt) => attempt.campaign_id === campaign.campaign_id);
     const active = campaign.campaign_id === runs?.active_campaign_id &&
-      (campaign.status === 'running' || campaign.status === 'stopping_after_current');
+      (campaign.status === 'running' || campaign.status === 'stopping_after_current' || campaign.status === 'cancelling');
     return attempts?.length ? [{ campaign, attempts, active }] : [];
   });
   if (!groups.length) return null;

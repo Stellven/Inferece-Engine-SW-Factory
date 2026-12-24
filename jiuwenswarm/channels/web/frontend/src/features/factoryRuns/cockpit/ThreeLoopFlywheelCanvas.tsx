@@ -368,7 +368,11 @@ export function ThreeLoopFlywheelCanvas({
                 </text>
                 <text x="26" y="146" fill="#e2e8f0" fontSize="10" fontWeight="700">
                   Iter {campaign.current_iteration}/{campaign.iterations_k} · {campaign.phase ??
-                    (campaign.status === 'stopping_after_current' ? 'Stopping after current' : 'Running')}
+                    (campaign.status === 'cancelling'
+                      ? 'Cancelling'
+                      : campaign.status === 'stopping_after_current'
+                        ? 'Stopping after current'
+                        : 'Running')}
                 </text>
               </a>
             ) : (

@@ -4,15 +4,21 @@ import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpit
 import { candidateDecodeLabel, clientTtftValue, formatDimensionShape, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 import { safeRenderText } from './CockpitErrorBoundary';
 
-const screenLabels: Record<string, string> = {
-  duplicate_runtime: 'Duplicate configuration',
-  screen_failed: 'Screen mismatch',
-  screen_error: 'Screen incomplete',
-  screened_out: 'Outside shortlist',
-  tier1_only: 'Tier 1 passed · outside Top 4',
-  quality_pending: 'Quality check pending',
-  certified: 'Screen passed',
-  validation_failed: 'Screen passed',
+export const SCREEN_STATUS_META: Record<
+  string,
+  { label: string; toneClass: 'ck-pill-muted' | 'ck-pill-amber' | 'ck-pill-danger' | 'ck-pill-l2' }
+> = {
+  duplicate_runtime: { label: 'Duplicate configuration', toneClass: 'ck-pill-muted' },
+  screen_failed: { label: 'Screen mismatch', toneClass: 'ck-pill-danger' },
+  screen_error: { label: 'Screen incomplete', toneClass: 'ck-pill-danger' },
+  screened_out: { label: 'Outside shortlist', toneClass: 'ck-pill-muted' },
+  tier1_only: { label: 'Tier 1 passed · outside Top 4', toneClass: 'ck-pill-muted' },
+  quality_pending: { label: 'Quality check pending', toneClass: 'ck-pill-amber' },
+  certified: { label: 'Screen passed', toneClass: 'ck-pill-l2' },
+  validation_failed: { label: 'Incomplete measurement', toneClass: 'ck-pill-danger' },
+  inactive: { label: 'Inactive', toneClass: 'ck-pill-amber' },
+  build_failed: { label: 'Build failed', toneClass: 'ck-pill-danger' },
+  parity_failed: { label: 'Parity failed', toneClass: 'ck-pill-danger' },
 };
 
 interface CdrWaveCarryoverPanelProps {
@@ -467,12 +473,17 @@ export function CdrWaveCarryoverPanel({
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          {c.screen_status && screenLabels[c.screen_status] && (
+                          {c.screen_status && SCREEN_STATUS_META[c.screen_status] && (
                             <span
-                              className={`ck-pill ${c.screen_ok === false || c.screen_status === 'screen_error' ? 'ck-pill-danger' : 'ck-pill-muted'}`}
+                              className={`ck-pill ${
+                                c.screen_ok === false
+                                  ? 'ck-pill-danger'
+                                  : SCREEN_STATUS_META[c.screen_status].toneClass
+                              }`}
                               style={{ fontSize: 9.2 }}
+                              data-testid={`wave-screen-status-${c.screen_status}`}
                             >
-                              {screenLabels[c.screen_status]}
+                              {SCREEN_STATUS_META[c.screen_status].label}
                             </span>
                           )}
                           <span

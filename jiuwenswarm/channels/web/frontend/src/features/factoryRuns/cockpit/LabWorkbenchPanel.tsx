@@ -1,7 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, Eye, FileText } from 'lucide-react';
 import { safeIsoTimestamp } from './CockpitErrorBoundary';
-import { type CockpitSnapshot, type LabDevice, type LabRequestSummary, type LiveBenchmarkPoint } from './cockpitApi';
+import {
+  cockpitApi,
+  type CockpitSnapshot,
+  type LabDevice,
+  type LabRequestSummary,
+  type LiveBenchmarkPoint,
+} from './cockpitApi';
 import {
   extractArmComparisonRows,
   filterLabRequests,
@@ -117,9 +123,74 @@ export function LabWorkbenchPanel({
 }: LabWorkbenchPanelProps) {
   const [queueFilter, setQueueFilter] = useState<LabQueueFilter>('all');
   const [drawerRequestId, setDrawerRequestId] = useState<string | null>(null);
+  const [scopeChoice, setScopeChoice] = useState<'campaign' | 'all' | null>(null);
+  const [scopedLabData, setScopedLabData] = useState<{
+    key: string;
+    requests: LabRequestSummary[];
+  } | null>(null);
+  const [scopeLoading, setScopeLoading] = useState(false);
+  const [scopeError, setScopeError] = useState<string | null>(null);
+
+  const activeCampaignId = useMemo(() => {
+    const runs = snapshot?.continuous_runs;
+    if (!runs) return null;
+    if (typeof runs.active_campaign_id === 'string' && runs.active_campaign_id.trim()) {
+      return runs.active_campaign_id.trim();
+    }
+    const activeFirst = runs.active_campaign_ids?.find((id) => typeof id === 'string' && id.trim());
+    if (activeFirst) return activeFirst.trim();
+    const latest = runs.campaigns?.[0]?.campaign_id;
+    return typeof latest === 'string' && latest.trim() ? latest.trim() : null;
+  }, [snapshot?.continuous_runs]);
+
+  const effectiveScope: 'campaign' | 'all' = activeCampaignId ? (scopeChoice ?? 'campaign') : 'all';
+  const requestScopeKey =
+    effectiveScope === 'campaign' && activeCampaignId ? `campaign:${activeCampaignId}` : 'all';
+
+  useEffect(() => {
+    const shouldFetch =
+      scopeChoice !== null || (effectiveScope === 'campaign' && Boolean(activeCampaignId));
+    if (!shouldFetch) {
+      setScopeLoading(false);
+      setScopeError(null);
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    setScopeLoading(true);
+    setScopeError(null);
+    const reqOptions =
+      effectiveScope === 'campaign' && activeCampaignId
+        ? { campaignId: activeCampaignId, scope: 'campaign' as const, signal: ctrl.signal }
+        : { scope: 'all' as const, signal: ctrl.signal };
+    void cockpitApi
+      .getLabRequests(reqOptions)
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        const nextRequests = Array.isArray(data?.requests) ? data.requests : [];
+        setScopedLabData({ key: requestScopeKey, requests: nextRequests });
+        setScopeError(null);
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        setScopeError(err instanceof Error ? err.message : 'Could not load scoped Lab requests.');
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setScopeLoading(false);
+        }
+      });
+    return () => {
+      ctrl.abort();
+    };
+  }, [activeCampaignId, effectiveScope, requestScopeKey, scopeChoice]);
 
   const labLoop = snapshot?.loops.lab;
-  const requests = useMemo(() => labLoop?.requests ?? [], [labLoop?.requests]);
+  const requests = useMemo(() => {
+    if (scopedLabData && scopedLabData.key === requestScopeKey) {
+      return scopedLabData.requests;
+    }
+    return labLoop?.requests ?? [];
+  }, [labLoop?.requests, requestScopeKey, scopedLabData]);
   // Queue receipts can outlive an offline worker. Keep them separate from
   // indexed requests so they never count as verified reports or active jobs.
   const receipts = useMemo(() => {
@@ -207,6 +278,50 @@ export function LabWorkbenchPanel({
     setDrawerRequestId(target);
   };
 
+  const scopeToggle = (
+    <div
+      style={{ display: 'inline-flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}
+      data-testid="lab-request-scope-toggle"
+    >
+      <span className="ck-sub-label" style={{ fontSize: 9.8 }}>Scope:</span>
+      <button
+        type="button"
+        className={`ck-sub-btn ${effectiveScope === 'campaign' ? 'on-l1' : ''}`}
+        disabled={!activeCampaignId}
+        aria-pressed={effectiveScope === 'campaign'}
+        title={
+          activeCampaignId
+            ? `Show Lab requests for campaign ${activeCampaignId}`
+            : 'No active campaign available to scope'
+        }
+        onClick={() => setScopeChoice('campaign')}
+        data-testid="lab-scope-campaign-btn"
+      >
+        Current Campaign
+      </button>
+      <button
+        type="button"
+        className={`ck-sub-btn ${effectiveScope === 'all' ? 'on-l2' : ''}`}
+        aria-pressed={effectiveScope === 'all'}
+        title="Show all Lab requests across campaigns"
+        onClick={() => setScopeChoice('all')}
+        data-testid="lab-scope-all-btn"
+      >
+        All
+      </button>
+      {scopeLoading && (
+        <span className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
+          Loading…
+        </span>
+      )}
+      {scopeError && (
+        <span style={{ fontSize: 10, color: '#b45309' }} title={scopeError}>
+          Scope sync error
+        </span>
+      )}
+    </div>
+  );
+
   const banner = (
     <div className="ck-lab-banner" data-testid="lab-boundary-banner">
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
@@ -291,25 +406,32 @@ export function LabWorkbenchPanel({
           </details>
         )}
 
-        <div className="ck-filter-bar" data-testid="lab-manager-filters">
-          {(
-            [
-              ['all', `All (${requests.length})`],
-              ['active', `${activeLabel} (${activeRequests.length})`],
-              ['reported', `Reported (${requests.filter((r) => r.state === 'reported' && !isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length})`],
-              ['blocked', `Blocked/Failed (${blockedCount})`],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`ck-sub-btn ${queueFilter === id ? (id === 'blocked' ? 'on-danger' : 'on-l2') : ''}`}
-              onClick={() => setQueueFilter(id)}
-              data-testid={`lab-filter-${id}`}
-            >
-              {label}
-            </button>
-          ))}
+        <div
+          className="ck-filter-bar"
+          style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}
+          data-testid="lab-manager-filters"
+        >
+          <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+            {(
+              [
+                ['all', `All (${requests.length})`],
+                ['active', `${activeLabel} (${activeRequests.length})`],
+                ['reported', `Reported (${requests.filter((r) => r.state === 'reported' && !isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length})`],
+                ['blocked', `Blocked/Failed (${blockedCount})`],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`ck-sub-btn ${queueFilter === id ? (id === 'blocked' ? 'on-danger' : 'on-l2') : ''}`}
+                onClick={() => setQueueFilter(id)}
+                data-testid={`lab-filter-${id}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {scopeToggle}
         </div>
 
         <div
@@ -514,11 +636,14 @@ export function LabWorkbenchPanel({
       data-testid="lab-agent-column"
     >
       <div>
-        <div className="ck-card-title">
+        <div className="ck-card-title" style={{ flexWrap: 'wrap', gap: 6 }}>
           <span>Tier 2 · Lab Agent (--preflight, Execution, Teardown &amp; Sealing)</span>
-          <span className="ck-pill ck-pill-l2 ck-mono">
-            {displayTargetId ?? 'No confirmed target'}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {subTab === 'agent' && scopeToggle}
+            <span className="ck-pill ck-pill-l2 ck-mono">
+              {displayTargetId ?? 'No confirmed target'}
+            </span>
+          </div>
         </div>
 
         <div
@@ -682,6 +807,7 @@ export function LabWorkbenchPanel({
           {activePoint ? ` · ${activePoint.generation_label}` : ''})
         </span>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          {subTab === 'reports' && scopeToggle}
           <span
             className={`ck-pill ${
               (activeRequest?.report_valid ?? activeRequest?.valid) === false ? 'ck-pill-danger' : 'ck-pill-l2'

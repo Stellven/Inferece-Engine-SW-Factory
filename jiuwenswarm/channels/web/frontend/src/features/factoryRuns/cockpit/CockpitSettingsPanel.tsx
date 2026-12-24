@@ -31,6 +31,7 @@ import {
   providerBadgeSpec,
   providerDisplayTitle,
   providerErrorHint,
+  providerShortLabel,
 } from './modelSettingsModel';
 
 interface CockpitSettingsPanelProps {
@@ -63,7 +64,8 @@ export function CockpitSettingsPanel({
   // Per-provider local UI state
   const [selectedModels, setSelectedModels] = useState<Record<ModelProviderId, string>>({
     codex: 'gpt-6.2-sol',
-    gemini: 'gemini-2.5-pro',
+    gemini: 'gemini-3.1-pro-preview',
+    agy: 'gemini-3.1-pro-preview',
   });
   const [oauthCode, setOauthCode] = useState('');
   const [showGeminiApiKey, setShowGeminiApiKey] = useState(false);
@@ -92,7 +94,14 @@ export function CockpitSettingsPanel({
       gemini:
         snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
           ? snap.routing.default_model
-          : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
+          : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-3.1-pro-preview',
+      agy:
+        snap?.routing?.default_provider === 'agy' && snap?.routing?.default_model
+          ? snap.routing.default_model
+          : snap?.providers?.agy?.models?.[0] ||
+            snap?.routing?.agy_models?.[0] ||
+            prev.agy ||
+            'gemini-3.1-pro-preview',
     }));
     onPoolUpdatedRef.current?.(snap);
   }, []);
@@ -144,9 +153,11 @@ export function CockpitSettingsPanel({
     };
   }, [fetchPool]);
 
-  // Poll automatically while either provider is in an active OAuth sign-in flow
+  // Poll automatically while any provider is in an active OAuth sign-in flow
   const anySigningIn =
-    pool?.providers?.codex?.state === 'signing_in' || pool?.providers?.gemini?.state === 'signing_in';
+    pool?.providers?.codex?.state === 'signing_in' ||
+    pool?.providers?.gemini?.state === 'signing_in' ||
+    pool?.providers?.agy?.state === 'signing_in';
   useEffect(() => {
     if (!anySigningIn) return;
     const controller = new AbortController();
@@ -350,7 +361,11 @@ export function CockpitSettingsPanel({
       ? status.models
       : provider === 'gemini'
         ? ['gemini-3.1-pro-preview', 'gemini-3-pro-preview', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-pro']
-        : ['gpt-6.2-sol', 'gpt-5.4', 'gpt-5.3-codex'];
+        : provider === 'agy'
+          ? pool?.routing?.agy_models?.length
+            ? pool.routing.agy_models
+            : [selectedModels.agy || 'gemini-3.1-pro-preview']
+          : ['gpt-6.2-sol', 'gpt-5.4', 'gpt-5.3-codex'];
     const currentModel = models.includes(selectedModels[provider]) ? selectedModels[provider] : models[0];
     const testRes = testResults[provider];
 
@@ -404,7 +419,9 @@ export function CockpitSettingsPanel({
             <div style={{ fontSize: 12, color: '#64748b', marginTop: 3 }}>
               {provider === 'gemini'
                 ? 'Sign in with your Google account (or Gemini API key) to run Gemini models.'
-                : 'Sign in with your ChatGPT / OpenAI Codex account to run GPT / Codex models.'}
+                : provider === 'agy'
+                  ? 'Connect through the Antigravity (agy) relay bridge to run Antigravity-routed models.'
+                  : 'Sign in with your ChatGPT / OpenAI Codex account to run GPT / Codex models.'}
             </div>
           </div>
           <span
@@ -507,7 +524,13 @@ export function CockpitSettingsPanel({
                 style={{ textDecoration: 'none', width: 'fit-content' }}
               >
                 <ExternalLink size={13} aria-hidden />
-                <span>{provider === 'gemini' ? 'Open Google Sign-In' : 'Open ChatGPT / Codex Sign-In'}</span>
+                <span>
+                  {provider === 'gemini'
+                    ? 'Open Google Sign-In'
+                    : provider === 'agy'
+                      ? 'Open Antigravity Sign-In'
+                      : 'Open ChatGPT / Codex Sign-In'}
+                </span>
               </a>
             ) : (
               <div style={{ fontSize: 11.8, color: '#1e40af' }}>Waiting for sign-in link from server…</div>
@@ -572,7 +595,7 @@ export function CockpitSettingsPanel({
               data-testid={`provider-login-${provider}`}
               title={
                 !oauthAllowed
-                  ? 'Google OAuth is disabled by server policy (set FACTORY_GEMINI_ALLOW_OAUTH=1 on the host to enable).'
+                  ? 'Google OAuth is explicitly disabled on this host (FACTORY_GEMINI_ALLOW_OAUTH is enabled by default unless set to 0; unset it or set FACTORY_GEMINI_ALLOW_OAUTH=1 to re-enable).'
                   : undefined
               }
               style={{ padding: '9px 15px', fontSize: 12.8 }}
@@ -585,7 +608,9 @@ export function CockpitSettingsPanel({
                     ? oauthAllowed
                       ? 'Sign In with Google / Gemini'
                       : 'Google OAuth Disabled by Server'
-                    : 'Sign In with Codex'}
+                    : provider === 'agy'
+                      ? 'Connect Antigravity (agy)'
+                      : 'Sign In with Codex'}
               </span>
             </button>
           ) : (
@@ -600,8 +625,8 @@ export function CockpitSettingsPanel({
               <CheckCircle2 size={13} aria-hidden />
               <span>
                 {isActive
-                  ? `Using ${provider === 'gemini' ? 'Gemini' : 'Codex'} for Factory`
-                  : `Use ${provider === 'gemini' ? 'Gemini' : 'Codex'} for Factory`}
+                  ? `Using ${providerShortLabel(provider)} for Factory`
+                  : `Use ${providerShortLabel(provider)} for Factory`}
               </span>
             </button>
           )}
@@ -639,7 +664,7 @@ export function CockpitSettingsPanel({
                 data-testid="provider-oauth-policy-note-gemini"
                 style={{ fontSize: 11.8, color: '#475569', marginBottom: 6, lineHeight: 1.45 }}
               >
-                Shared-host policy has Google browser OAuth turned off by default. Paste a <strong>Gemini API Key</strong> below to connect immediately (or set <code>FACTORY_GEMINI_ALLOW_OAUTH=1</code> on the server to enable OAuth).
+                Google browser OAuth is explicitly disabled on this server (<code>FACTORY_GEMINI_ALLOW_OAUTH</code> is enabled by default unless set to <code>0</code>). Paste a <strong>Gemini API Key</strong> below to connect immediately, or unset <code>FACTORY_GEMINI_ALLOW_OAUTH=0</code> (or set <code>FACTORY_GEMINI_ALLOW_OAUTH=1</code>) on the host to re-enable OAuth.
               </div>
             ) : (
               <button
@@ -776,7 +801,7 @@ export function CockpitSettingsPanel({
             </span>
           </div>
           <div style={{ fontSize: 12.8, color: '#475569' }}>
-            Sign in with either your <strong>Codex</strong> or <strong>Gemini</strong> account below, click{' '}
+            Sign in with your <strong>Codex</strong>, <strong>Gemini</strong>, or <strong>Antigravity (agy)</strong> account below, click{' '}
             <strong>Use for Factory</strong>, and start optimizing right away.
           </div>
           <div style={{ fontSize: 12.5, color: '#0f172a', marginTop: 2 }} data-testid="settings-active-model-line">
@@ -863,7 +888,7 @@ export function CockpitSettingsPanel({
         </div>
       )}
 
-      {/* Main 2-Card Account Grid: OpenAI/Codex + Google/Gemini */}
+      {/* Main Account Grid: OpenAI/Codex + Google/Gemini (+ Antigravity when advertised) */}
       <div
         style={{
           display: 'grid',
@@ -873,6 +898,7 @@ export function CockpitSettingsPanel({
       >
         {renderProviderCard('codex')}
         {renderProviderCard('gemini')}
+        {(pool?.providers?.agy || summary.activeProvider === 'agy') && renderProviderCard('agy')}
       </div>
 
       {/* Optional Collapsed Advanced Routing Drawer */}

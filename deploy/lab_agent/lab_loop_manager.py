@@ -2500,7 +2500,9 @@ class NSparkLabManager:
                 with self._lock:
                     if self.req_custody[rid].get("profile_error") != error:
                         self.req_custody[rid]["profile_error"] = error
-                        if isinstance(exc, (KeyError, ValueError, TypeError)):
+                        # RemoteError derives from ValueError even for transient HTTP failures.
+                        retryable = isinstance(exc, RemoteError) and exc.retryable
+                        if isinstance(exc, (KeyError, ValueError, TypeError)) and not retryable:
                             self.req_custody[rid]["profile_pending"] = False
                         self._save_state()
 

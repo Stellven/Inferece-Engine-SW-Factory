@@ -140,6 +140,33 @@ def test_preflight_rejects_wrong_source_tree(tmp_path, monkeypatch):
         gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, 'managed')
 
 
+@pytest.mark.parametrize('mode', ['managd', ''])
+def test_bad_mode_rejected_at_build_entry(tmp_path, mode, monkeypatch):
+    monkeypatch.setattr(gui_wave_lab, '_bundle_runtime', Mock(side_effect=AssertionError('unexpected unpack')))
+    monkeypatch.setattr(lab_build, 'assemble', Mock(side_effect=AssertionError('unexpected compile')))
+    with pytest.raises(ValueError, match='Unsupported Bluezone runtime mode'):
+        gui_wave_lab._build(tmp_path / 'unused.tar', tmp_path / 'cache', tmp_path, mode)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The isolated build CLI requires Linux prctl')
+@pytest.mark.parametrize('content', [None, b'{}'], ids=['absent', 'present'])
+@pytest.mark.parametrize('mode', ['managd', 'managed', None], ids=['typo', 'managed', 'omitted'])
+def test_build_cli_validates_mode_independently_of_runtime_file(tmp_path, mode, content):
+    bundle = _bundle(tmp_path, content, buildable=True)
+    cache = tmp_path / 'cache'
+    profile = 'spark-gb10' if platform.machine() in ('aarch64', 'arm64') else 'bluezone-sm89'
+    command = [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_lab', 'build', bundle, cache, tmp_path]
+    if mode is not None:
+        command.append(mode)
+    result = subprocess.run([*command, '--target-profile', profile], capture_output=True, text=True, timeout=60)
+    if mode == 'managd':
+        assert result.returncode and 'Unsupported Bluezone runtime mode' in result.stderr
+        assert not (cache / 'slots').exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)['status'] == 'succeeded'
+
+
 def test_valid_source_compiles_once_and_reuses_the_verified_receipt(tmp_path):
     # A real CMake build exercises Lab's checkout, compilation and cache without a CUDA toolchain.
     bundle = _bundle(tmp_path, json.dumps(VALID).encode(), buildable=True)

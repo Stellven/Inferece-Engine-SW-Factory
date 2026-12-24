@@ -1,6 +1,7 @@
 """Lab resource ownership with real Linux locks, processes and state files."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -208,7 +209,8 @@ def test_corrupt_attachment_preserves_valid_measurement(manager, capsys, attachm
 def test_profile_and_gateway_errors_are_actionable_and_redacted(manager, capsys, monkeypatch):
     manager.req_custody['req'] = dict(request_id='req', target_id='worker', profile_pending=True)
     error = ('connection lost Bearer secretvalue1234567890\nhttps://u:hidden@worker.invalid '
-             '"access_token": "short value" ' + 'x' * 500)
+             '"access_token": "short value" Authorization: Basic wrapped-credential\n'
+             'Proxy-Authorization: Digest other-credential ' + 'x' * 500)
     monkeypatch.setattr(manager, '_mailbox', Mock(side_effect=OSError(error)))
     manager._collect_profiles()
     manager.reconcile_gateway_state()
@@ -216,10 +218,53 @@ def test_profile_and_gateway_errors_are_actionable_and_redacted(manager, capsys,
     assert record['profile_pending'] and record['profile_error'].startswith('OSError: connection lost')
     assert len(record['profile_error']) <= 260
     logs = capsys.readouterr().err
+    assert 'credential' not in logs + record['profile_error']
     assert all(secret not in logs + record['profile_error'] for secret in ('secretvalue', 'hidden', 'short', 'value'))
     warnings = [json.loads(line) for line in logs.splitlines()]
     assert {w['operation'] for w in warnings} == {'collect_profile', 'reconcile_requests'}
     assert all(w['target_id'] == 'worker' for w in warnings)
+
+
+@pytest.mark.parametrize('status,header,pending', [
+    (503, 'Authorization: Basic', True),
+    (403, 'Proxy-Authorization: Basic', False),
+    (503, 'Authorization: Bearer', True),
+])
+def test_remote_profile_error_keeps_only_safe_context(manager, monkeypatch, capsys, status, header, pending):
+    marker = 'synthetic-profile-marker'
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response_only(status)
+            self.end_headers()
+            self.wfile.write(json.dumps({'error': f'upstream detail {header} {marker}'}).encode())
+
+    manager.req_custody['req'] = dict(request_id='req', target_id='worker', profile_pending=True)
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        client = loop.RemoteMailbox(f'http://127.0.0.1:{server.server_port}', token='test-only', retries=1, timeout_s=3)
+        monkeypatch.setattr(manager, '_mailbox', lambda target, role: client)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            manager._collect_profiles()
+            manager._collect_profiles()
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+    state = manager.state_file.read_text(encoding='utf-8')
+    stderr = capsys.readouterr().err
+    assert marker not in state and marker not in stderr
+    assert 'upstream detail' not in state + stderr
+    record = json.loads(state)['req_custody']['req']
+    warning = json.loads(stderr)  # Identical retries must not produce duplicate warnings.
+    assert warning['operation'] == 'collect_profile'
+    assert warning['request_id'] == 'req' and warning['target_id'] == 'worker'
+    assert record['profile_error'] == warning['error'] == f'RemoteError: HTTP {status}'
+    assert record['profile_pending'] is pending
+    assert requests == ['/v1/requests/req/messages'] * (2 if pending else 1)
 
 
 def test_startup_failure_is_visible_without_stopping_other_workers(manager, monkeypatch, capsys):

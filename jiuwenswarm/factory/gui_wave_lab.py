@@ -682,6 +682,8 @@ def _bundle_runtime(bundle, cache, mode):
 def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None, *, target_profile=BLUEZONE):
     from .lab_build import RECIPES, assemble
 
+    if mode is not None:
+        screening.validate_runtime_mode(mode)
     target = lab_profile(target_profile)
     if mode in ('fresh', 'release') and target.name != BLUEZONE:
         raise ValueError('Fresh and release qualification require Bluezone')

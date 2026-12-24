@@ -6,14 +6,25 @@ import sys
 from .redact import sanitize
 
 
-def warn(operation, problem, *, previous=None, **context):
-    """Return the same safe diagnostic for state and stderr. Suppress unchanged retries."""
-    # Cover short, quoted credentials and URL userinfo as well as the standard
-    # Factory redactions. Truncate only after sanitizing the whole message.
-    detail = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1<redacted>@", str(problem))
+def _safe_detail(problem):
+    from .lab_http import RemoteError
+
+    # RemoteError text includes the untrusted response body, even on a retry.
+    if isinstance(problem, RemoteError):
+        status = problem.status
+        return f"HTTP {status}" if isinstance(status, int) and 100 <= status <= 599 else "mailbox request failed"
+
+    # Wrapped errors can still include whole header lines. Filter before truncation.
+    detail = re.sub(r"""(?i)\b(?:proxy-)?authorization["']?\s*[:=][^\r\n]*""", "<redacted>", str(problem))
+    detail = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1<redacted>@", detail)
     detail = re.sub(r"""(?i)(?:\bbearer\s+|(?:\b|_)(?:token|password|api[_-]key|secret)["']?\s*[:=]\s*)"""
                     r"""(?:"[^"]*"|'[^']*'|[^\s&,;]+)""", "<redacted>", detail)
-    error = " ".join(sanitize(detail, encoding_errors="replace").split())[:240]
+    return " ".join(sanitize(detail, encoding_errors="replace").split())[:240]
+
+
+def warn(operation, problem, *, previous=None, **context):
+    """Return the same safe diagnostic for state and stderr. Suppress unchanged retries."""
+    error = _safe_detail(problem)
     if isinstance(problem, BaseException):
         error = f"{type(problem).__name__}: {error}"
     if error != previous:

@@ -273,10 +273,14 @@ def _unique_fields(pairs):
     return fields
 
 
-def validate_runtime_file(blob_bytes, *, mode='managed'):
-    """Validate the exact source blob. Return the settings retained in the build receipt."""
+def validate_runtime_mode(mode):
     if mode not in ('managed', 'fresh', 'release'):
         raise ValueError(f'Unsupported Bluezone runtime mode: {mode!r}')
+
+
+def validate_runtime_file(blob_bytes, *, mode='managed'):
+    """Validate the exact source blob. Return the settings retained in the build receipt."""
+    validate_runtime_mode(mode)
     if len(blob_bytes) > MAX_RUNTIME_BYTES:
         raise ValueError(f'{RUNTIME_FILE} exceeds {MAX_RUNTIME_BYTES} bytes')
     try:

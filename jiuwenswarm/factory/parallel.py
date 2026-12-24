@@ -58,6 +58,21 @@ def settings(task):
     return cap, per_node, bool(raw.get('worktrees'))
 
 
+NON_PROGRESS_OBSERVATION_KINDS = (
+    'node_check',
+    'node_check_request',
+    'node_check_error',
+    'closure_blocked',
+)
+
+
+def _worktree_lane(node) -> str | None:
+    raw = node.get('worktree_lane') if isinstance(node, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def holds(task, worktrees):
     """``hold(node) -> resources the node holds from its start until it is done`` (a graph node dict). Two nodes that
     hold the same resource never run at once. The map is the planner's proven execution model (``exclusive``: a
@@ -84,8 +99,11 @@ def holds(task, worktrees):
         base = set(named[node['node_id']]) if node['node_id'] in named else (
             ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
         )
-        if shared and node.get('kind') in {'integrate', 'merge', 'build', 'tune'}:
+        lane = _worktree_lane(node)
+        if shared and (lane or node.get('kind') in {'integrate', 'merge', 'build', 'tune'}):
             base.add('checkout')
+        elif worktrees and lane:
+            base.add('checkout:' + lane)
         bid = branch_identifier(node)
         if worktrees and bid:
             base.add('branch:' + bid)
@@ -233,8 +251,12 @@ def node_signature(host, task_id, node_id):
     node = next((n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == node_id), None)
     attempts = [r[0] for r in host._db.execute('SELECT request FROM attempts WHERE task_id=?', (task_id,))
                 if (json.loads(r[0] or '{}') or {}).get('node_id') == node_id]
-    records = host._db.execute("""SELECT COUNT(*) FROM observations WHERE task_id=? AND json_extract("values", '$.node_id')=?""",
-                               (task_id, node_id)).fetchone()[0]
+    placeholders = ', '.join('?' for _ in NON_PROGRESS_OBSERVATION_KINDS)
+    records = host._db.execute(
+        f"""SELECT COUNT(*) FROM observations WHERE task_id=? AND json_extract("values", '$.node_id')=?
+            AND kind NOT IN ({placeholders})""",
+        (task_id, node_id, *NON_PROGRESS_OBSERVATION_KINDS),
+    ).fetchone()[0]
     report_request = None
     if node and node['kind'] == 'deliver' and node.get('final_contract'):
         from .final_binding import frozen_binding
@@ -443,9 +465,23 @@ def branch_identifier(node):
     return None
 
 
+def _lane_worktree_key(lane: str) -> str | None:
+    import re
+    cleaned = lane.strip()
+    if not cleaned:
+        return None
+    if re.fullmatch(r'[a-z][a-z0-9_]{0,31}', cleaned):
+        return cleaned
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '-', cleaned).strip('.-')
+    if safe:
+        return f'{safe[:64]}-{hashlib.sha256(cleaned.encode()).hexdigest()[:20]}'
+    return None
+
+
 def worktree_key(node):
-    """Identify a node's isolated worktree using the existing `branch` field when present."""
-    return branch_identifier(node) or node['node_id']
+    """Identify a node's isolated worktree using ``branch`` or ``worktree_lane`` when present."""
+    lane = _worktree_lane(node)
+    return branch_identifier(node) or (_lane_worktree_key(lane) if lane else None) or node['node_id']
 
 
 def _candidate_path(root, task_id, node, stamp, resolve):

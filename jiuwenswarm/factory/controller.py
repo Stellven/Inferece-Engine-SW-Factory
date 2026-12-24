@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sys
 import subprocess
+import threading
 import time
 import uuid
 
@@ -145,7 +146,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_LAB_MANAGER_URL', 'FACTORY_MUSE_DEMO',
                 'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
                 'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT',
-                'FACTORY_FAST_INSPECT_ENGINE', 'FACTORY_PARALLEL_TOOL_CALLS'):
+                'FACTORY_FAST_INSPECT_ENGINE', 'FACTORY_FAST_VERIFICATION', 'FACTORY_PARALLEL_TOOL_CALLS'):
         if key in os.environ:
             env[key] = os.environ[key]
     if 'FACTORY_BRIDGE_DIR' not in env:
@@ -199,6 +200,55 @@ def _call_runner(runner, *args, **extra):
     if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         extra = {k: v for k, v in extra.items() if k in params}
     return runner(*args, **extra)
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _normalize_token_usage(observed):
+    """Normalize Codex/Responses and OpenAI Chat Completions usage dicts to canonical factory token keys."""
+    if not isinstance(observed, dict) or not observed:
+        return None
+    input_tokens = observed.get('input_tokens') if observed.get('input_tokens') is not None else observed.get('prompt_tokens')
+    output_tokens = observed.get('output_tokens') if observed.get('output_tokens') is not None else observed.get('completion_tokens')
+    input_details = observed.get('input_tokens_details')
+    if not isinstance(input_details, dict):
+        input_details = observed.get('prompt_tokens_details') if isinstance(observed.get('prompt_tokens_details'), dict) else None
+    output_details = observed.get('output_tokens_details')
+    if not isinstance(output_details, dict):
+        output_details = observed.get('completion_tokens_details') if isinstance(observed.get('completion_tokens_details'), dict) else None
+    cached = observed.get('cached_input_tokens')
+    if cached is None:
+        cached = observed.get('cached_tokens')
+    if cached is None:
+        cached = observed.get('cache_read_tokens')
+    if cached is None and isinstance(input_details, dict):
+        cached = input_details.get('cached_tokens')
+        if cached is None:
+            cached = input_details.get('cached_input_tokens')
+        if cached is None:
+            cached = input_details.get('cache_read_tokens')
+    total = observed.get('total_tokens')
+    if not _is_finite_number(total):
+        if _is_finite_number(input_tokens) and _is_finite_number(output_tokens):
+            total = int(input_tokens) + int(output_tokens)
+        else:
+            total = None
+    if (input_tokens is None and output_tokens is None and cached is None and total is None
+            and input_details is None and output_details is None
+            and not ({'input_tokens', 'output_tokens', 'prompt_tokens', 'completion_tokens'} & observed.keys())):
+        return None
+    tokens = {'input_tokens': input_tokens, 'output_tokens': output_tokens}
+    if cached is not None:
+        tokens['cached_input_tokens'] = cached
+    if total is not None:
+        tokens['total_tokens'] = total
+    if isinstance(input_details, dict):
+        tokens['input_tokens_details'] = dict(input_details)
+    if isinstance(output_details, dict):
+        tokens['output_tokens_details'] = dict(output_details)
+    return tokens
+
+
 ENGINE_CONTRACTS = {'qwen36-bare-greedy-v1', 'qwen36-quick-v1'}
 
 class Controller:
@@ -224,6 +274,7 @@ class Controller:
         # checkpoint's brief; returns proposed actions (fix notes and questions). None: no manager turns.
         self.manager = manager
         self.sleep, self.clock = sleep, clock
+        self._state_lock = threading.Lock()
         (self.home / 'sessions').mkdir(parents=True, exist_ok=True)
 
     def init_task(self, task_file):
@@ -353,17 +404,31 @@ class Controller:
         return state['active_s'] + (self.clock() - state['tick'] if state.get('tick') is not None else 0)
 
     def _save(self, task_id, state):
-        if state.get('tick') is not None:  # fold elapsed running time in, so a crash loses at most a few seconds
-            now = self.clock()
-            state['active_s'] = state.get('active_s', 0) + now - state['tick']
-            state['tick'] = now
-        path = self._state_path(task_id)
-        temp = path.with_suffix('.tmp')
-        with temp.open('w') as out:
-            json.dump(state, out)
-            out.flush()
-            os.fsync(out.fileno())
-        temp.replace(path)
+        lock = getattr(self, '_state_lock', None)
+        with (lock if lock is not None else ExitStack()):
+            if state.get('tick') is not None:  # fold elapsed running time in, so a crash loses at most a few seconds
+                now = self.clock()
+                state['active_s'] = state.get('active_s', 0) + now - state['tick']
+                state['tick'] = now
+            path = self._state_path(task_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+            try:
+                with temp.open('w', encoding='utf-8') as out:
+                    json.dump(state, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                for attempt in range(5):
+                    try:
+                        os.replace(temp, path)
+                        break
+                    except PermissionError:
+                        if os.name != 'nt' or attempt == 4:
+                            raise
+                        time.sleep(0.005 * (attempt + 1))
+            except BaseException:
+                temp.unlink(missing_ok=True)
+                raise
 
     @contextmanager
     def _lock(self):
@@ -391,22 +456,23 @@ class Controller:
                 else:
                     self.jobs.status(attempt['attempt_id'])
 
-    def _remaining(self, task, state):
-        charged = state['turns'] - len(unworked_turns(self.store, task['task_id']))
+    def _remaining(self, task, state, *, store=None):
+        db = self.store if store is None else store
+        charged = state['turns'] - len(unworked_turns(db, task['task_id']))
         remaining = {'turns': max(0, task['budget']['max_turns'] - charged),
                      'wall_clock_s': max(0, task['budget']['wall_clock_s'] - self._active(state))}
         owner_id = task.get('constraints', {}).get('campaign_budget_owner')
         if owner_id:
-            owner = self.store.get_task(owner_id)
+            owner = db.get_task(owner_id)
             turns = charged
-            for row in self.store._db.execute('SELECT task_id,constraints FROM tasks'):
+            for row in db._db.execute('SELECT task_id,constraints FROM tasks'):
                 if row['task_id'] == task['task_id']:
                     continue
                 constraints = json.loads(row['constraints'])
                 if row['task_id'] == owner_id or constraints.get('campaign_budget_owner') == owner_id:
                     path = self._state_path(row['task_id'])
                     if path.exists():
-                        turns += json.loads(path.read_text()).get('turns', 0) - len(unworked_turns(self.store, row['task_id']))
+                        turns += json.loads(path.read_text()).get('turns', 0) - len(unworked_turns(db, row['task_id']))
             remaining['turns'] = min(remaining['turns'],max(0,owner['budget']['max_turns']-turns))
             remaining['wall_clock_s'] = min(remaining['wall_clock_s'],
                 max(0,owner['budget']['wall_clock_s']-(self.clock()-owner['created'])))
@@ -600,17 +666,19 @@ class Controller:
                             observed=bool(material), bytes_scope='returned UTF-8 text; null for listings')
                     def usage(value):
                         if isinstance(value, dict):
-                            if isinstance(value.get('usage'), dict):
-                                return value['usage']
+                            for key in ('usage', 'tokens'):
+                                candidate = value.get(key)
+                                if isinstance(candidate, dict) and candidate:
+                                    return candidate
                             for child in value.values():
                                 found = usage(child)
                                 if found is not None:
                                     return found
                         return None
                     observed = usage(payload)
-                    if observed is not None:
-                        tokens = {key: observed.get(key) for key in ('input_tokens', 'output_tokens')}
-                        tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
+                    normalized = _normalize_token_usage(observed)
+                    if normalized is not None:
+                        tokens = normalized
                     if kind in {'chat.error', 'error'}:
                         self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
                         outcome = TRANSIENT_TRANSPORT if turn_error == TRANSIENT_TRANSPORT else 'stream_error'
@@ -1066,67 +1134,70 @@ class Controller:
         return dict(final=node.get('final_contract'), reopen=node.get('checks_after'), revision=revision,
                     contract=digest(contract) if contract is not None else None)
 
-    def _scheduler_gave_up(self, task_id, state, key, mode, reason, check):
+    def _scheduler_gave_up(self, task_id, state, key, mode, reason, check, *, store=None, save=None):
         from . import scheduler as sched
-        graph = sched._graph(self.store, task_id)
+        db = self.store if store is None else store
+        graph = sched._graph(db, task_id)
         node = next(n for n in graph['nodes'] if n['node_id'] == key)
-        generation = self._scheduler_generation(graph, node, sched._contracts(self.store, self.store.get_task(task_id)))
+        generation = self._scheduler_generation(graph, node, sched._contracts(db, db.get_task(task_id)))
         if reason in {'tries', 'cap', 'budget', sched.MISSING_FINAL_REASON}:
-            ended = sched.turn_outcomes(self.store, task_id, key)
+            ended = sched.turn_outcomes(db, task_id, key)
             record = dict(node_id=key, mode=mode, reason=reason, check_id=check, generation=generation,
                           last_turn_outcome=ended[-1]['outcome'] if ended else None,
                           last_turn_record=ended[-1]['obs_id'] if ended else None)
-            previous = next((v for _, v, _ in reversed(sched._host_records(self.store, task_id, 'scheduler_gave_up'))
+            previous = next((v for _, v, _ in reversed(sched._host_records(db, task_id, 'scheduler_gave_up'))
                              if v['node_id'] == key), None)
             if previous != record:  # the controller can stop between recording the decision and saving its state
-                sched.host_record(self.store, task_id, 'scheduler_gave_up', record, by='controller', module=__name__,
+                sched.host_record(db, task_id, 'scheduler_gave_up', record, by='controller', module=__name__,
                                   limitations='Why scheduler dispatch stopped for this node generation.')
         # An owner decision or unavailable agent already has its own durable turn outcome.
         state.setdefault('parallel_stuck', {})[key] = reason
         state.setdefault('scheduler_stuck_at', {})[key] = dict(generation=generation, check_id=check)
-        self._save(task_id, state)
+        (self._save if save is None else save)(task_id, state)
 
-    def _scheduler_turns(self, task_id, state, key, check=None):
+    def _scheduler_turns(self, task_id, state, key, check=None, *, store=None, save=None):
         """Issue bounded turns while the same node still needs this action, in either dispatch loop."""
         from . import scheduler as sched
         from . import scheduler_actions as actions
         from .run_pause import current, pause
         from .scheduler_agent import turn_seconds
+        db = self.store if store is None else store
+        persist = self._save if save is None else save
         mode = 'revise' if check else 'finalize'
         tries = state.setdefault(mode + '_tries', {})
         tag = f'{key}:{check}' if check else key
-        task = self.store.get_task(task_id)
-        while not actions.run_end(self.store, task_id) and not current(self.store, task_id) and key not in state.get('parallel_stuck', {}):
+        task = db.get_task(task_id)
+        while not actions.run_end(db, task_id) and not current(db, task_id) and key not in state.get('parallel_stuck', {}):
             reason = None
             if check:
-                item = next((f for f in actions.failures(self.store, task_id) if f['check_id'] == check), None)
+                item = next((f for f in actions.failures(db, task_id) if f['check_id'] == check), None)
                 if item is None:
                     return
                 if item['attempts'] >= item['max_attempts']:
                     reason = 'cap'
-            elif not any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize']):
+            elif not any(i['node_id'] == key for i in sched.next_work(db, task_id)['to_finalize']):
                 tries.pop(key, None)
                 return
-            elif actions.attempts_used(self.store, task_id, key) >= actions.max_attempts(task):
+            elif actions.attempts_used(db, task_id, key) >= actions.max_attempts(task):
                 reason = 'cap'
-            if exhausted := sched.exhausted_turn(self.store, task_id, key, check):
-                sched.hold_exhausted_turn(self.store, task_id, exhausted)
+            if exhausted := sched.exhausted_turn(db, task_id, key, check):
+                sched.hold_exhausted_turn(db, task_id, exhausted)
                 return
-            budget = self._turn_budget(task, state)
+            budget = self._turn_budget(task, state, store=db)
             if reason is None:
                 if tries.get(tag, 0) >= SCHEDULER_TRIES:
                     reason = 'tries'
                 elif budget is not None and budget < SCHEDULER_MIN_TURN_S:
                     reason = 'budget'
             if reason:
-                self._scheduler_gave_up(task_id, state, key, mode, reason, check)
+                self._scheduler_gave_up(task_id, state, key, mode, reason, check, store=db, save=persist)
                 if reason == 'budget' and check:
-                    pause(self.store, task_id, f'Insufficient time for a revise turn on node {key}', by='scheduler')
+                    pause(db, task_id, f'Insufficient time for a revise turn on node {key}', by='scheduler')
                 return
             attempt = tries[tag] = tries.get(tag, 0) + 1
-            self._save(task_id, state)
+            persist(task_id, state)
             args = dict(mode=mode, check_id=check) if check else {}
-            turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
+            turn = sched.issue_turn(db, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
             yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
             outcome = state['scheduler_outcomes'][key]
             if outcome == TRANSIENT_TRANSPORT:
@@ -1134,14 +1205,14 @@ class Controller:
                     tries.pop(tag, None)
                 else:
                     tries[tag] = attempt - 1
-                self._save(task_id, state)
-                pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
+                persist(task_id, state)
+                pause(db, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
                 return
             # Only a completed finalize on the still-current brief owes this exact final.
             if (not check and outcome in {'missing_final', 'admitted', 'revised'}
-                    and sched.brief_view(sched._graph(self.store, task_id), key) == turn['brief_sha256']
-                    and any(i['node_id'] == key for i in sched.next_work(self.store, task_id)['to_finalize'])):
-                self._scheduler_gave_up(task_id, state, key, mode, sched.MISSING_FINAL_REASON, check)
+                    and sched.brief_view(sched._graph(db, task_id), key) == turn['brief_sha256']
+                    and any(i['node_id'] == key for i in sched.next_work(db, task_id)['to_finalize'])):
+                self._scheduler_gave_up(task_id, state, key, mode, sched.MISSING_FINAL_REASON, check, store=db, save=persist)
                 return
             if outcome in {'admitted', 'revised'}:
                 self._clear_scheduler_stuck(state, key)
@@ -1149,39 +1220,75 @@ class Controller:
                 return
             if outcome in {'cc_requested', 'replan_requested', 'ended', sched.SCHEDULER_ITERATION_EXHAUSTED}:
                 return
-            if current(self.store, task_id):
+            if current(db, task_id):
                 return
             if outcome in {'owner_decision_needed', 'unavailable'}:
-                self._scheduler_gave_up(task_id, state, key, mode, outcome, check)
+                self._scheduler_gave_up(task_id, state, key, mode, outcome, check, store=db, save=persist)
                 return
 
-    def _end_scheduler_turn(self, task_id, state, key, turn_id, code, error):
+    def _end_scheduler_turn(self, task_id, state, key, turn_id, code, error, *, store=None, defer_requests=False):
         from . import scheduler as sched
         from .scheduler_agent import ITERATION_EXHAUSTED
+        db = self.store if store is None else store
         blocked = None
         if code == ITERATION_EXHAUSTED:
-            task = self.store.get_task(task_id)
+            task = db.get_task(task_id)
 
             def blocked(*scope):
-                return self._source_preflight_blocker(task, {'turns': 0, **state}, *scope)
-        ended = sched.close_turn(self.store, task_id, turn_id, code, error=error, preflight_blocked=blocked)
+                return self._source_preflight_blocker(task, {'turns': 0, **state}, *scope, store=db)
+        ended = sched.close_turn(db, task_id, turn_id, code, error=error, preflight_blocked=blocked)
         state.setdefault('scheduler_outcomes', {})[key] = ended['outcome']
-        if ended['outcome'] == 'cc_requested':
+        if ended['outcome'] == 'cc_requested' and not defer_requests:
             self._scheduler_requests(task_id, state)
+        return ended['outcome']
 
-    def _run_scheduler_node(self, task_id, state, key, check=None):
+    def _run_scheduler_node(self, task_id, state, key, check=None, *, store=None, save=None, defer_requests=False):
         runner = self.scheduler
         if runner is None:
             from .scheduler_agent import run_subprocess as runner
         ran = False
-        for turn_id, kwargs in self._scheduler_turns(task_id, state, key, check):
+        for turn_id, kwargs in self._scheduler_turns(task_id, state, key, check, store=store, save=save):
             ran = True
             code, error = self._scheduler_runner_result(runner, task_id, key, **kwargs)
-            self._end_scheduler_turn(task_id, state, key, turn_id, code, error)
-        if state.get('scheduler_outcomes', {}).get(key) == 'replan_requested':
+            self._end_scheduler_turn(task_id, state, key, turn_id, code, error, store=store, defer_requests=defer_requests)
+        if state.get('scheduler_outcomes', {}).get(key) == 'replan_requested' and not defer_requests:
             self._scheduler_requests(task_id, state)
-        self._save(task_id, state)
+        (self._save if save is None else save)(task_id, state)
         return ran
+
+    @staticmethod
+    def _node_state_snapshot(state, key):
+        """Return an isolated per-node state slice so worker threads never mutate shared state."""
+        snapshot = {
+            k: state[k] for k in ('turns', 'started', 'active_s', 'tick') if k in state
+        }
+        if key in state.get('nodes', {}):
+            snapshot['nodes'] = {key: dict(state['nodes'][key])}
+        for mapping in ('finalize_tries', 'parallel_stuck', 'scheduler_stuck_at', 'scheduler_outcomes'):
+            if key in state.get(mapping, {}):
+                val = state[mapping][key]
+                snapshot[mapping] = {key: dict(val) if isinstance(val, dict) else val}
+        revise = {k: v for k, v in state.get('revise_tries', {}).items() if k.startswith(key + ':')}
+        if revise:
+            snapshot['revise_tries'] = revise
+        return snapshot
+
+    @staticmethod
+    def _merge_node_state(target, worker_state, key):
+        """Merge only this node's keys from a worker state slice into the shared controller state."""
+        for mapping in ('finalize_tries', 'parallel_stuck', 'scheduler_stuck_at', 'scheduler_outcomes'):
+            worker_map = worker_state.get(mapping)
+            if worker_map is not None and key in worker_map:
+                target.setdefault(mapping, {})[key] = worker_map[key]
+            elif mapping in target and key in target[mapping]:
+                target[mapping].pop(key, None)
+        if 'revise_tries' in target:
+            for tag in [k for k in target['revise_tries'] if k.startswith(key + ':')]:
+                if tag not in worker_state.get('revise_tries', {}):
+                    target['revise_tries'].pop(tag, None)
+        for tag, val in worker_state.get('revise_tries', {}).items():
+            if tag.startswith(key + ':'):
+                target.setdefault('revise_tries', {})[tag] = val
 
     def _auto_finalize_enabled(self, task):
         return (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None)
@@ -1200,22 +1307,49 @@ class Controller:
         pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
         max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
         if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:
+            def run_isolated(item):
+                key = item['node_id']
+                with self._state_lock:
+                    node_state = self._node_state_snapshot(state, key)
+
+                def save_node(_tid, current_node_state):
+                    with self._state_lock:
+                        self._merge_node_state(state, current_node_state, key)
+                    self._save(task_id, state)
+
+                with Store(self.home) as worker_store:
+                    self._run_scheduler_node(
+                        task_id, node_state, key,
+                        store=worker_store, save=save_node, defer_requests=True,
+                    )
+                outcome = node_state.get('scheduler_outcomes', {}).get(key)
+                return key, node_state, outcome in {'cc_requested', 'replan_requested'}
+
             with ThreadPoolExecutor(max_workers=min(len(pending), max_nodes)) as pool:
-                list(pool.map(lambda item: self._run_scheduler_node(task_id, state, item['node_id']), pending))
+                results = list(pool.map(run_isolated, pending))
+            needs_requests = False
+            with self._state_lock:
+                for key, node_state, req_flag in results:
+                    self._merge_node_state(state, node_state, key)
+                    needs_requests = needs_requests or req_flag
+            if needs_requests:
+                self._scheduler_requests(task_id, state)
+            self._save(task_id, state)
         else:
             for item in pending:
                 self._run_scheduler_node(task_id, state, item['node_id'])
         return [i['node_id'] for i in all_pending if i['node_id'] in state.get('parallel_stuck', {})]
 
-    def _source_preflight_blocker(self, task, state, node, binding, final):
+    def _source_preflight_blocker(self, task, state, node, binding, final, *, store=None):
         from jiuwenswarm.ccv2.ccv2 import Host
 
         from .parallel import settings
         from .scheduler import actor_kits, check_ceiling
         from .source_check_evidence import CC, READS
 
+        db = self.store if store is None else store
         key = node['node_id']
-        task = self.store.get_task(task['task_id'])
+        task = db.get_task(task['task_id'])
         if key in state.get('parallel_stuck', {}) and state['parallel_stuck'][key] != 'cap':
             return 'the node already requires operator action: ' + state['parallel_stuck'][key]
         if not task.get('budget'):
@@ -1223,15 +1357,15 @@ class Controller:
         if (task.get('constraints', {}).get('local_commits') is not True
                 or 'workspace.write' not in task.get('allowed_effects', ())):
             return 'Source Workbench requires the existing task local_commits and workspace.write settings'
-        remaining = self._remaining(task, state)
+        remaining = self._remaining(task, state, store=db)
         if remaining['turns'] <= 0 or remaining['wall_clock_s'] <= 0:
             return 'the run or its campaign budget has no Actor turn or wall-clock time left'
         _, per_node, _ = settings(task)
-        used = state.get('nodes', {}).get(key, {}).get('turns', 0) - len(unworked_turns(self.store, task['task_id'], key))
+        used = state.get('nodes', {}).get(key, {}).get('turns', 0) - len(unworked_turns(db, task['task_id'], key))
         if per_node is not None and used >= per_node:
             return f'the node has used its {per_node} Actor turns'
         granted = set(task.get('allowed_effects', ())) & set(self.grants)
-        kit = actor_kits(self.store, binding).get(CC)
+        kit = actor_kits(db, binding).get(CC)
         if kit and READS.issubset(kit['capabilities']):
             declaration, _ = Host(self.home / 'ccstore').release(kit['release'])
             for capability in READS:
@@ -1304,7 +1438,7 @@ class Controller:
         return ('paused: scheduler stopped on ' + ', '.join(f'{k} ({v})' for k, v in state['parallel_stuck'].items())
                 + ' (see scheduler turn and give-up records)')
 
-    def _turn_budget(self, task, state):
+    def _turn_budget(self, task, state, *, store=None):
         """Wall-clock seconds left for a scheduler turn; None when the run has no budget to cap it."""
         if 'budget' not in task or task['budget'] == {}:
             return None
@@ -1313,7 +1447,7 @@ class Controller:
                 or type(budget.get('wall_clock_s')) not in (int, float)
                 or not math.isfinite(budget['wall_clock_s']) or budget['wall_clock_s'] <= 0):
             raise ValueError('budget requires positive max_turns and wall_clock_s')
-        return self._remaining(task, {'turns': 0, **state})['wall_clock_s']
+        return self._remaining(task, {'turns': 0, **state}, store=store)['wall_clock_s']
 
     def _last_turn(self, task_id, node_id):
         from .scheduler import turn_outcomes

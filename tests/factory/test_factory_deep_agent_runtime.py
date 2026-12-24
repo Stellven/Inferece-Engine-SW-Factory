@@ -12,6 +12,7 @@ from jiuwenswarm.factory.deep_agent_runtime import (
     FactoryDecisionWrapUpRail,
     FactoryDuplicateToolCallRail,
     FactoryReceiptCompactionRail,
+    FactoryUsageCaptureRail,
     build_factory_deep_agent,
     compact_text_payload,
 )
@@ -31,36 +32,51 @@ def test_build_factory_deep_agent_mounts_deep_agent_and_rails_for_all_roles():
         assert FactoryReceiptCompactionRail in rail_types
         assert FactoryDuplicateToolCallRail in rail_types
         assert FactoryDecisionWrapUpRail in rail_types
+        assert FactoryUsageCaptureRail in rail_types
 
 
 @pytest.mark.parametrize('role', ['scheduler', 'actor'])
-def test_native_window_compacts_old_parallel_results_without_extra_model_calls(role):
+def test_native_window_compacts_old_parallel_results_without_extra_model_calls(role, monkeypatch):
     from openjiuwen.core.context_engine import ToolResultWindowProcessor
     from openjiuwen.core.foundation.llm import ToolMessage
     from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
 
+    monkeypatch.delenv('FACTORY_AGY_DELTA_SESSIONS', raising=False)
     agent, rails = build_factory_deep_agent(role=role, api_key='unused', base_url='http://localhost/v1',
                                           model_name='test', system_prompt='test')
     rail = next(r for r in rails if isinstance(r, ContextProcessorRail))
     rail.init(agent)
     config = dict(agent.react_agent._config.context_processors)['ToolResultWindowProcessor']
+    assert config.keep_last_k == 4
+    assert config.min_offload_chars == 8193
     window = ToolResultWindowProcessor(config)
 
     class History(list):
+        def __init__(self, items=()):
+            super().__init__(items)
+            self.offloaded = {}
+
         def get_messages(self):
             return list(self)
 
         def set_messages(self, messages):
             self[:] = messages
 
-    messages = [ToolMessage(name='cc_call', tool_call_id=str(i), content=str(i) + 'x' * 8000)
-                for i in range(12)]
+        def offload_messages(self, offload_handle, messages):
+            self.offloaded[offload_handle] = list(messages)
+
+    tool_cycle = ('cc_call', 'cc_material', 'cc_source_edit', 'cc_source_apply_input', 'cc_artifact')
+    messages = [
+        ToolMessage(name=tool_cycle[i % len(tool_cycle)], tool_call_id=str(i), content=str(i) + 'x' * 8000)
+        for i in range(12)
+    ]
     history = History(messages[:9])
     _, batch = asyncio.run(window.on_add_messages(history, messages[9:]))
     visible = history + batch
     assert [m.tool_call_id for m in visible] == [m.tool_call_id for m in messages]
-    assert visible[-6:] == messages[-6:]
-    assert all(len(m.content) < 1000 for m in visible[:-6])
+    assert visible[-4:] == messages[-4:]
+    assert all(len(m.content) < 1000 for m in visible[:-4])
+    assert not history.offloaded
     assert len(messages[0].content) == 8001
 
 

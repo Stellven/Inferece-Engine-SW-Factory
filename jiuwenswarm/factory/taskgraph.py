@@ -18,8 +18,8 @@ STATES = frozenset('proposed ready running blocked done failed cancelled superse
 TERMINAL = {'cancelled', 'superseded'}
 NODE_FIELDS = {'node_id', 'kind', 'title', 'capability', 'inputs', 'depends_on', 'state',
                'attempt_ids', 'evidence_ids', 'created_by_decision_rev', 'reason',
-               'outcome', 'entities', 'requires_evidence', 'resources', 'engine_slice', 'branch', 'check',
-               'node_contract', 'hold', 'retry_from', 'checks_after', 'final_contract', 'preliminary_check'}
+               'outcome', 'entities', 'requires_evidence', 'resources', 'engine_slice', 'branch', 'worktree_lane',
+               'check', 'node_contract', 'hold', 'retry_from', 'checks_after', 'final_contract', 'preliminary_check'}
 # preliminary_check: the check a finalized node had before its final contract (host-set by the scheduler patch),
 # restored whenever the node loses its final, so a reopened node never keeps the checks of a stale final.
 HOST_FIELDS = {'final_contract', 'preliminary_check'}
@@ -83,6 +83,8 @@ def _validate(nodes, component_cc=None, *, replaying=False):
         if 'branch' in node:
             from .branch_workbench import validate_branch
             validate_branch(node['branch'])
+        if 'worktree_lane' in node and (not isinstance(node['worktree_lane'], str) or not node['worktree_lane'].strip()):
+            raise ValueError('worktree_lane must be a nonempty string')
         if 'engine_slice' in node:
             from .ontology import validate_slice
             validate_slice(node['engine_slice'], component_cc)

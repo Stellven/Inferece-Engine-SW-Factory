@@ -20,7 +20,9 @@ class CandidateScore:
     expected_improvement: float
     uncertainty: float = 0.15
     rationale: str = ""
-    source: str = "roofline_calibrated"
+    source: str = "uncalibrated_fallback"
+    calibrated: bool = False
+    diagnostic_only: bool = True
     metadata: dict = field(default_factory=dict)
 
 
@@ -62,13 +64,18 @@ class DefaultRooflinePredictor:
                 return raw
             if isinstance(raw, Mapping):
                 tok = float(raw.get("predicted_tok_s") or raw.get("score") or 0.0)
+                ext_source = str(raw.get("source") or "rsi_model")
+                ext_calibrated = bool(raw.get("calibrated", ext_source != "uncalibrated_fallback"))
+                ext_diag = bool(raw.get("diagnostic_only", not ext_calibrated))
                 return CandidateScore(
                     predicted_tok_s=tok,
                     predicted_vram_mib=float(raw.get("predicted_vram_mib") or 0.0),
                     expected_improvement=float(raw.get("expected_improvement", tok - (parent_tok_s or 0.0))),
                     uncertainty=float(raw.get("uncertainty", 0.10)),
                     rationale=str(raw.get("rationale") or "external RSI predictor"),
-                    source=str(raw.get("source") or "rsi_model"),
+                    source=ext_source,
+                    calibrated=ext_calibrated,
+                    diagnostic_only=ext_diag,
                 )
             tok = float(raw)
             return CandidateScore(
@@ -76,6 +83,8 @@ class DefaultRooflinePredictor:
                 predicted_vram_mib=0.0,
                 expected_improvement=tok - (parent_tok_s or 0.0),
                 source="rsi_model",
+                calibrated=True,
+                diagnostic_only=False,
             )
 
         inputs: dict = {}
@@ -83,7 +92,7 @@ class DefaultRooflinePredictor:
         launch_delta = 0.0
         bw_mult = 1.0
         interaction_bonus = 1.0
-        cuda_graph = True
+        cuda_graph = False
         spec_k = 1
         spec_al = 1.0
         traits: set[str] = set()
@@ -132,14 +141,26 @@ class DefaultRooflinePredictor:
         )
         tok = float(pred["predicted_decode_tok_s"]) * novelty_mult
         base = float(parent_tok_s) if parent_tok_s is not None else 0.0
+        calibrated = bool(pred["calibrated"])
+        diagnostic_only = bool(pred["diagnostic_only"])
+        source = str(pred["source"])
         return CandidateScore(
             predicted_tok_s=round(tok, 2),
             predicted_vram_mib=float(pred["predicted_vram_mib"]),
             expected_improvement=round(tok - base, 2),
             uncertainty=0.12 if novelty_mult == 1.0 else 0.04,
             rationale=str(pred["rationale"]),
-            source="roofline_calibrated",
-            metadata={"fits_ram": pred["fits_ram"], "novelty_mult": novelty_mult},
+            source=source,
+            calibrated=calibrated,
+            diagnostic_only=diagnostic_only,
+            metadata={
+                "fits_ram": pred["fits_ram"],
+                "novelty_mult": novelty_mult,
+                "calibrated": calibrated,
+                "diagnostic_only": diagnostic_only,
+                "source": source,
+                "active_params_from_metadata": pred.get("active_params_from_metadata", False),
+            },
         )
 
 

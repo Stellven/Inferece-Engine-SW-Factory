@@ -24,12 +24,27 @@ FUNNEL_COUNTS = (
 )
 
 
-def run_cdr_filter_pipeline(deliveries, *, wave_id, target_profile, deliveries_budget, dimension_shape, pack):
+def run_cdr_filter_pipeline(
+    deliveries,
+    *,
+    wave_id,
+    target_profile,
+    deliveries_budget,
+    dimension_shape,
+    pack,
+    calibration: Mapping[str, Any] | None = None,
+    store: Any = None,
+):
     """Score an already-admitted wave using its exact candidate pool.
 
     Live Scheduler deliveries can be precomposed and lack upstream filter receipts.
     In that case the funnel starts at admission, with zero observed upstream rejections.
     """
+    resolved_cal = (
+        dict(calibration)
+        if calibration is not None
+        else (perf_predictor.latest_calibration(store, target_profile=target_profile) if store is not None else None)
+    )
     matrix = []
     trees = set()
     patches = set()
@@ -51,8 +66,10 @@ def run_cdr_filter_pipeline(deliveries, *, wave_id, target_profile, deliveries_b
         prediction = perf_predictor.predict_candidate(
             dict(pack, quant_family=quant),
             target_profile=target_profile,
+            cuda_graph=bool(runtime.get('cuda_graph', False)),
             speculative_k=spec_k,
             speculative_al=spec_al,
+            calibration=resolved_cal,
         )
         runtime_choice = delivery.get('cell') or speculation.get('mode') or delivery.get('arm') or 'stock'
         if runtime and not delivery.get('cell'):
@@ -68,7 +85,10 @@ def run_cdr_filter_pipeline(deliveries, *, wave_id, target_profile, deliveries_b
             'source_key': tree,
             'build_reused': tree in trees,
             'predicted_tok_s': prediction['predicted_decode_tok_s'],
-            'prediction_source': 'roofline',
+            'prediction_source': prediction['source'],
+            'source': prediction['source'],
+            'calibrated': prediction['calibrated'],
+            'diagnostic_only': prediction['diagnostic_only'],
             'actual_tok_s': None,
             'parity': None,
             'status': 'planned',
@@ -141,6 +161,25 @@ def _spearman_rho(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     return round(num / (den_x * den_y), 4)
 
 
+def _extract_predictor_outcome(raw: Any) -> tuple[float, dict[str, Any] | None]:
+    """Normalize scalar, CandidateScore, or mapping predictor returns into (score, provenance)."""
+    if isinstance(raw, Mapping):
+        val = float(raw.get('predicted_tok_s') or raw.get('predicted_decode_tok_s') or raw.get('score') or 0.0)
+        if any(k in raw for k in ('calibrated', 'diagnostic_only', 'source')):
+            calibrated = bool(raw.get('calibrated', False))
+            diagnostic_only = bool(raw.get('diagnostic_only', not calibrated))
+            source = str(raw.get('source') or ('roofline_calibrated' if calibrated else 'uncalibrated_fallback'))
+            return val, {'calibrated': calibrated, 'diagnostic_only': diagnostic_only, 'source': source}
+        return val, None
+    if hasattr(raw, 'predicted_tok_s'):
+        val = float(getattr(raw, 'predicted_tok_s'))
+        calibrated = bool(getattr(raw, 'calibrated', False))
+        diagnostic_only = bool(getattr(raw, 'diagnostic_only', not calibrated))
+        source = str(getattr(raw, 'source', None) or ('roofline_calibrated' if calibrated else 'uncalibrated_fallback'))
+        return val, {'calibrated': calibrated, 'diagnostic_only': diagnostic_only, 'source': source}
+    return float(raw), None
+
+
 def run_cdr_selection(
     slots: Sequence[variant_matrix.SlotSpec],
     *,
@@ -151,19 +190,30 @@ def run_cdr_selection(
     parent_winner: dict[str, str] | None = None,
     tactics_ledger: Sequence[Mapping[str, Any]] | None = None,
     tactic_history: Sequence[Mapping[str, Any]] | None = None,
-    predictor: Callable[[variant_matrix.VariantCombo], float] | None = None,
+    predictor: Callable[[variant_matrix.VariantCombo], Any] | None = None,
     cartesian_cap: int = 4096,
     kernel_profile: Any = None,
     model_fully_resident: bool | None = None,
     base_commit: str | None = None,
     matrix_prediction=None,
     accept_combo: Callable[[variant_matrix.VariantCombo], bool] | None = None,
+    calibration: Mapping[str, Any] | None = None,
 ) -> tuple[list[variant_matrix.VariantCombo], dict[str, Any], dict[str, Any]]:
     """Run disjointness check + 3-stage pre-compile filter over arbitrary raw C x D x R pools.
 
     Returns ``(selected_combos, cdr_filter_report, predicted_heatmap)``.
     """
     variant_matrix.validate_slot_disjointness(slots)
+    score_meta_lookup: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
+    wrapped_predictor: Callable[[variant_matrix.VariantCombo], float] | None = None
+    if predictor is not None:
+        def _wrapped(combo: variant_matrix.VariantCombo) -> float:
+            val, meta = _extract_predictor_outcome(predictor(combo))
+            if meta is not None:
+                score_meta_lookup[tuple(sorted(combo.choices.items()))] = meta
+            return val
+        wrapped_predictor = _wrapped
+
     telemetry: dict[str, Any] = {}
     selected = variant_matrix.plan_dimensional_wave(
         slots,
@@ -172,7 +222,7 @@ def run_cdr_selection(
         max_combos=deliveries_budget,
         tactics_ledger=tactics_ledger,
         tactic_history=tactic_history,
-        predictor=predictor,
+        predictor=wrapped_predictor,
         ranking_mode='post_cartesian',
         cartesian_cap=cartesian_cap,
         kernel_profile=kernel_profile,
@@ -189,6 +239,18 @@ def run_cdr_selection(
         key = tuple(sorted((row.get('choices') or {}).items()))
         score_lookup[key] = row.get('score')
 
+    cal_samples = 0
+    if isinstance(calibration, Mapping):
+        raw_samples = calibration.get('samples', 0)
+        if isinstance(raw_samples, (int, float)) and not isinstance(raw_samples, bool):
+            cal_samples = int(raw_samples)
+    default_calibrated = cal_samples > 0
+    default_meta = {
+        'calibrated': default_calibrated,
+        'diagnostic_only': not default_calibrated,
+        'source': 'roofline_calibrated' if default_calibrated else 'uncalibrated_fallback',
+    }
+
     prediction = telemetry.get('prediction')
     scored = {
         tuple(sorted(row['choices'].items())): row
@@ -201,17 +263,30 @@ def run_cdr_selection(
         src_key = source_signature_digest(combo)
         reused = src_key in unique_source_keys
         unique_source_keys[src_key] = unique_source_keys.get(src_key, 0) + 1
-        pred = score_lookup.get(tuple(sorted(combo.choices.items())))
-        if pred is None and predictor is not None:
+        choice_key = tuple(sorted(combo.choices.items()))
+        pred = score_lookup.get(choice_key)
+        meta = score_meta_lookup.get(choice_key)
+        if (pred is None or meta is None) and predictor is not None:
             try:
-                val = float(predictor(combo))
-                pred = round(val, 4) if math.isfinite(val) else None
+                val, eval_meta = _extract_predictor_outcome(predictor(combo))
+                if pred is None:
+                    pred = round(val, 4) if math.isfinite(val) else None
+                if meta is None and eval_meta is not None:
+                    meta = eval_meta
             except Exception:
-                pred = None
-        choice = scored.get(tuple(sorted(combo.choices.items())))
+                if pred is None:
+                    pred = None
+        choice = scored.get(choice_key)
         learned = prediction['scores'].get(choice['candidate']['id']) if choice and prediction else None
         if learned is not None:
             pred = learned['forecast_tok_s']
+            l_cal = bool(learned.get('calibrated', True))
+            meta = {
+                'calibrated': l_cal,
+                'diagnostic_only': bool(learned.get('diagnostic_only', not l_cal)),
+                'source': str(learned.get('source') or 'matrix_prediction'),
+            }
+        row_meta = meta if meta is not None else default_meta
         matrix_rows.append({
             **({'prediction_candidate': choice['candidate'], 'acquisition_score': learned['acquisition'] if learned else None}
                if choice else {}),
@@ -220,6 +295,10 @@ def run_cdr_selection(
             'source_key': src_key,
             'build_reused': reused,
             'predicted_tok_s': pred,
+            'prediction_source': row_meta['source'],
+            'source': row_meta['source'],
+            'calibrated': row_meta['calibrated'],
+            'diagnostic_only': row_meta['diagnostic_only'],
             'actual_tok_s': None,
             'parity': None,
             'status': 'planned',

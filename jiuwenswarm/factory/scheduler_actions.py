@@ -41,6 +41,7 @@ checker floors, and closure requires passing judgments on the new binding.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,8 @@ REVISION_KIND = 'node_final_revision'
 CC_REQUEST_KIND, CC_RESOLVED_KIND = 'cc_request', 'cc_request_resolved'
 REPLAN_KIND, REPLAN_DONE_KIND = 'replan_request', 'replan_result'
 MERGE_REOPEN_KIND = 'merge_reopen'
+CLOSURE_BLOCKED_KIND = 'closure_blocked'
+CLOSURE_BLOCKED_LIMIT = 2
 END_KIND = 'scheduler_end_run'
 FIX_TURN_KIND = 'capsule_fix_turn'
 PREFLIGHT_REPAIR_KIND = 'actor_preflight_repair'
@@ -515,7 +518,34 @@ def latest_failure(host, task_id, node):
         first = repair['findings'][0]
         return dict(first, reason=f'Capsule fix turns exhausted ({repair["used"]}/{repair["limit"]}): '
                     + first['reason'], repair=repair)
+    if blocked := _escalated_closure_blocked(host, task_id, node, verdict=verdict):
+        return blocked
     return None
+
+
+def _closure_blocked_rows(host, task_id, node_id):
+    return [(obs_id, values) for obs_id, values, _ in _records(host, task_id, CLOSURE_BLOCKED_KIND)
+            if values.get('node_id') == node_id]
+
+
+def _escalated_closure_blocked(host, task_id, node, *, verdict=None):
+    rows = _closure_blocked_rows(host, task_id, node['node_id'])
+    if not rows:
+        return None
+    obs_id, latest = rows[-1]
+    if (not latest.get('escalated')
+            or latest.get('final_contract') != node.get('final_contract')
+            or latest.get('generation') != node.get('checks_after')):
+        return None
+    if verdict is not None and verdict.get('obs_id') not in (latest.get('evidence_ids') or ()):
+        return None
+    streak = latest.get('streak', CLOSURE_BLOCKED_LIMIT)
+    return dict(
+        latest,
+        obs_id=obs_id,
+        output='closure',
+        reason=f'Closure blocked ({streak} consecutive attempts): {latest["reason"]}',
+    )
 
 
 def pending_decisions(host, task_id, busy=()):
@@ -564,66 +594,135 @@ def close_failed_attempts(host, task_id, busy=()):
 
 def complete_verified_node(host, task_id, *, busy=(), stepped=()):
     """Publish one current, already verified node without spending another actor turn."""
+    from . import lab_manager
     from .halt_policy import policy
-    from .lab_manager import custody_receipt
     from .loop import owned_attempts
-    from .node_check import ClosureBlocked, _decision_state
+    from .node_check import ClosureBlocked, _decision_state, closure_checks
+    from .node_contract import dispatched_catalog
     from .parallel import holds, settings
     from .run_pause import current
     from .scheduler import _graph
     from .store import ScopeDenied
     from .taskgraph import _apply_patch, dispatch_precondition
 
-    with host._transaction():
-        if current(host, task_id) or run_end(host, task_id):
-            return None
-        graph = _graph(host, task_id)
-        nodes = {node['node_id']: node for node in graph['nodes']}
-        task = host.get_task(task_id)
-        halt = policy(task)
-        active = {(job.get('request') or {}).get('node_id') if job['task_id'] == task_id else None
-                  for job in owned_attempts(host, task_id) if job['state'] in {'queued', 'running', 'unknown'}}
-        if None in active:
-            return None
-        hold = holds(task, settings(task)[2])
-        occupied = set(busy) | active | {key for key, node in nodes.items() if node['state'] == 'running'}
-        resources = {key: hold(nodes[key]) for key in occupied if key in nodes}
-        for key, node in nodes.items():
-            if (node['state'] not in {'proposed', 'ready', 'running'} or not node.get('final_contract')
-                    or node.get('hold') or key in busy or key in active
-                    or ((halt['step'] or key in (halt.get('step_nodes') or ())) and key not in stepped)
-                    or any(nodes[dep]['state'] != 'done' for dep in node['depends_on'])):
-                continue
-            if any(key != owner and hold(node) & held for owner, held in resources.items()):
-                continue
-            try:
-                dispatch_precondition(host, task_id, key)
-                receipt = custody_receipt(host, task, node)
-            except (ValueError, ScopeDenied):
-                continue
-            if receipt:
-                evidence_ids = [receipt]
+    if current(host, task_id) or run_end(host, task_id):
+        return None
+    graph = _graph(host, task_id)
+    nodes = {node['node_id']: node for node in graph['nodes']}
+    task = host.get_task(task_id)
+    halt = policy(task)
+    active = {(job.get('request') or {}).get('node_id') if job['task_id'] == task_id else None
+              for job in owned_attempts(host, task_id) if job['state'] in {'queued', 'running', 'unknown'}}
+    if None in active:
+        return None
+    hold = holds(task, settings(task)[2])
+    occupied = set(busy) | active | {key for key, node in nodes.items() if node['state'] == 'running'}
+    resources = {key: hold(nodes[key]) for key in occupied if key in nodes}
+    custody_fn = getattr(lab_manager, 'custody_complete', None) or getattr(lab_manager, 'custody_receipts', None)
+
+    for key, node in nodes.items():
+        if (node['state'] not in {'proposed', 'ready', 'running'} or not node.get('final_contract')
+                or node.get('hold') or key in busy or key in active
+                or ((halt['step'] or key in (halt.get('step_nodes') or ())) and key not in stepped)
+                or any(nodes[dep]['state'] != 'done' for dep in node['depends_on'])):
+            continue
+        if any(key != owner and hold(node) & held for owner, held in resources.items()):
+            continue
+        try:
+            dispatch_precondition(host, task_id, key)
+            is_custody = lab_manager.custody_delivery(task, node)
+            if custody_fn is not None:
+                receipts = list(custody_fn(host, task, node) or ())
             else:
-                if current_source_preflight(host, task_id, node):
-                    continue
-                parts, verdict, running = _decision_state(host, task_id, node)
-                if running or not verdict or not verdict['passed']:
-                    continue
-                if any(m.get('fresh_verdict') for part in parts.values() for m in part['measurements']):
-                    continue
-                evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
-            try:
-                _apply_patch(host, task_id, {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]},
-                             graph['rev'], 0, scheduler=True)
-            except ClosureBlocked:
-                continue  # Current checks can still fail a closure-time condition, such as a replaced lab request.
-            try:
-                from .scheduler import record_node_reuse
-                record_node_reuse(host, task_id, key, 'succeeded', evidence_ids[-1],
-                                  metadata={'evidence_ids': evidence_ids})
-            except Exception:
-                pass
-            return key
+                receipt = lab_manager.custody_receipt(host, task, node)
+                receipts = [receipt] if receipt else []
+        except (ValueError, ScopeDenied):
+            continue
+        parts, verdict = {}, None
+        if receipts:
+            evidence_ids = list(dict.fromkeys(receipts))
+        elif is_custody:
+            continue
+        else:
+            if current_source_preflight(host, task_id, node):
+                continue
+            parts, verdict, running = _decision_state(host, task_id, node)
+            if running or not verdict or not verdict['passed']:
+                continue
+            evidence_ids = [part['obs_id'] for part in parts.values()] + [verdict['obs_id']]
+
+        # Skip already-escalated identical non-closing passes so retries do not spam duplicate observations.
+        prior_blocked = _closure_blocked_rows(host, task_id, key)
+        if prior_blocked:
+            last_blocked = prior_blocked[-1][1]
+            if (last_blocked.get('escalated')
+                    and last_blocked.get('final_contract') == node.get('final_contract')
+                    and last_blocked.get('generation') == node.get('checks_after')
+                    and last_blocked.get('evidence_ids') == evidence_ids):
+                continue
+
+        patch = {'complete': [dict(node_id=key, evidence_ids=evidence_ids)]}
+        try:
+            with dispatched_catalog(host, task_id), closure_checks(host, task_id, patch):
+                if not receipts:
+                    # Compatibility when node_check.closure_checks has not yet been updated for
+                    # 'complete' patches and verdict measurements: run any missing fresh_verdict
+                    # rechecks outside the write transaction (zero-op once closure_checks covers them).
+                    from . import node_check as _node_check
+                    ctx = _node_check._closure_results.get()
+                    if ctx and ctx[:2] == (host.home, task_id):
+                        recheck_results = ctx[2]
+                        cited = set(node.get('evidence_ids') or ()) | set(evidence_ids)
+                        for decision in (*parts.values(), verdict):
+                            if decision and decision['obs_id'] in cited and decision['passed']:
+                                for check in decision.get('measurements') or ():
+                                    if check.get('fresh_verdict') and check['obs_id'] not in recheck_results:
+                                        recheck_results[check['obs_id']] = _node_check.NodeChecks(host)._recheck(task_id, check)
+                with host._transaction():
+                    if current(host, task_id) or run_end(host, task_id):
+                        return None
+                    live_graph = _graph(host, task_id)
+                    live_node = next((n for n in live_graph['nodes'] if n['node_id'] == key), None)
+                    if (not live_node or live_node['state'] not in {'proposed', 'ready', 'running'}
+                            or live_node.get('hold')
+                            or live_node.get('final_contract') != node.get('final_contract')
+                            or live_node.get('checks_after') != node.get('checks_after')):
+                        continue
+                    _apply_patch(host, task_id, patch, live_graph['rev'], 0, scheduler=True)
+                    try:
+                        from .scheduler import record_node_reuse
+                        record_node_reuse(host, task_id, key, 'succeeded', evidence_ids[-1],
+                                          metadata={'evidence_ids': evidence_ids})
+                    except Exception:
+                        pass
+        except ClosureBlocked as exc:
+            reason = str(exc)
+            prev_streak = 0
+            if prior_blocked:
+                prev = prior_blocked[-1][1]
+                if (prev.get('final_contract') == node.get('final_contract')
+                        and prev.get('generation') == node.get('checks_after')
+                        and prev.get('reason') == reason):
+                    prev_streak = int(prev.get('streak') or 0)
+            streak = prev_streak + 1
+            host_record(
+                host, task_id, CLOSURE_BLOCKED_KIND,
+                dict(
+                    node_id=key,
+                    final_contract=node.get('final_contract'),
+                    generation=node.get('checks_after'),
+                    reason=reason,
+                    evidence_ids=list(evidence_ids),
+                    streak=streak,
+                    escalated=streak >= CLOSURE_BLOCKED_LIMIT,
+                    at=time.time(),
+                ),
+                by='controller',
+                module=MODULE,
+                limitations='Host closure gate refused completion of a verified node.',
+            )
+            continue
+        return key
     return None
 
 
@@ -935,7 +1034,12 @@ def worker_brief_for(host, task_id, node):
     for obs_id, values, _ in reversed(_records(host, task_id, MERGE_REOPEN_KIND)):
         if values.get('predecessor') == node['node_id'] and node.get('checks_after') \
                 and values.get('generation') == node.get('checks_after'):
-            return dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
+            brief = dict(values['worker_brief'], merge_conflict=values['conflict'], join=values['node_id'], record=obs_id)
+            if 'diagnostics' in values:
+                brief['diagnostics'] = values['diagnostics']
+            if 'request_id' in values:
+                brief['request_id'] = values['request_id']
+            return brief
     for item in reversed(revisions(host, task_id, node['node_id'])):
         if item.get('digest') != node.get('final_contract') or (
                 item.get('generation') and item['generation'] != node.get('checks_after')):
@@ -1750,6 +1854,157 @@ def _replanner():
     return getattr(importlib.import_module(module), name)
 
 
+def _replan_pause_matches(paused, request):
+    """True only when the active pause is the exact Scheduler-owned pause created for this replan request."""
+    if not paused or paused.get('by') != request.get('by'):
+        return False
+    return str(paused.get('reason') or '').startswith(f'Replan {request["obs_id"]}:')
+
+
+def _replan_turn_problem(host, task_id, request):
+    """Return a concrete hold reason when the originating Scheduler turn ended abnormally or with unknown delivery."""
+    turn_id = request.get('turn_id')
+    if not turn_id:
+        return None
+    from . import scheduler as _sched
+    ended = next(
+        (v for _, v, _ in reversed(_sched._host_records(host, task_id, _sched.TURN_END_KIND))
+         if v.get('turn_id') == turn_id),
+        None,
+    )
+    if ended is None:
+        return dict(reason='originating scheduler turn has not closed cleanly', outcome='turn_open', returncode=None)
+    outcome = ended.get('outcome')
+    returncode = ended.get('returncode')
+    error = ended.get('error')
+    failure = ended.get('failure_classification')
+    delivery = ended.get('delivery_status') or ended.get('model_delivery')
+    if outcome == 'model_delivery_unknown' or failure == 'model_delivery_unknown' or delivery == 'unknown':
+        return dict(reason='originating scheduler turn reported model_delivery_unknown',
+                    outcome='model_delivery_unknown', returncode=returncode, error=error)
+    if error:
+        return dict(reason=f'originating scheduler turn errored: {str(error)[:240]}',
+                    outcome=outcome or 'error', returncode=returncode, error=str(error)[:240])
+    if failure:
+        return dict(reason=f'originating scheduler turn failed ({failure})',
+                    outcome=failure, returncode=returncode)
+    if returncode not in (None, 0):
+        return dict(reason=f'originating scheduler turn exited abnormally (returncode={returncode})',
+                    outcome=outcome or 'nonzero_exit', returncode=returncode)
+    if outcome != 'replan_requested':
+        return dict(reason=f'originating scheduler turn outcome was {outcome}',
+                    outcome=str(outcome), returncode=returncode)
+    return None
+
+
+def _retain_revised_contract(host, task_id, revision):
+    """Persist the repinned release-contract artifact when operator_revise durably repinned `revision`."""
+    from .contract import load_for_task
+    updated_task = host.get_task(task_id)
+    constraints = updated_task.get('constraints') or {}
+    if not isinstance(constraints, dict) or constraints.get('contract_revision') != revision:
+        return None
+    expected_sha = constraints.get('contract_sha256')
+    if not isinstance(expected_sha, str) or not expected_sha:
+        return None
+    try:
+        revised_doc = load_for_task(updated_task, updated_task['contract_id'])
+        rev_bytes = revised_doc.path.read_bytes()
+    except (FileNotFoundError, KeyError, ValueError, OSError):
+        return None
+    rev_sha = hashlib.sha256(rev_bytes).hexdigest()
+    if rev_sha != expected_sha:
+        return None
+    host.put_artifact(task_id, 'release-contract:' + rev_sha, rev_bytes, 'application/json', None)
+    return rev_sha
+
+
+def _contract_artifact_available(host, task_id, revision):
+    """True only when the task pins `revision` and its exact contract bytes are durably stored as an artifact."""
+    updated_task = host.get_task(task_id)
+    constraints = updated_task.get('constraints') or {}
+    if not isinstance(constraints, dict) or constraints.get('contract_revision') != revision:
+        return False
+    sha = constraints.get('contract_sha256')
+    if not isinstance(sha, str) or not sha:
+        return False
+    row = host._db.execute(
+        'SELECT 1 FROM artifacts WHERE task_id=? AND sha256=? AND complete=1 LIMIT 1',
+        (task_id, sha),
+    ).fetchone()
+    return row is not None
+
+
+def _release_replan_pause(host, task_id, request, *, reason):
+    """Release ONLY the exact Scheduler-owned replan pause for `request`; never lift operator or unrelated pauses."""
+    from .run_pause import current, resume
+    paused = current(host, task_id)
+    if _replan_pause_matches(paused, request):
+        resume(host, task_id, reason, by='controller')
+        return True
+    return False
+
+
+def _hold_replan_pause(host, task_id, request, stop_reason, *, turn_outcome=None):
+    """Keep a durable typed pause for a held replan without overwriting an operator pause."""
+    from . import run_pause
+    paused = run_pause.current(host, task_id)
+    if paused is None:
+        record = run_pause._record(host, task_id, dict(
+            action='pause', state='requested', reason=stop_reason, by='scheduler',
+            at=time.time(), cancel_jobs=False, replan_request=request['obs_id'],
+            **({'failure_classification': turn_outcome} if turn_outcome else {}),
+        ))
+        run_pause._write(host, task_id, record)
+        return
+    if paused.get('by') == 'operator':
+        return
+    if stop_reason not in paused['reason'] and _replan_pause_matches(paused, request):
+        record = run_pause._record(host, task_id, dict(
+            action='pause', state='requested', reason=paused['reason'] + '\n' + stop_reason,
+            by='scheduler', supersedes=paused['obs_id'], at=time.time(),
+            cancel_jobs=paused.get('cancel_jobs', False), replan_request=request['obs_id'],
+            **({'failure_classification': turn_outcome} if turn_outcome else {}),
+        ))
+        run_pause._write(host, task_id, record)
+
+
+def _reconcile_admitted_replan_pause(host, task_id, history):
+    """Idempotently finish pause release if a crash occurred after admitting a replan and before resuming."""
+    from .run_pause import current
+    paused = current(host, task_id)
+    if not paused:
+        return
+    revised_by_req = {v['request_id']: v for v in history if v.get('outcome') == 'revised'}
+    if not revised_by_req:
+        return
+    for obs_id, values, _ in reversed(_records(host, task_id, REPLAN_KIND)):
+        req = dict(values, obs_id=obs_id)
+        if not _replan_pause_matches(paused, req):
+            continue
+        done = revised_by_req.get(obs_id)
+        if not done or _replan_turn_problem(host, task_id, req):
+            return
+        revision = done.get('contract_revision')
+        if revision:
+            if not _contract_artifact_available(host, task_id, revision):
+                _retain_revised_contract(host, task_id, revision)
+            if _contract_artifact_available(host, task_id, revision):
+                _release_replan_pause(host, task_id, req, reason='planner contract revision admitted')
+        elif req.get('plan_patch') is not None:
+            _release_replan_pause(host, task_id, req, reason='scheduler plan patch admitted')
+        return
+
+
+def _committed_contract_revision_for(host, task_id, request):
+    """Find an already-committed operator_contract_revision tagged with this replan request (crash recovery)."""
+    marker = f'[request={request["obs_id"]}]'
+    for _, values, _ in reversed(_records(host, task_id, 'operator_contract_revision')):
+        if marker in str(values.get('reason') or ''):
+            return values
+    return None
+
+
 def run_replans(store, task_id):
     """Deliver open requests to the replanner, pausing on failure so the operator can repair and retry."""
     from .contract import load_for_task
@@ -1760,6 +2015,7 @@ def run_replans(store, task_id):
     host = _host(store)
     results = []
     history = [v for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)]
+    _reconcile_admitted_replan_pause(host, task_id, history)
     previous = {v['request_id']: v for v in history}
     operator_notes = {v['request_id'] for v in history if v.get('file')}
     for request in open_replans(host, task_id):
@@ -1768,6 +2024,40 @@ def run_replans(store, task_id):
         if paused and last.get('stop_reason') and last['stop_reason'] in paused['reason']:
             continue  # retry the failed planner call after the operator resumes
         result = dict(request_id=request['obs_id'], at=time.time())
+        turn_problem = _replan_turn_problem(host, task_id, request)
+        if turn_problem is not None:
+            stop_reason = f'Replan request {request["obs_id"]} held: {turn_problem["reason"]}'
+            if last.get('outcome') == 'held' and last.get('stop_reason') == stop_reason and paused:
+                _hold_replan_pause(host, task_id, request, stop_reason, turn_outcome=turn_problem.get('outcome'))
+                continue
+            result.update(
+                outcome='held',
+                turn_id=request.get('turn_id'),
+                turn_outcome=turn_problem.get('outcome'),
+                turn_returncode=turn_problem.get('returncode'),
+                reason=turn_problem['reason'],
+                stop_reason=stop_reason,
+            )
+            host_record(host, task_id, REPLAN_DONE_KIND, result, by='controller', module=MODULE,
+                        limitations='Originating scheduler turn did not finish cleanly; replan held pending reconciliation.')
+            _hold_replan_pause(host, task_id, request, stop_reason, turn_outcome=turn_problem.get('outcome'))
+            results.append(result)
+            continue
+        if committed := _committed_contract_revision_for(host, task_id, request):
+            revision = (host.get_task(task_id).get('constraints') or {}).get('contract_revision')
+            rev_sha = _retain_revised_contract(host, task_id, revision) if revision else None
+            result.update(
+                outcome='revised',
+                contract_revision=revision,
+                graph_rev=plan_get(host, task_id)['rev'],
+                **({'contract_sha256': rev_sha} if rev_sha else {}),
+            )
+            host_record(host, task_id, REPLAN_DONE_KIND, result, by='controller', module=MODULE,
+                        limitations='Recovered already-committed planner contract revision without re-dispatching planner.')
+            if revision and _contract_artifact_available(host, task_id, revision):
+                _release_replan_pause(host, task_id, request, reason='planner contract revision admitted')
+            results.append(result)
+            continue
         try:
             if request.get('plan_patch') is not None:
                 results.append(_apply_replan(host, task_id, request))
@@ -1812,17 +2102,15 @@ def run_replans(store, task_id):
                 elif not isinstance(revision, str) or not revision:
                     result.update(outcome='no_plan', answer=str(answer)[:500])
                 else:
-                    operator_revise(host, task_id, 'replan: ' + request['reason'][:300], contract_revision=revision)
-                    try:
-                        updated_task = host.get_task(task_id)
-                        revised_doc = load_for_task(updated_task, updated_task['contract_id'])
-                        rev_bytes = revised_doc.path.read_bytes()
-                        rev_sha = hashlib.sha256(rev_bytes).hexdigest()
-                        host.put_artifact(task_id, 'release-contract:' + rev_sha, rev_bytes, 'application/json', None)
-                    except Exception:  # noqa: BLE001 - mock operator_revise in unit tests need not repin a file
-                        pass
-                    result.update(outcome='revised', contract_revision=revision,
-                                  graph_rev=plan_get(host, task_id)['rev'])
+                    revise_reason = f'replan: {request["reason"][:300]} [request={request["obs_id"]}]'
+                    operator_revise(host, task_id, revise_reason, contract_revision=revision)
+                    rev_sha = _retain_revised_contract(host, task_id, revision)
+                    result.update(
+                        outcome='revised',
+                        contract_revision=revision,
+                        graph_rev=plan_get(host, task_id)['rev'],
+                        **({'contract_sha256': rev_sha} if rev_sha else {}),
+                    )
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])
         if result['outcome'] in ('no_plan', 'error'):
@@ -1832,6 +2120,9 @@ def run_replans(store, task_id):
                     limitations='What the planner seam did with a replan request.')
         if 'stop_reason' in result:
             _pause_request(host, task_id, result['stop_reason'])
+        elif result['outcome'] == 'revised' and result.get('contract_revision'):
+            if _contract_artifact_available(host, task_id, result['contract_revision']):
+                _release_replan_pause(host, task_id, request, reason='planner contract revision admitted')
         results.append(result)
     return results
 
@@ -1927,20 +2218,38 @@ def reopen_branch_for_lab_build_failure(store, task_id, deliver_node_id, request
     deps = [d for d in (deliver_node.get('depends_on') or ()) if d in nodes]
     target_node_id = deps[0] if deps else deliver_node_id
     reason = f'Lab native {diag["stage"]} failure on {request_id}: {(diag["errors"] or [diag["summary"]])[0][:240]}'
-    operator_patch(host, task_id, 'reopen', target_node_id, reason)
-    host.append_observation(task_id, dict(
-        kind=MERGE_REOPEN_KIND,
-        values=dict(
-            node_id=target_node_id,
+    view = operator_patch(host, task_id, 'reopen', target_node_id, reason)
+    after = next(n for n in view['nodes'] if n['node_id'] == target_node_id)
+    conflict = (
+        diag['evidence_ids'][0]
+        if diag.get('evidence_ids')
+        else f'lab_build_failure:{request_id}:{diag["stage"]}'
+    )
+    row = host_record(
+        host,
+        task_id,
+        MERGE_REOPEN_KIND,
+        dict(
+            node_id=deliver_node_id,
+            predecessor=target_node_id,
             deliver_node_id=deliver_node_id,
             request_id=request_id,
+            conflict=conflict,
+            reason=reason,
+            generation=after.get('checks_after'),
             worker_brief={k: brief[k] for k in ('what_failed', 'what_to_change', 'evidence_ids', 'cc_sections')},
             diagnostics=diag,
+            by='lab-intake-repair',
+            at=time.time(),
         ),
-        source_artifacts=[],
-        error={},
-        host_run={'by': 'lab-intake-repair'},
-        confidence=1.0,
+        by='lab-intake-repair',
+        module=MODULE,
         limitations='Targeted branch reopen from Lab native build/link diagnostic.',
-    ))
-    return dict(reopened=True, target_node_id=target_node_id, deliver_node_id=deliver_node_id, brief=brief)
+    )
+    return dict(
+        reopened=True,
+        target_node_id=target_node_id,
+        deliver_node_id=deliver_node_id,
+        record=row['obs_id'],
+        brief=brief,
+    )

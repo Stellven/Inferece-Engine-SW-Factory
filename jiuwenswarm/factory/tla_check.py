@@ -159,7 +159,11 @@ def execution_model(document, *, max_parallel=None, attempts=None):
         limits[node['node_id']] = node_limits['build_attempts'] if node['kind'] == 'build' and 'build_attempts' in node_limits else attempts
         held = set()
         if (node.get('authority_ceiling') or {}).get('workspace') == 'write':
-            branch = str(node.get('branch') or '').strip()
+            raw_lane = node.get('worktree_lane')
+            if not isinstance(raw_lane, str) or not raw_lane.strip():
+                raw_branch = node.get('branch')
+                raw_lane = raw_branch if isinstance(raw_branch, str) else ''
+            branch = raw_lane.strip()
             held.add(f'checkout:{branch}' if branch else 'checkout')
         if node['kind'] == 'build':
             held.add('builder')

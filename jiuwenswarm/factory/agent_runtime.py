@@ -293,13 +293,12 @@ def _handoff_packet(query, env):
                 or any(out['kind'] != 'diff' for out in outputs) or not (checkout / '.git').exists()):
             return None
         names = [out['name'] for out in outputs]
-        checks = {f'cc:{entry["cc"]}': entry['outputs'] for entry in node['capsule_checks']}
+        checks = {f'cc:{entry["cc"]}': entry['outputs'] for entry in node.get('capsule_checks') or ()}
     except (TypeError, ValueError, KeyError, OSError):
         return None
-    if not checks:
+    if not names:
         return None
-    if (node.get('verifier') or {}).get('review'):
-        checks['node'] = names
+    checks['node'] = names
     return dict(node_id=node_id, checkout=str(checkout), objective=node['objective'],
                 outputs=outputs, checks=checks)
 
@@ -484,6 +483,34 @@ HANDOFF_INSTRUCTIONS = (
 )
 
 
+def _extract_usage(result):
+    if not isinstance(result, dict):
+        return None
+    for key in ('usage', 'tokens'):
+        candidate = result.get(key)
+        if isinstance(candidate, dict) and candidate:
+            return dict(candidate)
+    return None
+
+
+def _merge_usage(first, second):
+    if not first:
+        return dict(second) if second else None
+    if not second:
+        return dict(first)
+    merged = dict(first)
+    for key, value in second.items():
+        prev = merged.get(key)
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and isinstance(prev, (int, float)) and not isinstance(prev, bool)):
+            merged[key] = prev + value
+        elif isinstance(value, dict) and isinstance(prev, dict):
+            merged[key] = _merge_usage(prev, value)
+        elif value is not None:
+            merged[key] = value
+    return merged
+
+
 async def _run(request, mcp_path, role, events, settings):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -604,6 +631,7 @@ async def _run(request, mcp_path, role, events, settings):
                                          iterations,
                                          client, page.tools, query, request.request_id, events, timeout,
                                          receipt_dir=receipt_dir)
+            usage = _extract_usage(result)
             if (handoff_tools and result.get('result_type') == 'error'
                     and result.get('output') == ITERATIONS_EXHAUSTED
                     and await _has_working_diff(packet['checkout'])):
@@ -613,13 +641,27 @@ async def _run(request, mcp_path, role, events, settings):
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
                                              events, timeout, authorize=lambda args: _handoff_allows(packet, args),
                                              receipt_dir=receipt_dir)
+                usage = _merge_usage(usage, _extract_usage(result))
     # The pinned ReAct runtime returns this exact terminal result when its loop
-    # exhausts. A model answer, tool result or exception detail is not this result.
-    if role == 'scheduler' and result == {'result_type': 'error', 'output': ITERATIONS_EXHAUSTED}:
-        raise SchedulerIterationExhausted(ITERATIONS_EXHAUSTED)
+    # exhausts (optionally carrying rail-captured usage/tokens). A model answer,
+    # tool result or exception detail is not this result.
+    extra_keys = set(result) - {'result_type', 'output', 'usage', 'tokens'} if isinstance(result, dict) else {'non-dict'}
+    if (role == 'scheduler' and not extra_keys
+            and result.get('result_type') == 'error' and result.get('output') == ITERATIONS_EXHAUSTED):
+        exc = SchedulerIterationExhausted(ITERATIONS_EXHAUSTED)
+        if usage:
+            exc.factory_usage = usage
+        raise exc
     if result.get('result_type') != 'answer':
-        raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
-    events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))
+        exc = RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
+        if usage:
+            exc.factory_usage = usage
+        raise exc
+    final_event = dict(event_type='chat.final', content=result.get('output', ''))
+    if usage:
+        final_event['usage'] = usage
+        final_event['tokens'] = usage
+    events.put_nowait(final_event)
 
 
 async def runtime_stream(request, mcp_path, *, role):
@@ -651,8 +693,13 @@ async def runtime_stream(request, mcp_path, *, role):
                 code = SCHEDULER_ITERATION_EXHAUSTED
             else:
                 code = 'TURN_FAILED'
-            events.put_nowait(dict(event_type='chat.error', code=code,
-                                   detail=f'{type(cause).__name__}: {cause}'[:500]))
+            error_event = dict(event_type='chat.error', code=code,
+                               detail=f'{type(cause).__name__}: {cause}'[:500])
+            captured_usage = getattr(cause, 'factory_usage', None)
+            if isinstance(captured_usage, dict) and captured_usage:
+                error_event['usage'] = captured_usage
+                error_event['tokens'] = captured_usage
+            events.put_nowait(error_event)
         finally:
             events.put_nowait(None)
 

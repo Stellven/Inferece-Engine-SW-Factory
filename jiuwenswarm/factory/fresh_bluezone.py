@@ -131,6 +131,7 @@ def _seed_runtime(runtime):
 
 
 def runtime_launch(runtime):
+    """Normalize fresh-wave scalar values, then use the same checks as managed screening."""
     from .bluezone_screen import launch
 
     return launch(_seed_runtime(runtime))

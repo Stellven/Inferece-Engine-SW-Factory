@@ -1,0 +1,304 @@
+name: Auto-close M2 linked issues
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - M2
+
+permissions:
+  issues: write
+
+concurrency:
+  group: auto-close-m2-issues
+  cancel-in-progress: false
+
+jobs:
+  close-linked-issues:
+    if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'M2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Close linked issues on M2 merge
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          retries: 3
+          retry-exempt-status-codes: 400,401,403,404,410,422
+          script: |
+            const TARGET_BASE_BRANCH = 'M2';
+            const CLOSING_RE =
+              /(?<![A-Za-z0-9_/-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::[ \t]*|[ \t]+)(?:https?:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)\/issues\/([1-9]\d*)\/?|([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)|#([1-9]\d*))(?![0-9A-Za-z_/#-])/gi;
+
+            function stripNonSemanticMarkdown(text) {
+              if (typeof text !== 'string' || text.length === 0) return '';
+              const normalized = text.replace(/\r\n?/g, '\n');
+
+              // Pass 1: Remove CommonMark fenced code blocks (``` or ~~~, 3+ chars).
+              const lines = normalized.split('\n');
+              const keptLines = [];
+              let fenceChar = '';
+              let fenceLen = 0;
+
+              for (const line of lines) {
+                if (fenceChar) {
+                  const closeMatch = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+                  if (
+                    closeMatch &&
+                    closeMatch[1][0] === fenceChar &&
+                    closeMatch[1].length >= fenceLen
+                  ) {
+                    fenceChar = '';
+                    fenceLen = 0;
+                  }
+                  continue;
+                }
+
+                const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+                if (openMatch) {
+                  const marker = openMatch[1];
+                  const info = openMatch[2];
+                  if (marker[0] === '~' || !info.includes('`')) {
+                    fenceChar = marker[0];
+                    fenceLen = marker.length;
+                    continue;
+                  }
+                }
+
+                keptLines.push(line);
+              }
+
+              const withoutFences = keptLines.join('\n');
+
+              // Pass 2: Single-pass O(N) removal of inline code spans and HTML comments.
+              let out = '';
+              let i = 0;
+              const len = withoutFences.length;
+
+              while (i < len) {
+                if (withoutFences[i] === '`') {
+                  let tickLen = 0;
+                  while (i + tickLen < len && withoutFences[i + tickLen] === '`') {
+                    tickLen++;
+                  }
+                  let j = i + tickLen;
+                  let closePos = -1;
+                  while (j < len) {
+                    if (withoutFences[j] === '`') {
+                      let runLen = 0;
+                      while (j + runLen < len && withoutFences[j + runLen] === '`') {
+                        runLen++;
+                      }
+                      if (runLen === tickLen) {
+                        closePos = j + runLen;
+                        break;
+                      }
+                      j += runLen;
+                    } else {
+                      j++;
+                    }
+                  }
+                  if (closePos !== -1) {
+                    out += ' ';
+                    i = closePos;
+                  } else {
+                    out += withoutFences.slice(i, i + tickLen);
+                    i += tickLen;
+                  }
+                  continue;
+                }
+
+                if (withoutFences.startsWith('<!--', i)) {
+                  const endIdx = withoutFences.indexOf('-->', i + 4);
+                  out += ' ';
+                  if (endIdx === -1) {
+                    break;
+                  }
+                  i = endIdx + 3;
+                  continue;
+                }
+
+                out += withoutFences[i];
+                i++;
+              }
+
+              return out;
+            }
+
+            function parseClosingIssueNumbers(body, owner, repo) {
+              const sanitized = stripNonSemanticMarkdown(body);
+              const expectedOwner = String(owner).toLowerCase();
+              const expectedRepo = String(repo).toLowerCase();
+              const seen = new Set();
+              const result = [];
+
+              CLOSING_RE.lastIndex = 0;
+              let match;
+              while ((match = CLOSING_RE.exec(sanitized)) !== null) {
+                const [
+                  ,
+                  urlOwner,
+                  urlRepo,
+                  urlNum,
+                  slugOwner,
+                  slugRepo,
+                  slugNum,
+                  shortNum,
+                ] = match;
+
+                let numStr = null;
+                if (urlNum) {
+                  if (
+                    urlOwner.toLowerCase() === expectedOwner &&
+                    urlRepo.toLowerCase() === expectedRepo
+                  ) {
+                    numStr = urlNum;
+                  }
+                } else if (slugNum) {
+                  if (
+                    slugOwner.toLowerCase() === expectedOwner &&
+                    slugRepo.toLowerCase() === expectedRepo
+                  ) {
+                    numStr = slugNum;
+                  }
+                } else if (shortNum) {
+                  numStr = shortNum;
+                }
+
+                if (!numStr) continue;
+                const issueNumber = Number.parseInt(numStr, 10);
+                if (
+                  !Number.isSafeInteger(issueNumber) ||
+                  issueNumber <= 0 ||
+                  seen.has(issueNumber)
+                ) {
+                  continue;
+                }
+                seen.add(issueNumber);
+                result.push(issueNumber);
+              }
+
+              return result;
+            }
+
+            const pr = context.payload?.pull_request;
+            if (!pr || pr.merged !== true || pr.base?.ref !== TARGET_BASE_BRANCH) {
+              core.info(
+                `Skipping: merged=${String(pr?.merged)} base.ref=${String(pr?.base?.ref)} (expected merged=true, base.ref=${TARGET_BASE_BRANCH}).`
+              );
+              return { closed: [], skipped: [], skippedFork: [] };
+            }
+
+            const { owner, repo } = context.repo;
+            const prNumber = Number(pr.number);
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+              core.warning(`Skipping: invalid pull request number (${String(pr.number)}).`);
+              return { closed: [], skipped: [], skippedFork: [] };
+            }
+
+            const issueNumbers = parseClosingIssueNumbers(pr.body ?? '', owner, repo);
+            if (issueNumbers.length === 0) {
+              core.info(`PR #${prNumber} body contains no same-repo closing keywords.`);
+              return { closed: [], skipped: [], skippedFork: [] };
+            }
+
+            const baseFullName =
+              pr.base?.repo?.full_name?.toLowerCase() ?? `${owner}/${repo}`.toLowerCase();
+            const headFullName = pr.head?.repo?.full_name?.toLowerCase() ?? null;
+            const isFork =
+              (headFullName !== null && headFullName !== baseFullName) ||
+              (headFullName === null &&
+                typeof pr.head?.label === 'string' &&
+                !pr.head.label.toLowerCase().startsWith(`${owner.toLowerCase()}:`));
+
+            const rawSha = typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha : '';
+            const mergeSha = /^[0-9a-f]{7,40}$/i.test(rawSha) ? rawSha : '';
+
+            const closed = [];
+            const skipped = [];
+            const skippedFork = [];
+            const expectedRepoSuffix = `/${owner}/${repo}`.toLowerCase();
+
+            for (const issueNumber of issueNumbers) {
+              let issue;
+              try {
+                const response = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                });
+                issue = response.data;
+              } catch (err) {
+                if (err?.status === 404 || err?.status === 410) {
+                  core.info(`Skipping #${issueNumber}: issue not found (HTTP ${err.status}).`);
+                  skipped.push({ issueNumber, reason: `http_${err.status}` });
+                  continue;
+                }
+                throw err;
+              }
+
+              if (
+                typeof issue.repository_url === 'string' &&
+                !issue.repository_url.toLowerCase().endsWith(expectedRepoSuffix)
+              ) {
+                core.info(
+                  `Skipping #${issueNumber}: issue was transferred outside ${owner}/${repo}.`
+                );
+                skipped.push({ issueNumber, reason: 'transferred_other_repo' });
+                continue;
+              }
+
+              if (issue.pull_request) {
+                core.info(`Skipping #${issueNumber}: target is a pull request, not an issue.`);
+                skipped.push({ issueNumber, reason: 'is_pull_request' });
+                continue;
+              }
+
+              if (issue.state === 'closed') {
+                core.info(`Skipping #${issueNumber}: already closed.`);
+                skipped.push({ issueNumber, reason: 'already_closed' });
+                continue;
+              }
+
+              try {
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  state: 'closed',
+                  state_reason: 'completed',
+                });
+              } catch (err) {
+                if (err?.status === 403 && isFork) {
+                  const remaining = issueNumbers.filter(
+                    (n) =>
+                      !closed.includes(n) &&
+                      !skipped.some((entry) => entry.issueNumber === n)
+                  );
+                  const closeCmds = remaining
+                    .map((n) => `gh issue close ${n} --reason completed`)
+                    .join('; ');
+                  core.warning(
+                    `Merged PR #${prNumber} came from an external fork; GitHub forces GITHUB_TOKEN read-only on public pull_request events. Close linked issue(s) manually: ${closeCmds}`
+                  );
+                  skippedFork.push(...remaining);
+                  break;
+                }
+                throw err;
+              }
+
+              const auditComment = mergeSha
+                ? `Closed automatically by merged PR #${prNumber} into \`${TARGET_BASE_BRANCH}\` (merge commit ${mergeSha}).`
+                : `Closed automatically by merged PR #${prNumber} into \`${TARGET_BASE_BRANCH}\`.`;
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: auditComment,
+              });
+
+              core.info(`Closed #${issueNumber} (state_reason=completed) for merged PR #${prNumber}.`);
+              closed.push(issueNumber);
+            }
+
+            return { closed, skipped, skippedFork };

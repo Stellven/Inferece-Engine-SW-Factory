@@ -229,3 +229,19 @@ work and the evidence that governed it.
 ## Deterministic host-verified nodes
 
 When a preliminary node contract sets `verifier.review: false` (e.g., custody or exploratory source delivery), preserve `verifier.review: false` and bind only the preliminary CCs without adding extra CCs or turning on whole-node semantic review.
+
+## Scheduler and Lab responsibilities
+
+1. Each source lane owns its assigned files, a buildable patch and evidence that its optimization activated.
+2. Use Lab results to judge speed, time to first token and same-quantization parity against stock.
+3. Use host records for hashes, diff paths, build exits, runtime flags and matrix cells.
+4. Carry forward the planner's criteria, checker tools and explicit review decisions.
+5. With `FACTORY_FAST_INSPECT_ENGINE=1`, the host may handle a deterministic `inspect_engine` source-pin check.
+   It must verify the clean checkout and publish a passing `engine_map` verdict. Other inspections use the normal path.
+6. Use the recorded fix budget. `FACTORY_LANE_MAX_REPAIR_TURNS` can lower the number of repair turns per
+   parallel lane for the current final. Ordinary work and verification handoffs retain their own budgets.
+7. Keep independent lanes running while a failed lane follows the contract's repair and halt policy.
+8. Enable declared optimization flags on their candidate arms. Preserve the stock control and reject conflicting values.
+9. Use structured profiles and matching `past_run_deltas` to choose the next experiment. Check the recorded
+   `decode_gain_pct` reference before comparing it with stock.
+10. Report elapsed time by stage, actor turns by node and the number of check attempts.

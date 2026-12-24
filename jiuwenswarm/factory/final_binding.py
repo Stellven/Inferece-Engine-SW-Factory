@@ -358,6 +358,23 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     contract_node = found.get('final') or {}
     inputs = {}
     declared = None
+    contracts_by_id = None
+    active_contracts = {n.get('node_contract') for n in graph['nodes']
+                        if n.get('state') not in {'cancelled', 'superseded'} and n.get('node_contract')}
+
+    def _contracts_map():
+        nonlocal contracts_by_id
+        if contracts_by_id is None:
+            from .node_contract import for_task
+            doc = None
+            if task.get('contract_id'):
+                try:
+                    doc = for_task(task)
+                except (FileNotFoundError, ValueError):
+                    doc = None
+            contracts_by_id = {c['node_id']: c for c in (doc or {}).get('nodes', [])}
+        return contracts_by_id
+
     for item in contract_node.get('inputs', []):
         source = item['from']
         if source.startswith('task:'):
@@ -374,13 +391,53 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
         else:
             producer, _, port = source.partition('.')
             matches = [d for d in dependencies if d['node_contract'] == producer]
-            if len(matches) != 1:
-                raise ValueError(f'Node {node_id}: input {item["name"]} needs exactly one dependency implementing '
-                                 f'{producer}, found {len(matches)}')
-            accepted = matches[0]['outputs'].get(port)
-            if accepted is None:
-                raise ValueError(f'Node {node_id}: input {item["name"]} ({source}) is not resolved to an accepted output')
-            inputs[item['name']] = dict(source=source, node_id=matches[0]['node_id'], **accepted)
+            if len(matches) == 1:
+                accepted = matches[0]['outputs'].get(port)
+                if accepted is None:
+                    raise ValueError(f'Node {node_id}: input {item["name"]} ({source}) is not resolved to an accepted output')
+                inputs[item['name']] = dict(source=source, node_id=matches[0]['node_id'], **accepted)
+                continue
+            if len(matches) == 0:
+                from .planner import _is_optional_contract
+                cmap = _contracts_map()
+                prod_contract = cmap.get(producer)
+                if prod_contract is not None and _is_optional_contract(prod_contract) and producer not in active_contracts:
+                    prod_port_kind = next(
+                        (o.get('kind') for o in (prod_contract.get('outputs') or ())
+                         if isinstance(o, dict) and o.get('name') == port),
+                        None,
+                    )
+                    if prod_port_kind not in {'diff', 'source_bundle', 'image'}:
+                        inputs[item['name']] = dict(source=source, dropped_optional=True)
+                        continue
+                    replacements = []
+                    for dep_entry in dependencies:
+                        dep_cid = dep_entry.get('node_contract')
+                        dep_c = cmap.get(dep_cid) if dep_cid else None
+                        dep_outs = [
+                            o for o in ((dep_c or {}).get('outputs') or ())
+                            if isinstance(o, dict) and o.get('kind') == prod_port_kind and o.get('name') in dep_entry['outputs']
+                        ]
+                        exact = [o for o in dep_outs if o.get('name') == port]
+                        chosen = exact if exact else dep_outs
+                        for out_spec in chosen:
+                            replacements.append((dep_entry, out_spec['name']))
+                    if len(replacements) != 1:
+                        raise ValueError(
+                            f'Node {node_id}: input {item["name"]} from dropped optional producer {source} '
+                            f'needs exactly one active replacement producing {prod_port_kind!r}, found {len(replacements)}'
+                        )
+                    rep_dep, rep_port = replacements[0]
+                    rep_src = f'{rep_dep.get("node_contract") or rep_dep["node_id"]}.{rep_port}'
+                    inputs[item['name']] = dict(
+                        source=rep_src,
+                        rewired_from=source,
+                        node_id=rep_dep['node_id'],
+                        **rep_dep['outputs'][rep_port],
+                    )
+                    continue
+            raise ValueError(f'Node {node_id}: input {item["name"]} needs exactly one dependency implementing '
+                             f'{producer}, found {len(matches)}')
     constraints = task.get('constraints') or {}
     binding = dict(format=BINDING_FORMAT, task_id=task_id, node_id=node_id, node_contract=node.get('node_contract'),
                    final_digest=found.get('digest'), preliminary_digest=found.get('preliminary_digest'),

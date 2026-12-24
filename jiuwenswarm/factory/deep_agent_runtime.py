@@ -10,6 +10,7 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any
@@ -168,6 +169,70 @@ class FactoryReceiptCompactionRail(DeepAgentRail):
         if message is not None:
             message.content = compacted
         self.compacted_count += 1
+
+
+class FactoryDuplicateToolCallRail(DeepAgentRail):
+    """Nudge a looping model only while identical calls return the same result."""
+
+    def __init__(self, *, max_repeats: int | None = None):
+        super().__init__()
+        if max_repeats is None:
+            try:
+                max_repeats = int(os.environ.get('FACTORY_MAX_DUPLICATE_TOOL_CALLS', '3'))
+            except ValueError:
+                max_repeats = 3
+        self.max_repeats = max(int(max_repeats), 2)
+        self._seen_counts: dict[str, tuple[bytes, int]] = {}
+        self.triggered_count = 0
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._seen_counts.clear()
+
+    @staticmethod
+    def _fingerprint(inputs) -> str | None:
+        call = getattr(inputs, 'tool_call', None)
+        name = getattr(inputs, 'tool_name', None) or (
+            call.get('name') if isinstance(call, dict) else getattr(call, 'name', None)
+        )
+        args = getattr(inputs, 'tool_args', None)
+        if args is None:
+            args = (
+                call.get('arguments') if isinstance(call, dict) else getattr(call, 'arguments', None)
+            )
+        if not name:
+            return None
+        try:
+            args_key = json.dumps(args, sort_keys=True, default=str) if not isinstance(args, str) else args
+        except Exception:
+            args_key = str(args)
+        return f'{name}:{args_key}'
+
+    async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        inputs = getattr(ctx, 'inputs', None)
+        if inputs is None:
+            return
+        fp = self._fingerprint(inputs)
+        if fp is None:
+            return
+        # A status poll, read after edit or retry can return new evidence.
+        message = getattr(inputs, 'tool_msg', None)
+        result = getattr(inputs, 'tool_result', None)
+        content = getattr(message, 'content', None)
+        digest = hashlib.sha256(_json([result, content]).encode()).digest()
+        previous, repeats = self._seen_counts.get(fp, (None, 0))
+        count = repeats + 1 if digest == previous else 1
+        self._seen_counts[fp] = (digest, count)
+        if count <= self.max_repeats:
+            return
+        self.triggered_count += 1
+        notice = (
+            f'[FactoryDuplicateToolCallRail] Identical tool call repeated {count} times in this turn. '
+            'You already have this result in context. Do NOT repeat it again: proceed to edit files, '
+            'submit your patch / node_check, or commit your final response now.'
+        )
+        inputs.tool_result = notice
+        if message is not None:
+            message.content = notice
 
 
 class FactoryDecisionWrapUpRail(DeepAgentRail):
@@ -359,7 +424,8 @@ def build_factory_deep_agent(
 
     compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
-    rails: list[DeepAgentRail] = [compaction_rail, wrap_up_rail]
+    dup_rail = FactoryDuplicateToolCallRail()
+    rails: list[DeepAgentRail] = [compaction_rail, dup_rail, wrap_up_rail]
     if role in ('scheduler', 'actor'):
         from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
         from openjiuwen.harness.rails.context_engineer import ContextProcessorRail

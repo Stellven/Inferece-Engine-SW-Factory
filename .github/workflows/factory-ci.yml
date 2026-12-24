@@ -87,6 +87,7 @@ jobs:
         working-directory: jiuwenswarm/channels/web/frontend
         run: |
           npm ci
+          npm run test:cockpit-crash-safety
           npm run test:cockpit-day5
           npm run test:paired-lab
           ./node_modules/.bin/vite build

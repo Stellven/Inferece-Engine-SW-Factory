@@ -678,11 +678,33 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             'optional_gap_skipped',
             f"part={opt_gap.get('part')!r}, feature={opt_gap.get('requested_feature')!r} (skipped optional missing CC)",
         )
-    step_branches = {
-        s['id']: s['branch']
+    write_integrate_ids = [
+        s['id']
         for s in ordered_steps
-        if isinstance(s.get('branch'), str) and s['branch']
+        if s.get('kind') == 'integrate'
+        and (s.get('workspace') or WORKSPACE['integrate']) == 'write'
+    ]
+    sibling_write_integrates = {
+        sid
+        for sid in write_integrate_ids
+        if any(
+            other != sid and other not in ancestors.get(sid, ()) and sid not in ancestors.get(other, ())
+            for other in write_integrate_ids
+        )
     }
+    step_branches: dict[str, str] = {}
+    auto_branches: set[str] = set()
+    for s in ordered_steps:
+        sid = s['id']
+        raw_lane = s.get('worktree_lane')
+        raw_branch = s.get('branch')
+        if isinstance(raw_lane, str) and raw_lane.strip():
+            step_branches[sid] = raw_lane.strip()
+        elif isinstance(raw_branch, str) and raw_branch.strip():
+            step_branches[sid] = raw_branch.strip()
+        elif sid in sibling_write_integrates:
+            step_branches[sid] = sid
+            auto_branches.add(sid)
     derive('steps', 'autonomous_topology', f'{len(ordered_steps)} steps: ' + ' -> '.join(s['id'] for s in ordered_steps))
     derive(
         'intent_seam',
@@ -796,7 +818,8 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         branch_id = step_branches.get(key)
         if branch_id:
             entry['branch'] = branch_id
-            derive(key, 'worktree_branch', f'branch={branch_id} (Option B lock checkout:{branch_id})')
+            lane_origin = 'auto-assigned sibling integrate lane' if key in auto_branches else 'Option B lock'
+            derive(key, 'worktree_branch', f'branch={branch_id} ({lane_origin} checkout:{branch_id})')
         nodes.append(entry)
         derive(key, 'requirements', f'{entry.get("requirement_ids", [])}')
         return entry

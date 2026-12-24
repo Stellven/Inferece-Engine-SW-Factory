@@ -546,12 +546,44 @@ def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_
     return eligible
 
 
+def _resolve_target_profile(
+    task=None,
+    *,
+    explicit=None,
+    selection_options=None,
+    default: str | None = 'spark-gb10',
+) -> str | None:
+    try:
+        from .scheduler_contracts import task_target_profile
+        return task_target_profile(
+            task, explicit=explicit, selection_options=selection_options, default=default,
+        )
+    except ImportError:
+        for candidate in (
+            explicit,
+            selection_options.get('target_profile') if isinstance(selection_options, Mapping) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        if isinstance(task, Mapping):
+            constraints = task.get('constraints') if isinstance(task.get('constraints'), Mapping) else {}
+            c_target = constraints.get('target_profile')
+            if isinstance(c_target, str) and c_target.strip():
+                return c_target.strip()
+            raw_target = task.get('target')
+            if isinstance(raw_target, Mapping):
+                raw_target = raw_target.get('profile')
+            if isinstance(raw_target, str) and raw_target.strip():
+                return raw_target.strip()
+        return default
+
+
 def plan_exploration_batch(
     slots: Sequence[SlotSpec], *, tactics_store=None,
     measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
     max_combos: int = 16, phase: str = 'auto', kernel_profile=None, kernel_profile_path=None, profile_bindings=None,
     model_fully_resident: bool | None = None, screened_out=None,
-    screening_context=None,
+    screening_context=None, target_profile: str | None = None, task: Mapping | None = None,
 ) -> list[VariantCombo]:
     """Return stock/ablations first, then a bounded, order-stratified interaction batch.
 
@@ -583,18 +615,40 @@ def plan_exploration_batch(
         return VariantCombo(tuple((slot, changes.get(slot.name, stock[slot.name])) for slot in slots))
 
     baseline = combination({})
-    calibration = perf_predictor.latest_calibration(tactics_store)
     base_inputs = _prediction_inputs(baseline)
     if base_inputs is None:
         raise ValueError('Conflicting stock predictor inputs')
-    base_prediction = perf_predictor.predict_candidate(calibration=calibration, **base_inputs)
+    sel_target = next(
+        (
+            c.strip()
+            for c in (
+                screening_context.get('target_profile') if isinstance(screening_context, Mapping) else None,
+                (profile.get('provenance') or {}).get('target_profile') if profile else None,
+                base_inputs.get('target_profile'),
+            )
+            if isinstance(c, str) and c.strip()
+        ),
+        None,
+    )
+    resolved_target = _resolve_target_profile(
+        task,
+        explicit=target_profile,
+        selection_options={'target_profile': sel_target} if sel_target else None,
+        default='spark-gb10',
+    )
+    calibration = perf_predictor.latest_calibration(tactics_store, target_profile=resolved_target)
+    base_prediction = perf_predictor.predict_candidate(
+        calibration=calibration, **{'target_profile': resolved_target, **base_inputs},
+    )
     tactics = ledger.matrix_negative_rules(tactics_store)
 
     def admissible(combo, future_traits=None):
         inputs = _admissible_inputs(combo, tactics, future_traits)
         if inputs is None:
             return False
-        prediction = perf_predictor.predict_candidate(calibration=calibration, **inputs)
+        prediction = perf_predictor.predict_candidate(
+            calibration=calibration, **{'target_profile': resolved_target, **inputs},
+        )
         if not prediction['fits_ram']:
             return False
         speed, ttft = prediction['predicted_decode_tok_s'], prediction['predicted_ttft_s']

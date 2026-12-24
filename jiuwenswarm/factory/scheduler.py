@@ -134,25 +134,12 @@ def _fixed_axes_from_contract(task_input) -> dict[str, int] | None:
 
 
 def _infer_auto_deliveries(constraints, *, task_input=None, deliveries=None) -> int:
-    if type(deliveries) is int and 1 <= deliveries <= 4096:
-        return deliveries
-    from . import requirements as req
+    from .scheduler_contracts import delivery_budget
 
-    if isinstance(constraints, Mapping):
-        for key in ('attempt_budget', 'deliveries_per_run', 'deliveries'):
-            val = constraints.get(key)
-            if type(val) is int and 1 <= val <= 4096:
-                return val
-        val = req.effective_attempt_budget(constraints.get('delivery'))
-        if type(val) is int and 1 <= val <= 4096:
-            return val
+    task = {'constraints': constraints} if isinstance(constraints, Mapping) else {}
     if isinstance(task_input, Mapping):
-        dinfo = req.delivery_info(task_input)
-        if dinfo.get('declared'):
-            val = req.effective_attempt_budget(dinfo)
-            if type(val) is int and 1 <= val <= 4096:
-                return val
-    return 16
+        task['input'] = task_input
+    return delivery_budget(task, deliveries_budget=deliveries, default=16)
 
 
 def matrix_wave_options(
@@ -212,12 +199,14 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     pack manifest digest and target profile of the next wave explicitly.
     """
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
+    from .scheduler_contracts import delivery_budget_optional, task_target_profile
 
     if matrix_prediction is not None:
         ranking_mode = 'post_cartesian'
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
-    wave = matrix_wave_options(constraints, deliveries=max_combos)
+    task_input = task.get('input') if isinstance(task, Mapping) else None
+    wave = matrix_wave_options(constraints, deliveries=max_combos, task_input=task_input)
     if (
         dimension_shape is None
         and isinstance(constraints, Mapping)
@@ -228,18 +217,12 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     ):
         wave['dimension_shape'] = 'auto'
         if max_combos is None:
-            from . import requirements as req
-
-            val = constraints.get('attempt_budget')
-            if not (type(val) is int and 1 <= val <= 4096):
-                val = req.effective_attempt_budget(constraints.get('delivery'))
-            if type(val) is int and 1 <= val <= 4096:
-                max_combos = val
+            max_combos = delivery_budget_optional(task)
     if model_fully_resident is None and isinstance(constraints, Mapping):
         model_fully_resident = constraints.get('model_fully_resident')
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
-    resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
+    resolved_target = task_target_profile(task, explicit=target_profile)
     bindings = None
     if kernel_profile is not None or kernel_profile_path is not None:
         from .profile_measurements import load_profile, read_path

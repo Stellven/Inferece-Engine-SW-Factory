@@ -166,7 +166,7 @@ def test_textual_conflict_removes_partial_worktree_and_hook_can_resolve(source, 
     def resolve(worktree, patch):
         assert patch == overlap
         assert (worktree / 'a.cpp').read_text() == 'int a = 1;\n'
-        (worktree / 'a.cpp').write_text('int a = 3;\n')
+        (worktree / 'a.cpp').write_text('int a = 3;\n', newline='\n')
         git(worktree, 'commit', '-qam', 'Integrate both effects')
 
     resolved = compose_variant_tree(repo, base, combo([replace(a, merge_hook=resolve), b], ['fast', 'fast']),
@@ -195,7 +195,7 @@ def effect(gain=10, **overrides):
 
 def test_analytical_screen_uses_predictor_and_ledger(store):
     a = slot('a', None,
-             SlotOption('graph-off', prediction_inputs={'cuda_graph': False}),
+             SlotOption('graph-off', prediction_inputs={'launch_ms_delta': 2.0}),
              SlotOption('ram-cliff', prediction_inputs={'pack': {'size_gb': 167}}),
              SlotOption('known-bad'),
              SlotOption('spec', prediction_inputs={'speculative_k': 4, 'speculative_al': 2.6}))

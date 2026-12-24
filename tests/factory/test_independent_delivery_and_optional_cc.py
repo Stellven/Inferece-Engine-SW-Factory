@@ -269,12 +269,13 @@ def test_two_independent_branches_same_cc_deliver_diff_without_build_candidate(t
     assert exec_model['exclusive']['deliver_variant_a'] == []
     assert exec_model['exclusive']['deliver_variant_b'] == []
 
-    # Option B default: omitting branch falls back to conservative shared 'checkout' lock
+    # Sibling write integrate lanes without explicit branch auto-assign deterministic per-lane checkout scopes;
+    # worktrees=False still folds checkout:* back to bare 'checkout' fail-closed.
     ir_default = _two_branch_same_cc_ir(with_branches=False)
     doc_default, _, _ = plan_compile.compile_plan(ir_default, sel, task_input, catalog=cat)
     default_model = tla_check.execution_model(doc_default)
-    assert default_model['exclusive']['integrate_variant_a'] == ['checkout']
-    assert default_model['exclusive']['integrate_variant_b'] == ['checkout']
+    assert default_model['exclusive']['integrate_variant_a'] == ['checkout:integrate_variant_a']
+    assert default_model['exclusive']['integrate_variant_b'] == ['checkout:integrate_variant_b']
 
     # Real 2-pass TLC on standalone Graph.tla (with Option B branch locks) + zero-JVM roundtrip
     tla_text = tla_graph.render_graph_tla(doc, task_input, plan)

@@ -124,8 +124,10 @@ def _logical_contract_ref(task) -> str:
 def graph_nodes(task, plan, node_contracts):
     """Task graph nodes (for the seed patch) from a checked plan."""
     from .node_contract import check_spec
+    from . import taskgraph as _taskgraph
     contracts = {n['node_id']: n for n in node_contracts['nodes']}
     logical_cid = _logical_contract_ref(task)
+    supports_worktree_lane = 'worktree_lane' in _taskgraph.NODE_FIELDS
     nodes = []
     for item in plan['nodes']:
         name = item.get('node_contract', item['node_id'])
@@ -137,6 +139,13 @@ def graph_nodes(task, plan, node_contracts):
                     reason=f'Planned by {plan.get("planner", "an unnamed planner")} from node contract {name}.')
         if contract['kind'] == 'build':
             node['resources'] = {'class': 'build'}
+        if supports_worktree_lane:
+            lane = contract.get('worktree_lane')
+            if not isinstance(lane, str) or not lane.strip():
+                raw_branch = contract.get('branch')
+                lane = raw_branch if isinstance(raw_branch, str) and raw_branch.strip() else None
+            if lane:
+                node['worktree_lane'] = lane.strip()
         nodes.append(node)
     return nodes
 

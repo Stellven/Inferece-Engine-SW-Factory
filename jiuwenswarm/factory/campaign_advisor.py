@@ -147,6 +147,38 @@ def analyze_past_runs(store=None, *, staged_packs=None):
     )
 
 
+def _resolve_target_profile(
+    task=None,
+    *,
+    explicit=None,
+    selection_options=None,
+    default: str | None = 'spark-gb10',
+) -> str | None:
+    try:
+        from .scheduler_contracts import task_target_profile
+        return task_target_profile(
+            task, explicit=explicit, selection_options=selection_options, default=default,
+        )
+    except ImportError:
+        for candidate in (
+            explicit,
+            selection_options.get('target_profile') if isinstance(selection_options, dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        if isinstance(task, dict):
+            constraints = task.get('constraints') if isinstance(task.get('constraints'), dict) else {}
+            c_target = constraints.get('target_profile')
+            if isinstance(c_target, str) and c_target.strip():
+                return c_target.strip()
+            raw_target = task.get('target')
+            if isinstance(raw_target, dict):
+                raw_target = raw_target.get('profile')
+            if isinstance(raw_target, str) and raw_target.strip():
+                return raw_target.strip()
+        return default
+
+
 def recommend_four_variant_campaign(
     intent: str,
     store=None,
@@ -154,6 +186,8 @@ def recommend_four_variant_campaign(
     staged_packs=None,
     task_id: str = 'mimo-4var-gpu-spec-campaign',
     source: dict | None = None,
+    target_profile: str | None = None,
+    task: dict | None = None,
 ):
     """Turn a simple user intent + past-run history into a 4-variant parallel Factory campaign.
 
@@ -235,14 +269,28 @@ def recommend_four_variant_campaign(
     ]
 
     from .perf_predictor import latest_calibration, predict_candidate
-    cal = latest_calibration(store)
+    source_target = None
+    if isinstance(source, dict):
+        raw_st = source.get('target_profile') or source.get('target')
+        if isinstance(raw_st, dict):
+            raw_st = raw_st.get('profile')
+        if isinstance(raw_st, str) and raw_st.strip():
+            source_target = raw_st.strip()
+    resolved_target = _resolve_target_profile(
+        task,
+        explicit=target_profile,
+        selection_options={'target_profile': source_target} if source_target else None,
+        default='spark-gb10',
+    )
+    cal = latest_calibration(store, target_profile=resolved_target)
     for v in variants:
         spec_k = 4 if 'spec' in v['key'] else 1
         spec_al = 2.6 if 'spec' in v['key'] else 1.0
         v['prediction'] = predict_candidate(
             v['pack'],
+            target_profile=resolved_target,
             full_gpu=True,
-            cuda_graph=True,
+            cuda_graph=('graph' in v['key']),
             speculative_k=spec_k,
             speculative_al=spec_al,
             calibration=cal,
@@ -310,6 +358,7 @@ def preflight_four_variant_campaign(
     source_checkout: Path | None = None,
     base_commit: str | None = None,
     history_store=None,
+    target_profile: str | None = None,
 ):
     """Run a zero-LLM, zero-real-Lab end-to-end preflight of the 4-variant campaign.
 
@@ -349,7 +398,9 @@ def preflight_four_variant_campaign(
         subpath = 'llama-preflight'
 
     source_cfg = dict(pre_integration_commit=resolved_base, **({'subpath': subpath} if subpath else {'checkout': str(checkout)}))
-    campaign = recommend_four_variant_campaign(intent, store=history_store, source=source_cfg)
+    campaign = recommend_four_variant_campaign(
+        intent, store=history_store, source=source_cfg, target_profile=target_profile,
+    )
     task_id = campaign['task_spec']['task_id']
     local_mb = Mailbox(home / 'preflight-mailbox')
 

@@ -1572,10 +1572,11 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
             max_parallel=max_parallel,
             exclusive=exclusive,
         )
-        # Multi-candidate waves declare disjoint checkout:* scopes so each candidate
-        # builds against the clean pinned seed instead of mutating one shared repo.
-        if max_parallel > 1 and (len(checkout_scopes) > 1 or dinfo['max_deliveries'] > 1):
-            parallel_cfg['max_nodes'] = min(max_parallel, max(len(checkout_scopes), dinfo['max_deliveries']))
+        effective_deliveries = dinfo.get('attempt_budget') or dinfo['max_deliveries']
+        # Multi-candidate waves and parallel write lanes declare disjoint checkout:* scopes
+        # so each lane builds against the clean pinned seed instead of mutating one shared repo.
+        if max_parallel > 1 and (len(checkout_scopes) > 1 or effective_deliveries > 1):
+            parallel_cfg['max_nodes'] = min(max_parallel, max(len(checkout_scopes), effective_deliveries))
             parallel_cfg['worktrees'] = True
         constraints['parallel'] = parallel_cfg
     return dict(

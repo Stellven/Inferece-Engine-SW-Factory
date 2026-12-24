@@ -75,9 +75,16 @@ async def _run(request):
             from .parallel_run import ACTOR_INSTRUCTIONS
             message = json.loads(query)
             workspace = Path(cwd) if cwd is not None else home / 'agent-workspace'
-            message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
-                           resources=task.get('resources', {}), workspace=str(workspace.resolve()),
-                           instructions=ACTOR_INSTRUCTIONS)
+            message['workspace'] = str(workspace.resolve())
+            # parallel_run.node_message owns first-turn framing (including custody_delivery
+            # instructions) and intentionally omits static fields on follow-up turns. Never
+            # overwrite caller-supplied fields or re-inject static bloat on turn > 1.
+            from_node_message = 'scope' in message and 'closure' in message
+            if not from_node_message or request.get('turn') == 1:
+                message.setdefault('objective', task['objective'])
+                message.setdefault('operator_labels', task.get('operator_labels', {}))
+                message.setdefault('resources', task.get('resources', {}))
+                message.setdefault('instructions', ACTOR_INSTRUCTIONS)
             query = json.dumps(message, ensure_ascii=False)
         return await controller._turn(request['task_id'], query, request['turn'], request['session_id'],
                                       node_id=node, mcp_path=mcp)

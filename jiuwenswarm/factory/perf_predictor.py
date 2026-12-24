@@ -78,7 +78,7 @@ def predict_candidate(
     target_profile: str = 'spark-gb10',
     active_params_b: float | None = None,
     full_gpu: bool = True,
-    cuda_graph: bool = True,
+    cuda_graph: bool = False,
     speculative_k: int = 1,
     speculative_al: float = 1.0,
     prompt_tokens: int = 16,
@@ -100,10 +100,15 @@ def predict_candidate(
     prefill_base = float(spec['prefill_tok_s'])
 
     default_active = 15.0 if prof == 'spark-gb10' else 1.0
+    pack_active_raw = pack.get('active_params_b')
+    has_pack_active = pack_active_raw is not None and not isinstance(pack_active_raw, bool)
+    pack_aw_raw = pack.get('active_weight_gb_per_token')
+    has_pack_aw = bool(pack_aw_raw) and not isinstance(pack_aw_raw, bool)
+    active_params_from_metadata = bool(active_params_b is not None or has_pack_active or has_pack_aw)
     active_b = float(
         active_params_b
         if active_params_b is not None
-        else pack.get('active_params_b', default_active)
+        else (pack_active_raw if has_pack_active else default_active)
     )
     size_gb = float(pack.get('size_gb') or (94.04 if prof == 'spark-gb10' else 3.94))
     quant_family = str(pack.get('quant_family') or pack.get('quant') or ('IQ2_XS' if prof == 'spark-gb10' else 'Q4_K_M'))
@@ -113,11 +118,17 @@ def predict_candidate(
     effective_full_gpu = bool(full_gpu and fits_ram and spec['gpu_count'] > 0)
 
     # Active bytes read per decode step (GB)
-    if pack.get('active_weight_gb_per_token'):
-        aw = pack['active_weight_gb_per_token']
+    if has_pack_aw:
+        aw = pack_aw_raw
         active_bytes_gb = float(sum(aw) / len(aw)) if isinstance(aw, (list, tuple)) else float(aw)
     else:
         active_bytes_gb = (active_b * bpw) / 8.0
+
+    raw_samples = cal.get('samples', 0)
+    cal_samples = int(raw_samples) if isinstance(raw_samples, (int, float)) and not isinstance(raw_samples, bool) else 0
+    calibrated = cal_samples > 0
+    diagnostic_only = not calibrated
+    source = 'roofline_calibrated' if calibrated else 'uncalibrated_fallback'
 
     bw_mult = max(0.2, min(float(bw_eff_multiplier), 1.5))
     if effective_full_gpu:
@@ -147,11 +158,17 @@ def predict_candidate(
         pack_id=pack.get('id'),
         fits_ram=fits_ram,
         effective_full_gpu=effective_full_gpu,
+        cuda_graph=bool(cuda_graph),
         predicted_decode_tok_s=decode_tok_s,
         predicted_ttft_s=ttft_s,
         predicted_step_ms=round(step_ms, 2),
         predicted_vram_mib=round((size_gb + kv_reserve * 0.65) * 1024.0, 1),
         bw_ceiling_tok_s=round(peak_bw / max(active_bytes_gb, 0.1), 2),
+        calibrated=calibrated,
+        diagnostic_only=diagnostic_only,
+        source=source,
+        calibration_samples=cal_samples,
+        active_params_from_metadata=active_params_from_metadata,
         rationale=rationale,
     )
 

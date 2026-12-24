@@ -23,8 +23,21 @@ def test_target_aware_perf_predictor_uses_bluezone_not_spark_constants():
     assert bz["target_profile"] == "bluezone-sm89"
     assert sp["target_profile"] == "spark-gb10"
     assert bz["fits_ram"] is True
-    # 736 GB/s Bluezone must predict significantly higher throughput than 273 GB/s Spark
-    assert bz["predicted_decode_tok_s"] > sp["predicted_decode_tok_s"] * 2.0
+    # 736 GB/s Bluezone predicts significantly higher throughput than 273 GB/s Spark
+    # (default cuda_graph=False includes 1.6 ms vs 2.4 ms launch overhead -> ~1.87x;
+    # explicit cuda_graph=True is bandwidth-dominated -> >2.0x).
+    assert bz["predicted_decode_tok_s"] > sp["predicted_decode_tok_s"] * 1.5
+    bz_graph = perf_predictor.predict_candidate(
+        {"id": "q2k", "quant_family": "Q2_K", "size_gb": 2.41, "active_params_b": 1.0},
+        target_profile="bluezone-sm89",
+        cuda_graph=True,
+    )
+    sp_graph = perf_predictor.predict_candidate(
+        {"id": "q2k", "quant_family": "Q2_K", "size_gb": 2.41, "active_params_b": 1.0},
+        target_profile="spark-gb10",
+        cuda_graph=True,
+    )
+    assert bz_graph["predicted_decode_tok_s"] > sp_graph["predicted_decode_tok_s"] * 2.0
     # Compute kernel delta changes score cleanly
     bz_fused = perf_predictor.predict_candidate(
         {"id": "q2k", "quant_family": "Q2_K", "size_gb": 2.41, "active_params_b": 1.0},

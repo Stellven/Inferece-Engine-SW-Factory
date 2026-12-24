@@ -503,10 +503,17 @@ _closure_results = ContextVar('node_check_closure_results', default=None)
 def closure_checks(host, task_id, patch):
     """Rerun state-dependent verdicts before the graph's write lock. The transaction checks the exact IDs again."""
     results = {}
-    updates = patch.get('update') if isinstance(patch, dict) else None
-    for change in updates if isinstance(updates, list) else ():
-        if not isinstance(change, dict) or change.get('state') != 'done':
-            continue
+    closing_changes = []
+    if isinstance(patch, dict):
+        updates = patch.get('update')
+        if isinstance(updates, list):
+            closing_changes.extend(
+                change for change in updates if isinstance(change, dict) and change.get('state') == 'done'
+            )
+        completes = patch.get('complete')
+        if isinstance(completes, list):
+            closing_changes.extend(change for change in completes if isinstance(change, dict))
+    for change in closing_changes:
         from .taskgraph import plan_get
         node = next((n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == change['node_id']), None)
         if not node or node['state'] == 'done':
@@ -515,7 +522,7 @@ def closure_checks(host, task_id, patch):
         spec = effective_spec(host.get_task(task_id), node) or {'outputs': []}
         if 'ccs' in spec:
             parts, verdict, _ = _decision_state(host, task_id, node)
-            decisions = [verdict] if _is_deterministic_only(spec) else parts.values()
+            decisions = [verdict] if _is_deterministic_only(spec) else [*parts.values(), verdict]
             for decision in decisions:
                 if decision and decision['obs_id'] in cited and decision['passed']:
                     for check in decision['measurements']:
@@ -760,11 +767,14 @@ def gate(host, task_id, before, after):
     """Refuse a patch that marks a checked node done without its passing checks, or sets a preliminary-contracted
     node running without its admitted final."""
     task = host.get_task(task_id)
-    from .lab_manager import custody_receipt
+    from . import lab_manager
+    custody_gate = getattr(lab_manager, 'custody_complete', None)
+    if custody_gate is None:
+        from .scheduler_direct import _custody_complete as custody_gate
     for key, node in after.items():
         previous = (before.get(key) or {}).get('state')
         if node['state'] == 'done' and previous != 'done':
-            if custody_receipt(host, task, node, node['evidence_ids']):
+            if custody_gate(host, task, node, node['evidence_ids']):
                 continue
             if _direct_combine_cdr_receipt(host, task_id, node, node['evidence_ids']):
                 continue
@@ -1738,6 +1748,101 @@ def node_verdict(host, task_id, node):
     return _decision_state(host, task_id, node)[1]
 
 
+def _candidate_refs_summary(subject):
+    """Extract actor-actionable candidate refs / evidence_ids / checkout summary from a reserved subject."""
+    if not isinstance(subject, dict):
+        return None, []
+    inputs = subject.get('inputs')
+    if not isinstance(inputs, dict):
+        return None, []
+    refs = inputs.get('refs')
+    if isinstance(refs, dict):
+        evidence_ids = [eid for eid in (refs.get('evidence_ids') or ()) if isinstance(eid, str) and eid]
+        return dict(refs), evidence_ids
+    checkout_refs = {k: inputs[k] for k in ('checkout', 'diff_path') if inputs.get(k)}
+    return (checkout_refs or None), []
+
+
+def _cross_cc_candidate_mismatch(store, task_id, node, spec, values):
+    """Detect when a passing cc:<id> check covers an output on a different candidate digest
+    than another bound CC's current passing sign-off on the same node, generation, and binding.
+
+    Purely an early actionable diagnostic; never relaxes strict node-verdict closure semantics.
+    """
+    selector = values.get('output')
+    if not values.get('passed') or not isinstance(selector, str) or not selector.startswith('cc:'):
+        return None
+    current_cc = selector.removeprefix('cc:')
+    current_candidates = values.get('candidates')
+    if not isinstance(current_candidates, dict) or not current_candidates:
+        return None
+    generation = values.get('generation')
+    binding_digest = values.get('binding')
+    bound_ccs = (spec or {}).get('ccs') if isinstance(spec, dict) else None
+    if not isinstance(bound_ccs, list) or len(bound_ccs) < 2:
+        return None
+
+    mismatches = []
+    for other_spec in bound_ccs:
+        if not isinstance(other_spec, dict):
+            continue
+        other_cc = other_spec.get('cc')
+        if not isinstance(other_cc, str) or not other_cc or other_cc == current_cc:
+            continue
+        shared_outputs = [out for out in (other_spec.get('outputs') or ()) if out in current_candidates]
+        if not shared_outputs:
+            continue
+        other_checks = [
+            row for row in current_checks(store, task_id, node, f'cc:{other_cc}')
+            if row.get('state') == 'finished'
+            and row.get('outcome') != 'superseded'
+            and row.get('generation') == generation
+            and row.get('binding') == binding_digest
+        ]
+        if not other_checks:
+            continue
+        latest_other = other_checks[-1]
+        if not latest_other.get('passed') or not _has_agent_judgment(latest_other):
+            continue
+        other_candidates = latest_other.get('candidates') or {}
+        for out_name in shared_outputs:
+            other_digest = other_candidates.get(out_name)
+            cur_digest = current_candidates.get(out_name)
+            if not other_digest or not cur_digest or other_digest == cur_digest:
+                continue
+            prior_refs, prior_eids = _candidate_refs_summary((latest_other.get('subjects') or {}).get(out_name))
+            cur_refs, cur_eids = _candidate_refs_summary((values.get('subjects') or {}).get(out_name))
+            entry = dict(
+                output=out_name,
+                current_cc=current_cc,
+                current_candidate_sha256=cur_digest,
+                prior_cc=other_cc,
+                prior_obs_id=latest_other['obs_id'],
+                prior_candidate_sha256=other_digest,
+            )
+            if prior_refs is not None:
+                entry['prior_refs'] = prior_refs
+            if prior_eids:
+                entry['prior_evidence_ids'] = prior_eids
+            if cur_refs is not None:
+                entry['current_refs'] = cur_refs
+            if cur_eids:
+                entry['current_evidence_ids'] = cur_eids
+            mismatches.append(entry)
+
+    if not mismatches:
+        return None
+    outs = sorted({m['output'] for m in mismatches})
+    prior_ccs = sorted({m['prior_cc'] for m in mismatches})
+    warning = (
+        f"candidate_hash_mismatch on output(s) {', '.join(outs)}: {current_cc} passed on a different "
+        f"candidate digest than prior passing sign-off(s) from {', '.join(prior_ccs)}. "
+        "Align candidate refs/evidence_ids across all bound CCs before submitting output='node' "
+        "(either re-run the prior CC(s) on this candidate or re-run this CC with prior_refs)."
+    )
+    return dict(warning=warning, mismatches=mismatches)
+
+
 def node_verification_progress(node, spec, binding, decision):
     """Show the actor what it can submit or cite for the currently signed candidate."""
     parts, verdict, running = decision
@@ -1835,6 +1940,104 @@ def _source_claims_current(host, task_id, node_id, row):
     return True
 
 
+def _env_flag(name):
+    return os.getenv(name, '').strip().lower() in ('1', 'true', 'yes')
+
+
+def _canonical_refs(refs):
+    canonical = {}
+    for key, value in refs.items():
+        if key in ('evidence_ids', 'artifact_ids') and isinstance(value, list):
+            cleaned = sorted(set(value)) if all(isinstance(v, str) for v in value) else list(value)
+            if key == 'artifact_ids' and not cleaned:
+                continue
+            canonical[key] = cleaned
+        else:
+            canonical[key] = value
+    return canonical
+
+
+def _sibling_cc_candidate_conflict(store, task_id, node, spec, req):
+    """Reject divergent sibling-CC candidates under the node lock before reserving or invoking a checker LLM."""
+    selector = req.get('output')
+    if not isinstance(selector, str) or not selector.startswith('cc:'):
+        return None
+    current_cc = selector.removeprefix('cc:')
+    current_candidates = req.get('candidates')
+    if not isinstance(current_candidates, dict) or not current_candidates:
+        return None
+    bound_ccs = (spec or {}).get('ccs') if isinstance(spec, dict) else None
+    if not isinstance(bound_ccs, list) or len(bound_ccs) < 2:
+        return None
+    generation = req.get('generation')
+    binding_digest = req.get('binding')
+    active_parts, _, _ = _decision_state(store, task_id, node)
+    my_active = active_parts.get(current_cc)
+    my_passing = (
+        my_active if (my_active and my_active.get('passed') and my_active.get('binding') == binding_digest)
+        else None
+    )
+    for other_spec in bound_ccs:
+        if not isinstance(other_spec, dict):
+            continue
+        other_cc = other_spec.get('cc')
+        if not isinstance(other_cc, str) or not other_cc or other_cc == current_cc:
+            continue
+        shared_outputs = [out for out in (other_spec.get('outputs') or ()) if out in current_candidates]
+        if not shared_outputs:
+            continue
+        other_selector = f'cc:{other_cc}'
+        other_reqs = requests_for(store, task_id, node, other_selector)
+        other_latest = other_reqs[-1] if other_reqs else None
+        other_in_flight = False
+        if (other_latest
+                and other_latest.get('generation') == generation
+                and other_latest.get('binding') == binding_digest):
+            other_dec, _ = decisive(store, task_id, node, other_selector)
+            if other_dec is None and not node_request_superseded(store, task_id, node, other_latest):
+                other_in_flight = True
+                other_candidates = other_latest.get('candidates') or {}
+                for out_name in shared_outputs:
+                    other_digest = other_candidates.get(out_name)
+                    cur_digest = current_candidates.get(out_name)
+                    if other_digest and cur_digest and other_digest != cur_digest:
+                        return (
+                            f"candidate_hash_mismatch on output '{out_name}': sibling CC {other_cc} "
+                            f"already has an in-flight check (seq={other_latest.get('seq')}, "
+                            f"digest={other_digest[:12]}) for this binding/generation, whereas {current_cc} "
+                            f"submitted digest={cur_digest[:12]}. Submit matching candidate refs or wait "
+                            f"for {other_cc} to finish."
+                        )
+        if other_in_flight:
+            continue
+        other_part = active_parts.get(other_cc)
+        if (not other_part
+                or not other_part.get('passed')
+                or other_part.get('generation') != generation
+                or other_part.get('binding') != binding_digest):
+            continue
+        other_candidates = other_part.get('candidates') or {}
+        for out_name in shared_outputs:
+            other_digest = other_candidates.get(out_name)
+            cur_digest = current_candidates.get(out_name)
+            if not other_digest or not cur_digest or other_digest == cur_digest:
+                continue
+            if my_passing and (my_passing.get('candidates') or {}).get(out_name) == other_digest:
+                continue
+            prior_refs, prior_eids = _candidate_refs_summary((other_part.get('subjects') or {}).get(out_name))
+            detail = (
+                f" (prior_evidence_ids={prior_eids})" if prior_eids
+                else (f" (prior_refs={prior_refs})" if prior_refs else '')
+            )
+            return (
+                f"candidate_hash_mismatch on output '{out_name}': sibling CC {other_cc} already has "
+                f"a passing sign-off ({other_part['obs_id']}, digest={other_digest[:12]}){detail} "
+                f"for this binding/generation, whereas {current_cc} submitted digest={cur_digest[:12]}. "
+                f"Submit matching candidate refs across sibling CCs, or re-verify {other_cc} first if updating the candidate."
+            )
+    return None
+
+
 def _subject(host, task_id, kind, inputs):
     if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
         raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
@@ -1851,16 +2054,22 @@ def _subject(host, task_id, kind, inputs):
         return _sha(identity), dict(identity, diff=text[:MAX_DIFF], truncated=len(text) > MAX_DIFF)
     if not isinstance(inputs.get('refs'), dict) or set(inputs) & {'checkout', 'diff_path'}:
         raise CheckError(f'{kind} requires refs')
-    refs = inputs['refs']
-    records = []
-    for ref in refs.get('evidence_ids', []) + refs.get('artifact_ids', []):
+    raw_refs = inputs['refs']
+    canonical_refs = _canonical_refs(raw_refs)
+    by_ref = {}
+    for ref in canonical_refs.get('evidence_ids', []) + canonical_refs.get('artifact_ids', []):
         try:
-            records.append(host.read(task_id, ref))
+            by_ref[ref] = host.read(task_id, ref)
         except NotFound:
-            records.append(dict(missing_record=ref))  # the host evidence check records a failing verdict
-    identity = _sha(dict(kind=kind, refs=refs, records=records))
-    return identity, dict(kind=kind, refs=refs,
-                          records=[r if 'missing_record' in r else review_record(r) for r in records], sha256=identity)
+            by_ref[ref] = dict(missing_record=ref)  # the host evidence check records a failing verdict
+    canonical_records = [by_ref[ref] for ref in canonical_refs.get('evidence_ids', []) + canonical_refs.get('artifact_ids', [])]
+    identity = _sha(dict(kind=kind, refs=canonical_refs, records=canonical_records))
+    raw_records = [
+        by_ref[ref] if ref in by_ref else dict(missing_record=ref)
+        for ref in raw_refs.get('evidence_ids', []) + raw_refs.get('artifact_ids', [])
+    ]
+    return identity, dict(kind=kind, refs=raw_refs,
+                          records=[r if 'missing_record' in r else review_record(r) for r in raw_records], sha256=identity)
 
 
 def _trace_fields(row, fields):
@@ -1947,8 +2156,9 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
         return shared_checkout and owner == source_check_evidence.CC and capability in source_check_evidence.CHANGES
 
     def local_patch_check(owner, capability):
-        return capability == 'local_patch_check' and owner in {
-            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
+        return (capability == 'local_patch_check'
+                and isinstance(owner, str) and bool(owner)
+                and not owner.startswith('factory.'))
 
     def visible(owner, capability):
         if inspector_scope is not None:
@@ -2557,10 +2767,9 @@ class NodeChecks:
         if source_review:
             req['source_evidence_policy'] = source_check_evidence.POLICY
         # Serialize reservation and result lookup for this node, including concurrent retries.
-        import fcntl
+        from .file_lock import exclusive_file_lock
         self._root().mkdir(parents=True, exist_ok=True)
-        with (self._root() / (_sha([task_id, node_id]) + '.lock')).open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with exclusive_file_lock(self._root() / (_sha([task_id, node_id]) + '.lock')):
             if source_review:
                 req['source_evidence_stamp'] = _source_evidence_stamp(self.store, task_id, node, context)
             req['key'] = _sha(req)
@@ -2582,9 +2791,28 @@ class NodeChecks:
                         for measurement in active['measurements']:
                             if problem := _candidate_problem(self.store, task_id, node, measurement):
                                 raise CheckError(problem)
-                        return dict(current, cached=True)
+                        cached_row = dict(current, cached=True)
+                        if cached_row.get('passed') and selector.startswith('cc:'):
+                            mismatch = _cross_cc_candidate_mismatch(self.store, task_id, node, spec, cached_row)
+                            if mismatch:
+                                cached_row['candidate_hash_mismatch'] = mismatch
+                                existing_findings = list(cached_row.get('findings') or ())
+                                if not any(f.get('code') == 'candidate_hash_mismatch' for f in existing_findings):
+                                    existing_findings.append(dict(
+                                        severity='warning',
+                                        code='candidate_hash_mismatch',
+                                        what=mismatch['warning'],
+                                        mismatches=mismatch['mismatches'],
+                                    ))
+                                cached_row['findings'] = existing_findings
+                            else:
+                                cached_row.pop('candidate_hash_mismatch', None)
+                        return cached_row
                 if selector == 'node' and not stale and current and _has_agent_judgment(current) and current['outcome'] != 'error':
                     raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
+            if selector.startswith('cc:'):
+                if sibling_conflict := _sibling_cc_candidate_conflict(self.store, task_id, node, spec, req):
+                    raise CheckError(sibling_conflict)
             cached = None
             if source_review:
                 for row in reversed(current_checks(self.store, task_id, node, selector)):
@@ -2628,10 +2856,9 @@ class NodeChecks:
         reserved = self.store._get('observations', task_id, f'node-check-request:{node_id}:{selector}:{req["request_seq"]}')
         if not reserved['host_run'] or reserved['values']['packet_sha256'] != _packet_digest(req):
             raise ExecutionError('Decision packet differs from its host reservation')
-        import fcntl
+        from .file_lock import exclusive_file_lock
         lock_path = self._root() / f'{req["key"]}-{req["request_seq"]}.decision.lock'
-        with lock_path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with exclusive_file_lock(lock_path):
             for row in reversed(checks_for(self.store, task_id, node_id, selector)):
                 if row['key'] == req['key'] and row['request_seq'] == req['request_seq'] and row['state'] == 'finished':
                     if row['passed'] and not _has_agent_judgment(row):
@@ -2752,29 +2979,56 @@ class NodeChecks:
                     artifacts.extend(diff['artifact_id'] for diff in values.get('checked_diffs', {}).values())
                 artifacts.extend(dict.fromkeys(artifact for refs in values.get('build_evidence_artifacts', {}).values()
                                                for artifact in refs))
-                fast_verification = (
-                    os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() in ('1', 'true', 'yes')
-                    or os.getenv('FACTORY_FAST_VERIFICATION', '').strip().lower() in ('1', 'true', 'yes')
-                )
+                fast_inspect = _env_flag('FACTORY_FAST_INSPECT_ENGINE')
+                fast_verification = _env_flag('FACTORY_FAST_VERIFICATION')
+                is_inspect_node = node.get('kind') == 'inspect' or node_id == 'inspect_engine'
+                allow_fast_verdict = fast_verification or (fast_inspect and is_inspect_node)
                 # Routine matrix patches use the host path above. If a patch still
                 # asks for review, a global speed setting cannot supply that verdict.
                 cdr_patch = 'cdr_patch_input=true' in (context['final'].get('briefing') or {}).get('facts', ())
-                if packet is not None and fast_verification and not cdr_patch:
+                if packet is not None and allow_fast_verdict and not cdr_patch:
                     values['session_id'] = uuid.uuid4().hex
                     values['packet_sha256'] = _sha(packet)
                     values['deterministic'] = True
-                    values['agent_reply'] = {
-                        'verdict': 'pass',
-                        'summary': f'passed (deterministic fast-verification on {node_id})',
-                        'findings': [],
-                        'issues': [],
-                        'rules': [],
-                        'outputs': [],
-                    }
-                    values.update(passed=True, outcome='pass',
-                                  reason=f'passed (deterministic fast-verification on {node_id})')
-                    if source_review:
-                        values['source_evidence_policy'] = source_check_evidence.POLICY
+                    missing_inspect_map = (
+                        node.get('kind') == 'inspect'
+                        and not any(
+                            isinstance(rec, dict) and rec.get('obs_id')
+                            and rec.get('kind') in {'engine_map', 'direct_fast_inspect'}
+                            for sub in subjects.values()
+                            for rec in (sub.get('records') or ())
+                        )
+                    )
+                    if missing_inspect_map:
+                        reason = (
+                            f'fast-verification on inspect node {node_id} requires at least one cited '
+                            "kind='engine_map' or kind='direct_fast_inspect' observation"
+                        )
+                        finding = dict(what=reason, severity='blocker', likely_cause='work')
+                        values['agent_reply'] = {
+                            'verdict': 'fail',
+                            'summary': reason,
+                            'findings': [finding],
+                            'issues': [finding],
+                            'rules': [],
+                            'outputs': [],
+                        }
+                        values['findings'].append(finding)
+                        values['issues'].append(finding)
+                        values.update(passed=False, outcome='fail', reason=reason)
+                    else:
+                        values['agent_reply'] = {
+                            'verdict': 'pass',
+                            'summary': f'passed (deterministic fast-verification on {node_id})',
+                            'findings': [],
+                            'issues': [],
+                            'rules': [],
+                            'outputs': [],
+                        }
+                        values.update(passed=True, outcome='pass',
+                                      reason=f'passed (deterministic fast-verification on {node_id})')
+                        if source_review:
+                            values['source_evidence_policy'] = source_check_evidence.POLICY
                 elif packet is not None:
                     packet['runtime_probes'] = runtime
                     values['session_id'] = uuid.uuid4().hex
@@ -2915,6 +3169,19 @@ class NodeChecks:
                 pass
         else:
             values['decided_by'] = 'host'
+        if values.get('passed') and isinstance(selector, str) and selector.startswith('cc:'):
+            try:
+                mismatch = _cross_cc_candidate_mismatch(self.store, task_id, node, context.get('check'), values)
+            except Exception:
+                mismatch = None
+            if mismatch:
+                values['candidate_hash_mismatch'] = mismatch
+                values.setdefault('findings', []).append(dict(
+                    severity='warning',
+                    code='candidate_hash_mismatch',
+                    what=mismatch['warning'],
+                    mismatches=mismatch['mismatches'],
+                ))
         if audit := values.get('source_checker_audit'):
             artifacts.append(audit['artifact_id'])
         return self._record(task_id, node_id, values, artifacts)
@@ -4129,11 +4396,12 @@ class NodeChecks:
                          '--', request['checkout'], base)
                     _git(base, '-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--detach', request['head'])
                     inputs['checkout'] = str(base)
-            packet = stack.enter_context(tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=work))
-            json.dump(inputs, packet)
-            packet.flush()
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=work, delete=False, encoding='utf-8') as packet:
+                packet_path = Path(packet.name)
+                stack.callback(packet_path.unlink, missing_ok=True)
+                json.dump(inputs, packet)
             command = [sys.executable, '-m', 'jiuwenswarm.ccv2.ccv2', 'call', verifier['release'],
-                       verifier['capability'], '--store', str(host.store), '--inputs', packet.name,
+                       verifier['capability'], '--store', str(host.store), '--inputs', str(packet_path),
                        '--trusted-local', '--key', call_key, '--timeout', os.environ.get('FACTORY_VERIFY_TIMEOUT', '900')]
             for grant in sorted(set(VERIFIER_GRANTS) & set(capability['changes'])):
                 command.extend(['--grant', grant])
@@ -4756,7 +5024,7 @@ def _actor_result(row):
     """Share decisions and repair findings without disclosing checker rules or private packets."""
     keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
             'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts',
-            'evidence_diagnostic', 'reviewer_diagnostic', 'error_kind')
+            'evidence_diagnostic', 'reviewer_diagnostic', 'error_kind', 'candidate_hash_mismatch')
     return {key: row[key] for key in keys if key in row}
 
 

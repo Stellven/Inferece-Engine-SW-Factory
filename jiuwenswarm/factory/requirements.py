@@ -387,17 +387,24 @@ def delivery_info(document) -> dict:
             spec = parse_dimension_spec(ec['dimension_shape'])
         except (TypeError, ValueError):
             return info
+        has_valid_bounds = (
+            uses_attempt_budget
+            or (1 <= min_d <= MAX_DELIVERIES and max_d <= MAX_DELIVERIES)
+        )
         # This only relaxes the static minimum. A smaller grid cannot invalidate a static plan.
         if spec.is_auto:
-            if (uses_attempt_budget or 1 <= min_d <= MAX_DELIVERIES) and max_d <= MAX_DELIVERIES:
+            if has_valid_bounds and max_d <= MAX_DELIVERIES:
                 info['matrix_wave'] = True
+        elif spec.total >= 2 and has_valid_bounds:
+            # #586/#593: a declared multi-cell dimension_shape (e.g. 2x1x4=8) with legacy
+            # min_deliveries > spec.total must never silently drop matrix_wave; expose capacity/cap.
+            info['matrix_wave'] = True
+            info['matrix_capacity'] = spec.total
+            if min_d > spec.total:
+                info['effective_cap'] = spec.total
+                info['matrix_capacity_shortfall'] = min_d - spec.total
         elif uses_attempt_budget or spec.total >= min_d:
             info['matrix_wave'] = True
-        elif spec.total > 1:
-            # #586/#593: a declared multi-cell dimension_shape (e.g. 2x1x4=8) with legacy
-            # min_deliveries > spec.total must never silently drop matrix_wave; expose explicit cap.
-            info['matrix_wave'] = True
-            info['effective_cap'] = spec.total
     return info
 
 

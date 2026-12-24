@@ -54,11 +54,90 @@ _PRIORITY_FIELDS = (
     '_compacted', '_original_bytes', '_receipt_ref', 'workbench',
     'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
     'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
+    'workspace', 'checkout', 'instructions', 'objective', 'callable_tools',
     'request_id', 'package_id', 'attempt_id', 'call', 'key', 'release', 'capability',
-    'result', 'error', 'reason', 'objective', 'preliminary', 'draft_final', 'outputs', 'brief',
+    'error', 'reason', 'result', 'preliminary', 'draft_final', 'outputs', 'brief',
     'assessment', 'findings', 'failures', 'problems', 'summary', 'missing', 'inputs',
     'actor_kits', 'eligible_ccs', 'criteria', 'node',
 )
+
+
+def _agy_delta_sessions_enabled() -> bool:
+    return os.environ.get('FACTORY_AGY_DELTA_SESSIONS', '').strip().lower() in ('1', 'true', 'yes')
+
+
+def _is_agy_route(model_name: str) -> bool:
+    provider = os.environ.get('FACTORY_PINNED_PROVIDER', '').strip().lower()
+    if provider == 'agy':
+        return True
+    return isinstance(model_name, str) and model_name.strip().lower().startswith('agy/')
+
+
+def _nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value >= 0 and value == value and value != float('inf') else None
+    return None
+
+
+def _usage_mapping(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    for method_name in ('model_dump', 'dict'):
+        fn = getattr(raw, method_name, None)
+        if callable(fn):
+            try:
+                dumped = fn()
+                if isinstance(dumped, dict):
+                    return dumped
+            except Exception:
+                pass
+    attrs: dict[str, Any] = {}
+    for key in (
+        'input_tokens', 'prompt_tokens',
+        'output_tokens', 'completion_tokens',
+        'total_tokens',
+        'cached_input_tokens', 'cached_tokens', 'cache_tokens',
+        'cache_read_input_tokens', 'cache_read_tokens',
+        'prompt_tokens_details', 'input_tokens_details', 'input_token_details',
+        'completion_tokens_details', 'output_tokens_details', 'output_token_details',
+        'model_extra',
+    ):
+        val = getattr(raw, key, None)
+        if val is not None:
+            attrs[key] = val
+    return attrs or None
+
+
+def _extract_response_usage(ctx: Any) -> dict[str, Any] | None:
+    inputs = getattr(ctx, 'inputs', None)
+    response = (
+        getattr(inputs, 'response', None)
+        or getattr(inputs, 'model_response', None)
+        or getattr(ctx, 'response', None)
+    )
+    candidates: list[Any] = []
+    if response is not None:
+        if isinstance(response, dict):
+            candidates.extend((response.get('usage_metadata'), response.get('usage')))
+        else:
+            candidates.append(getattr(response, 'usage_metadata', None))
+            candidates.append(getattr(response, 'usage', None))
+            raw_resp = getattr(response, 'raw', None)
+            if raw_resp is not None:
+                candidates.append(getattr(raw_resp, 'usage', None))
+    if inputs is not None:
+        candidates.extend((getattr(inputs, 'usage_metadata', None), getattr(inputs, 'usage', None)))
+    for candidate in candidates:
+        mapped = _usage_mapping(candidate)
+        if mapped:
+            return mapped
+    return None
 
 
 def _preview(text: str, budget: int) -> str:
@@ -235,6 +314,77 @@ class FactoryDuplicateToolCallRail(DeepAgentRail):
             message.content = notice
 
 
+class FactoryUsageCaptureRail(DeepAgentRail):
+    """Accumulate normalized token usage across model calls from OpenAI and Codex schemas."""
+
+    def __init__(self):
+        super().__init__()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cached_input_tokens = 0
+        self.total_tokens = 0
+        self.model_calls = 0
+        self._observed = False
+
+    async def after_model_call(self, ctx: AgentCallbackContext) -> None:
+        raw = _extract_response_usage(ctx)
+        if not raw:
+            return
+        extra = raw.get('model_extra') if isinstance(raw.get('model_extra'), dict) else {}
+        data = {**extra, **raw} if extra else raw
+
+        in_tok = _nonneg_int(data.get('input_tokens'))
+        if in_tok is None:
+            in_tok = _nonneg_int(data.get('prompt_tokens'))
+        out_tok = _nonneg_int(data.get('output_tokens'))
+        if out_tok is None:
+            out_tok = _nonneg_int(data.get('completion_tokens'))
+        tot_tok = _nonneg_int(data.get('total_tokens'))
+
+        in_details = (
+            _usage_mapping(data.get('prompt_tokens_details'))
+            or _usage_mapping(data.get('input_tokens_details'))
+            or _usage_mapping(data.get('input_token_details'))
+            or {}
+        )
+        cached_tok = None
+        for val in (
+            data.get('cached_input_tokens'),
+            data.get('cached_tokens'),
+            data.get('cache_read_input_tokens'),
+            data.get('cache_read_tokens'),
+            data.get('cache_tokens'),
+            in_details.get('cached_tokens'),
+            in_details.get('cached_input_tokens'),
+            in_details.get('cache_read_tokens'),
+            in_details.get('cache_read_input_tokens'),
+        ):
+            parsed = _nonneg_int(val)
+            if parsed is not None:
+                cached_tok = parsed
+                break
+
+        if in_tok is None and out_tok is None and tot_tok is None and cached_tok is None:
+            return
+
+        self._observed = True
+        self.model_calls += 1
+        self.input_tokens += in_tok or 0
+        self.output_tokens += out_tok or 0
+        self.cached_input_tokens += cached_tok or 0
+        self.total_tokens += tot_tok if tot_tok is not None else ((in_tok or 0) + (out_tok or 0))
+
+    def summary(self) -> dict[str, int]:
+        if not self._observed:
+            return {}
+        return {
+            'input_tokens': self.input_tokens,
+            'output_tokens': self.output_tokens,
+            'cached_input_tokens': self.cached_input_tokens,
+            'total_tokens': self.total_tokens,
+        }
+
+
 class FactoryDecisionWrapUpRail(DeepAgentRail):
     """Soft step budget rail that nudges the agent to commit its decision before hitting max_iterations."""
 
@@ -262,7 +412,7 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
             inputs = getattr(ctx, 'inputs', None)
             msgs = getattr(inputs, 'messages', None) if inputs is not None else None
             if isinstance(msgs, list):
-                msgs.append({'role': 'system', 'content': nudge})
+                msgs.append(_system_message_for(msgs, nudge))
         elif remaining <= -2 and not self.final_nudge_injected:
             self.final_nudge_injected = True
             nudge = (
@@ -272,7 +422,7 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
             inputs = getattr(ctx, 'inputs', None)
             msgs = getattr(inputs, 'messages', None) if inputs is not None else None
             if isinstance(msgs, list):
-                msgs.append({'role': 'system', 'content': nudge})
+                msgs.append(_system_message_for(msgs, nudge))
 
 
 _TOOL_CALL_500_RECOVERY_HINT = (
@@ -288,20 +438,24 @@ _TOOL_CALL_500_RECOVERY_HINT = (
 )
 
 
+def _system_message_for(messages: list[Any], content: str) -> Any:
+    """Create a system message matching the element type of ``messages`` (BaseMessage vs dict)."""
+    if messages and not isinstance(messages[0], dict):
+        try:
+            from openjiuwen.core.foundation.llm.schema.message import SystemMessage
+            return SystemMessage(content=content)
+        except Exception:
+            pass
+    return {'role': 'system', 'content': content}
+
+
 def _append_recovery_message(messages: Any, hint: str) -> Any:
     """Return a copy of messages with a recovery system hint appended (without mutating caller state)."""
     if isinstance(messages, str):
         return f'{messages}\n\n{hint}'
     if isinstance(messages, list):
         updated = list(messages)
-        if updated and not isinstance(updated[0], dict):
-            try:
-                from openjiuwen.core.foundation.llm.schema.message import SystemMessage
-                updated.append(SystemMessage(content=hint))
-                return updated
-            except Exception:
-                pass
-        updated.append({'role': 'system', 'content': hint})
+        updated.append(_system_message_for(updated, hint))
         return updated
     return messages
 
@@ -393,6 +547,7 @@ def build_factory_deep_agent(
     enable_task_planning: bool | None = None,
     progressive_tool_enabled: bool = False,
     parallel_tool_calls: bool | None = None,
+    delta_sessions_active: bool | None = None,
 ) -> tuple[DeepAgent, list[DeepAgentRail]]:
     """Construct a configured `openjiuwen.harness.deep_agent.DeepAgent` for any Factory role."""
     model = build_openai_model(
@@ -425,17 +580,29 @@ def build_factory_deep_agent(
     compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
     dup_rail = FactoryDuplicateToolCallRail()
-    rails: list[DeepAgentRail] = [compaction_rail, dup_rail, wrap_up_rail]
-    if role in ('scheduler', 'actor'):
+    usage_rail = FactoryUsageCaptureRail()
+    rails: list[DeepAgentRail] = [compaction_rail, dup_rail, wrap_up_rail, usage_rail]
+    use_delta_sessions = (
+        delta_sessions_active is True
+        or (delta_sessions_active is None and _agy_delta_sessions_enabled() and _is_agy_route(model_name))
+    )
+    if role in ('scheduler', 'actor') and not use_delta_sessions:
         from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
         from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
 
         # Bound accumulated reads, including parallel batches. Factory owns the
-        # receipts, so use in-memory previews without a second workspace or LLM.
+        # receipts, so keep min_offload_chars strictly above max_output_bytes so
+        # openjiuwen's ToolResultWindowProcessor takes _compact_small_result
+        # (in-memory trim to small_result_trim_size=480) instead of writing
+        # second workspace offload files.
         window = ToolResultWindowProcessorConfig(
-            tool_names=['cc_call', 'cc_describe', 'cc_source_find', 'cc_source_recheck_ranges',
-                        'cc_read_receipt', 'cc_list'],
-            keep_last_k=6, min_offload_chars=DEFAULT_MAX_TOOL_OUTPUT_BYTES + 1,
+            tool_names=[
+                'cc_call', 'cc_describe', 'cc_source_find', 'cc_source_recheck_ranges',
+                'cc_read_receipt', 'cc_list',
+                'cc_material', 'cc_source_edit', 'cc_source_apply_input', 'cc_artifact',
+            ],
+            keep_last_k=4,
+            min_offload_chars=max(compaction_rail.max_output_bytes, DEFAULT_MAX_TOOL_OUTPUT_BYTES) + 1,
             small_result_trim_size=480,
         )
         rails.append(ContextProcessorRail(preset=False, processors=('ToolResultWindowProcessor', window)))
@@ -484,9 +651,10 @@ async def invoke_factory_deep_agent(
     max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
     agent_id: str | None = None,
     parallel_tool_calls: bool | None = None,
+    delta_sessions_active: bool | None = None,
 ) -> dict[str, Any]:
     """Build, invoke, and cleanly dispose a `DeepAgent` for a single Factory turn."""
-    agent, _rails = build_factory_deep_agent(
+    agent, rails = build_factory_deep_agent(
         role=role,
         api_key=api_key,
         base_url=base_url,
@@ -503,6 +671,18 @@ async def invoke_factory_deep_agent(
         max_tool_output_bytes=max_tool_output_bytes,
         agent_id=agent_id,
         parallel_tool_calls=parallel_tool_calls,
+        delta_sessions_active=delta_sessions_active,
     )
-    bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384)) if role == 'scheduler' else query
-    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
+    if role == 'scheduler':
+        bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384))
+    elif role == 'actor':
+        bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 4, 32768))
+    else:
+        bounded_query = query
+    result = await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
+    usage_rail = next((r for r in rails if isinstance(r, FactoryUsageCaptureRail)), None)
+    if isinstance(result, dict) and usage_rail is not None:
+        usage = usage_rail.summary()
+        if usage:
+            result = {**result, 'usage': usage}
+    return result

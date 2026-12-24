@@ -390,6 +390,64 @@ def _check_brace_balance(text: str) -> str | None:
     return None
 
 
+def _validate_bluezone_runtime_json(raw: bytes) -> None:
+    try:
+        from . import bluezone_screen
+    except ImportError:
+        from jiuwenswarm.factory import bluezone_screen
+    parser = getattr(bluezone_screen, "parse_runtime_json", None)
+    if callable(parser):
+        parser(raw)
+        return
+    if len(raw) > 4096:
+        raise ValueError("Bluezone runtime settings exceed 4096 bytes")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in factory-bluezone-runtime.json: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("Bluezone runtime settings must be a JSON object")
+    allowed_keys = getattr(
+        bluezone_screen,
+        "_RUNTIME_KEYS",
+        frozenset({"switches", "env", "speculation", "launch", "activation_markers"}),
+    )
+    unknown = sorted(set(data) - set(allowed_keys))
+    if unknown:
+        raise ValueError(f"Invalid Bluezone runtime settings: unknown top-level key(s) {unknown}")
+    normalized = dict(data)
+    if "switches" in normalized and isinstance(normalized["switches"], dict):
+        switches = {}
+        for key, val in normalized["switches"].items():
+            if type(val) is bool:
+                switches[key] = val
+            elif type(val) is int and val in (0, 1):
+                switches[key] = bool(val)
+            else:
+                raise ValueError(f"Bluezone runtime switch {key} must be a boolean")
+        normalized["switches"] = switches
+    if "env" in normalized and isinstance(normalized["env"], dict):
+        import math
+        env = {}
+        for key, val in normalized["env"].items():
+            if isinstance(val, bool):
+                env[key] = "1" if val else "0"
+            elif isinstance(val, int):
+                env[key] = str(val)
+            elif isinstance(val, float):
+                if not math.isfinite(val):
+                    raise ValueError(f"Invalid Bluezone runtime environment value for {key}")
+                env[key] = str(val)
+            else:
+                env[key] = val
+        normalized["env"] = env
+    if "launch" in normalized and isinstance(normalized["launch"], dict):
+        normalized["launch"] = {
+            k: (str(v) if type(v) is int else v) for k, v in normalized["launch"].items()
+        }
+    bluezone_screen.launch(normalized)
+
+
 def local_patch_check(
     checkout: str | os.PathLike[str],
     *,
@@ -533,7 +591,12 @@ def local_patch_check(
             issues.append(f"{rel}: git merge conflict markers at lines {all_lines[:8]}")
 
         suffix = fpath.suffix.lower()
-        if suffix == ".py":
+        if rel == "factory-bluezone-runtime.json":
+            try:
+                _validate_bluezone_runtime_json(raw)
+            except ValueError as exc:
+                issues.append(f"{rel}: {exc}")
+        elif suffix == ".py":
             try:
                 compile(text, rel, "exec")
             except SyntaxError as exc:

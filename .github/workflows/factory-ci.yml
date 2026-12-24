@@ -38,6 +38,7 @@ jobs:
             tests/factory/test_source_recertification.py \
             tests/factory/test_lab_stats.py \
             tests/factory/test_direct_source_deliver_multicandidate.py \
+            tests/factory/test_planner_revisable_work_orders_578.py \
             tests/factory/test_lab_quality.py \
             tests/factory/test_lab_quality_report.py \
             tests/factory/test_lab_quality_run.py \

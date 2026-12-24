@@ -36,6 +36,8 @@ import {
   computeNormalizedRooflineGeometry,
   computeWaveDualLogLogRoofline,
   describeStepDetail,
+  describeWaveErrorRemediation,
+  detectIntakePromptConflicts,
   dualLogX,
   dualLogYTtft,
   dualLogYThroughput,
@@ -45,10 +47,12 @@ import {
   formatHumanMachineId,
   formatHumanWaveLabel,
   formatRooflineSubstitution,
+  formatRunLaunchError,
   isLabRequestBlocked,
   layoutTaskGraphNodes,
   matchesBenchmarkScope,
   resolveActiveHardwareProfile,
+  resolveIntakeLaunchOverrides,
   rooflineRampPct,
   scopedWaveCandidates,
   sortModelsForTargetProfile,
@@ -1239,7 +1243,7 @@ test('OptimizeMyModelView preserves compatible model_id and custom edited goal w
       ],
       { stdio: 'pipe', shell: process.platform === 'win32' },
     );
-    const { resolvePlanForTargetSwitch } = await import(pathToFileURL(outfile).href);
+    const { resolvePlanForModelSwitch, resolvePlanForTargetSwitch } = await import(pathToFileURL(outfile).href);
     const models = [
       {
         model_id: 'model/granite-4.0-h-tiny',
@@ -1325,7 +1329,222 @@ test('OptimizeMyModelView preserves compatible model_id and custom edited goal w
         .find((m) => m.model_id === switchedIncompatible.modelId)
         .compatible_targets.includes('spark-gb10'),
     );
+
+    // 5. Issue #599: Switching Model dropdown honors goalManuallyEdited
+    const switchedModelPreservesGoal = resolvePlanForModelSwitch(
+      { ...selectedLfm, goal: customGoal },
+      models,
+      'model/granite-4.0-h-tiny',
+      true,
+    );
+    assert.equal(switchedModelPreservesGoal.modelId, 'model/granite-4.0-h-tiny');
+    assert.equal(switchedModelPreservesGoal.goal, customGoal);
+
+    const switchedModelUpdatesAutoGoal = resolvePlanForModelSwitch(
+      selectedLfm,
+      models,
+      'model/granite-4.0-h-tiny',
+      false,
+    );
+    assert.equal(switchedModelUpdatesAutoGoal.modelId, 'model/granite-4.0-h-tiny');
+    assert.match(switchedModelUpdatesAutoGoal.goal, /IBM Granite-4\.0-H-Tiny/);
   } finally {
     rmSync(outfile, { force: true });
   }
+});
+
+test('issue #599: detectIntakePromptConflicts and resolveIntakeLaunchOverrides prevent silent model/quant/target clobber', () => {
+  const catalogModels = [
+    {
+      model_id: 'model/granite-4.0-h-tiny',
+      label: 'IBM Granite-4.0-H-Tiny',
+      architecture: 'hybrid-moe',
+      source: 'pack_catalog',
+      compatible_targets: ['bluezone-sm89'],
+      packs: [
+        { pack_id: 'granite-q4km', label: 'Q4_K_M', quant: 'Q4_K_M', target_profile: 'bluezone-sm89', compatible_targets: ['bluezone-sm89'], verification_status: 'verified', staged_locally: true, source: 'catalog' },
+        { pack_id: 'granite-q2k', label: 'Q2_K', quant: 'Q2_K', target_profile: 'bluezone-sm89', compatible_targets: ['bluezone-sm89'], verification_status: 'verified', staged_locally: true, source: 'catalog' },
+      ],
+    },
+    {
+      model_id: 'model/lfm2.5-24b-a2b',
+      label: 'LFM2.5-24B-A2B',
+      architecture: 'hybrid-moe',
+      source: 'pack_catalog',
+      compatible_targets: ['bluezone-sm89'],
+      packs: [
+        { pack_id: 'lfm-qad-q2kl', label: 'QAD-Q2_K_L', quant: 'QAD-Q2_K_L', target_profile: 'bluezone-sm89', compatible_targets: ['bluezone-sm89'], verification_status: 'verified', staged_locally: true, source: 'catalog' },
+      ],
+    },
+    {
+      model_id: 'model/mimo-v2.6-flash-mopd',
+      label: 'MiMo-V2.6-Flash-MOPD',
+      architecture: 'moe',
+      source: 'pack_catalog',
+      compatible_targets: ['spark-gb10'],
+      packs: [
+        { pack_id: 'mimo-uniform-iq2xs', label: 'uniform-iq2-xs', quant: 'uniform-iq2-xs', target_profile: 'spark-gb10', compatible_targets: ['spark-gb10'], verification_status: 'verified', staged_locally: true, source: 'catalog' },
+      ],
+    },
+  ];
+  const granite = catalogModels[0];
+  const lfm = catalogModels[1];
+
+  // Model + dynamic quant (QAD-Q2_K_L) conflict against activeModel=granite
+  const conflicts = detectIntakePromptConflicts({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    targetProfile: 'bluezone-sm89',
+    activeModel: granite,
+    weightQuant: 'auto',
+    kvCache: 'auto',
+    catalogModels,
+  });
+  assert.deepEqual(
+    conflicts.map((c) => c.kind).sort(),
+    ['model', 'weight_quant'],
+  );
+  assert.equal(conflicts.find((c) => c.kind === 'weight_quant')?.promptValue, 'QAD-Q2_K_L');
+
+  // Target profile + uniform-iq2-xs + KV mismatch all detected together
+  const allFour = detectIntakePromptConflicts({
+    prompt: 'Optimize MiMo uniform-iq2-xs on spark-gb10 with q8_0 KV cache',
+    targetProfile: 'bluezone-sm89',
+    activeModel: granite,
+    weightQuant: 'Q4_K_M',
+    kvCache: 'f16',
+    catalogModels,
+  });
+  assert.deepEqual(
+    allFour.map((c) => c.kind).sort(),
+    ['kv_cache', 'model', 'target_profile', 'weight_quant'],
+  );
+
+  // Clean matching prompt produces zero false positives (including llama.cpp engine mention and Q4_K_M/Q2_K strata)
+  const clean = detectIntakePromptConflicts({
+    prompt: 'Accelerate Granite-4.0-H-Tiny on bluezone-sm89 in llama.cpp across Q4_K_M and Q2_K strata with exact greedy parity',
+    targetProfile: 'bluezone-sm89',
+    activeModel: granite,
+    weightQuant: 'auto',
+    kvCache: 'auto',
+    catalogModels,
+  });
+  assert.deepEqual(clean, []);
+
+  // resolveIntakeLaunchOverrides: never auto-injects model_id/pack_id when prompt targets another model
+  const noAutoInject = resolveIntakeLaunchOverrides({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    activeModel: granite,
+    activePack: granite.packs[0],
+    modelManuallySelected: false,
+    packManuallySelected: false,
+    followPromptAuto: false,
+    promptManuallyEdited: true,
+    weightQuant: 'auto',
+    kvCache: 'auto',
+    catalogModels,
+  });
+  assert.equal(noAutoInject.model_id, undefined);
+  assert.equal(noAutoInject.pack_id, undefined);
+
+  // freshBluezone does not hardcode Q4_K_M/f16 when prompt was manually edited
+  const freshCustom = resolveIntakeLaunchOverrides({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    activeModel: granite,
+    activePack: granite.packs[0],
+    promptManuallyEdited: true,
+    weightQuant: 'auto',
+    kvCache: 'auto',
+    freshBluezone: true,
+    catalogModels,
+  });
+  assert.equal(freshCustom.weight_quant, undefined);
+  assert.equal(freshCustom.kv_cache, undefined);
+
+  // Explicit user model selection is preserved when non-contradictory, without auto-injecting pack_id
+  const explicitModel = resolveIntakeLaunchOverrides({
+    prompt: 'Maximize decode throughput with exact greedy parity',
+    activeModel: lfm,
+    activePack: lfm.packs[0],
+    selectedModelId: lfm.model_id,
+    modelManuallySelected: true,
+    packManuallySelected: false,
+    weightQuant: 'auto',
+    kvCache: 'auto',
+    catalogModels,
+  });
+  assert.equal(explicitModel.model_id, 'model/lfm2.5-24b-a2b');
+  assert.equal(explicitModel.pack_id, undefined);
+
+  // Follow Prompt (Auto) clears all overrides
+  const followAuto = resolveIntakeLaunchOverrides({
+    prompt: 'Optimize LFM2.5-24B-A2B QAD-Q2_K_L on bluezone-sm89',
+    activeModel: granite,
+    activePack: granite.packs[0],
+    selectedModelId: granite.model_id,
+    selectedPackId: granite.packs[0].pack_id,
+    modelManuallySelected: true,
+    packManuallySelected: true,
+    followPromptAuto: true,
+    weightQuant: 'Q4_K_M',
+    kvCache: 'f16',
+    catalogModels,
+  });
+  assert.deepEqual(followAuto, {});
+});
+
+test('issue #599: unified error normalization covers 401 bridge_auth_required, 400 invalid_model, 413, 409, 422, 403 without stale :18768 copy', () => {
+  const bridge401 = formatRunLaunchError({ status: 401, code: 'bridge_auth_required', detail: 'bridge_auth_required' });
+  assert.equal(bridge401.tone, 'err');
+  assert.match(bridge401.message, /agy relay auth token out of sync.*bluezone-e2e\.ps1 agy/);
+
+  const operator401 = formatRunLaunchError({ status: 401, detail: 'Operator sign-in required' });
+  assert.equal(operator401.tone, 'info');
+  assert.match(operator401.message, /operator access/i);
+  assert.doesNotMatch(operator401.message, /agy relay/);
+
+  const invalidModel400 = formatRunLaunchError({ status: 400, code: 'invalid_model', detail: 'Pinned provider mismatch' });
+  assert.match(invalidModel400.message, /Model routing mismatch.*Settings → Model Accounts.*FACTORY_MODEL_POOL_ROOT/);
+
+  const tooLarge413 = formatRunLaunchError({ status: 413, detail: 'payload_too_large' });
+  assert.match(tooLarge413.message, /Request exceeded agy relay input size cap.*1 MB limit.*bluezone-e2e\.ps1 agy/);
+
+  const conflict409 = formatRunLaunchError({
+    status: 409,
+    code: 'prompt_override_conflict',
+    message: 'Prompt mentions LFM2.5 while model_id is granite',
+    conflicts: [{ field: 'model_id', message: 'granite vs LFM2.5' }],
+  });
+  assert.match(conflict409.message, /Prompt\/override conflict:.*LFM2\.5/);
+
+  const validation422 = formatRunLaunchError({ status: 422, detail: 'prompt: Field required', message: 'prompt: Field required' });
+  assert.match(validation422.message, /Validation error: prompt: Field required/);
+
+  const readOnly403 = formatRunLaunchError({ status: 403, detail: 'Read-only mode at /var/secret/token=xyz123' });
+  assert.equal(readOnly403.tone, 'info');
+  assert.match(readOnly403.message, /read-only/i);
+  assert.doesNotMatch(readOnly403.message, /\/var\/secret|xyz123/);
+
+  const turnFailed = formatRunLaunchError({ status: 502, detail: 'TURN_FAILED quota depleted' });
+  assert.doesNotMatch(turnFailed.message, /:18768|studio-route\.env/);
+
+  assert.match(
+    describeWaveErrorRemediation({ errorId: 'bridge_auth_required', reason: '401 bridge_auth_required' }) ?? '',
+    /agy relay auth token out of sync.*bluezone-e2e\.ps1 agy/,
+  );
+  assert.match(
+    describeWaveErrorRemediation({ reason: 'Pinned provider does not allow model' }) ?? '',
+    /Model routing mismatch.*FACTORY_MODEL_POOL_ROOT/,
+  );
+  assert.match(
+    describeWaveErrorRemediation({ reason: 'HTTP 413 max_input_bytes exceeded' }) ?? '',
+    /Request exceeded agy relay input size cap.*1 MB limit/,
+  );
+  assert.match(
+    describeWaveErrorRemediation({ errorId: 'prompt_override_conflict', reason: 'conflict' }) ?? '',
+    /Follow Prompt \(Auto\)/,
+  );
+  assert.match(
+    describeWaveErrorRemediation({ reason: 'HTTP 422 validation error' }) ?? '',
+    /HTTP 422/,
+  );
 });

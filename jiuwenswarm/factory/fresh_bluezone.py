@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -115,23 +116,30 @@ def _object(path):
 
 
 def runtime_launch(runtime):
+    """Normalize fresh-wave scalar values, then use the same checks as managed screening."""
+    from .bluezone_screen import launch
+
+    if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'env', 'speculation'}:
+        raise ValueError('Invalid Bluezone runtime settings')
+    raw_env = runtime.get('env', {})
+    if not isinstance(raw_env, dict):
+        raise ValueError('Bluezone runtime env must be a mapping')
+    env = {}
+    for key, value in raw_env.items():
+        if not isinstance(value, (str, int, float)) or (isinstance(value, float) and not math.isfinite(value)):
+            raise ValueError(f'Invalid Bluezone runtime env value for {key}')
+        env[key] = str(int(value)) if isinstance(value, bool) else str(value)
+    return launch(dict(runtime, env=env))
+
+
+def speculation_launch(spec):
     from .capability_capsules.speculative_decode_suite.run import configuration
 
-    if not isinstance(runtime, dict) or runtime.keys() - {'switches', 'speculation'}:
-        raise ValueError('Invalid Bluezone runtime settings')
-    switches = runtime.get('switches', {})
-    if (not isinstance(switches, dict) or switches.keys() - RUNTIME_SWITCHES
-            or any(type(value) is not bool for value in switches.values())):
-        raise ValueError('Bluezone runtime switches must be allowlisted booleans')
-    env = {name: str(int(enabled)) for name, enabled in switches.items()}
-    if 'speculation' not in runtime:
-        return [], env
-    spec = runtime['speculation']
     if (not isinstance(spec, dict) or spec.keys() - {'mode', 'batch', 'lookup', 'exact'}
             or 'batch' not in spec or spec.get('mode') not in ('ngram-mod', 'ngram-cache', 'ngram-simple', 'ngram-map-k')):
         raise ValueError('Bluezone allows bounded self-speculation through the ngram modes')
     selected = configuration(**spec)
-    return selected['argv'], dict(env, **selected['env'])
+    return selected['argv'], selected['env']
 
 
 def _build_pin(source, binary, evidence):

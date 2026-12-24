@@ -1495,7 +1495,15 @@ export const cockpitApi = {
     pack_id?: string;
     model_path?: string;
     submitted_by?: string;
-  }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
+  }, freshBluezone = false): Promise<{
+    ok: boolean;
+    status: number;
+    campaign?: ContinuousRunCampaign;
+    code?: string;
+    detail?: string;
+    message?: string;
+    conflicts?: unknown[];
+  }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
       method: 'POST',
@@ -1506,19 +1514,66 @@ export const cockpitApi = {
       body: JSON.stringify(payload),
     });
     const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
-      detail?: string | { code?: string; message?: string };
-      error?: string;
+      code?: unknown;
+      detail?: unknown;
+      error?: unknown;
+      message?: unknown;
+      conflicts?: unknown;
     };
     if (resp.ok) {
       return { ok: true, status: resp.status, campaign: body };
     }
-    // The launcher maps known rejection codes to guidance without showing server diagnostics.
-    const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
-    const message = typeof body.detail === 'object' ? body.detail?.message : undefined;
+    const rawDetail = body.detail;
+    const rawError = body.error;
+    const fallbackStatus = `HTTP ${resp.status}`;
+    if (Array.isArray(rawDetail)) {
+      const formatted = safeRenderText(rawDetail, '').trim();
+      const resolved = formatted || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
+      return {
+        ok: false,
+        status: resp.status,
+        detail: resolved,
+        message: formatted || undefined,
+      };
+    }
+    if (isRecord(rawDetail)) {
+      const code =
+        typeof rawDetail.code === 'string' && rawDetail.code.trim()
+          ? rawDetail.code.trim()
+          : typeof body.code === 'string' && body.code.trim()
+            ? body.code.trim()
+            : undefined;
+      const conflicts = Array.isArray(rawDetail.conflicts)
+        ? rawDetail.conflicts
+        : Array.isArray(body.conflicts)
+          ? body.conflicts
+          : undefined;
+      const rawMessage = rawDetail.message ?? rawDetail.summary ?? rawDetail.reason ?? rawDetail.detail ?? body.message;
+      const renderedMessage = safeRenderText(rawMessage, '').trim();
+      const renderedConflicts = conflicts && conflicts.length > 0 ? safeRenderText(conflicts, '').trim() : '';
+      const message = renderedMessage || renderedConflicts || undefined;
+      const detail = code || message || safeRenderText(rawError, fallbackStatus).trim() || fallbackStatus;
+      return {
+        ok: false,
+        status: resp.status,
+        code,
+        detail,
+        message,
+        conflicts,
+      };
+    }
+    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
+    const renderedDetail = safeRenderText(rawDetail ?? rawError, '').trim();
+    const renderedBodyMessage = safeRenderText(body.message, '').trim();
+    const detail = renderedDetail || renderedBodyMessage || code || fallbackStatus;
+    const message =
+      renderedBodyMessage ||
+      (renderedDetail && renderedDetail !== code ? renderedDetail : undefined);
     return {
       ok: false,
       status: resp.status,
-      detail: detail || body.error || `HTTP ${resp.status}`,
+      code,
+      detail,
       message,
     };
   },
@@ -1727,8 +1782,8 @@ export const cockpitApi = {
     }
   },
 
-  async getModelProviders(): Promise<ModelProvidersSnapshot> {
-    return fetchJson<ModelProvidersSnapshot>('/api/factory/cockpit/model-providers');
+  async getModelProviders(signal?: AbortSignal): Promise<ModelProvidersSnapshot> {
+    return fetchJson<ModelProvidersSnapshot>('/api/factory/cockpit/model-providers', { signal });
   },
 
   async loginModelProvider(provider: ModelProviderId): Promise<ModelProviderActionResult> {

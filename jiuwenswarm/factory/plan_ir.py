@@ -14,8 +14,7 @@ Schema example (decoupled mode):
   "merge": {"option": "M1|M2|M3", "why": "..."},
   "priority": [["<part_a>", "<part_b>"]],
   "steps": [
-    {"id": "inspect_engine", "kind": "inspect", "objective": "...", "depends_on": []},
-    {"id": "preflight_unit", "kind": "investigate", "parts": ["<part>"], "objective": "...", "depends_on": ["inspect_engine"]},
+    {"id": "preflight_unit", "kind": "investigate", "parts": ["<part>"], "objective": "...", "depends_on": []},
     {"id": "integrate_unit", "kind": "integrate", "parts": ["<part>"], "objective": "...", "depends_on": ["preflight_unit"]},
     {"id": "combine", "kind": "merge", "objective": "...", "depends_on": ["integrate_unit"]},
     {"id": "build_candidate", "kind": "build", "objective": "...", "depends_on": ["combine"]},
@@ -51,8 +50,10 @@ STEP_KINDS = {
 STEP_FIELDS = {
     'id', 'kind', 'objective', 'depends_on', 'capsules', 'cc_hints',
     'parts', 'needs', 'feature', 'branch', 'arm', 'pack', 'candidate_id',
-    'limits', 'criteria', 'outputs', 'workspace',
+    'limits', 'criteria', 'outputs', 'workspace', 'relation', 'optional',
+    'review', 'verifier', 'evidence_obligations',
 }
+STEP_RELATIONS = frozenset({'independent_alternative', 'composed'})
 ROUTE_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$')
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
 SOURCE_WORKBENCH = 'factory.source_workbench'
@@ -736,6 +737,23 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
             pts = step['parts']
             if not isinstance(pts, list) or not all(isinstance(p, str) and p.strip() for p in pts):
                 found.append(f'steps/{sid}/parts: must be a list of non-empty task scope part strings')
+        if 'relation' in step and step['relation'] not in STEP_RELATIONS:
+            found.append(f'steps/{sid}/relation: must be one of {sorted(STEP_RELATIONS)}')
+        if 'optional' in step and not isinstance(step['optional'], bool):
+            found.append(f'steps/{sid}/optional: must be a boolean')
+        if 'review' in step and not isinstance(step['review'], bool):
+            found.append(f'steps/{sid}/review: must be a boolean')
+        if 'verifier' in step:
+            ver = step['verifier']
+            if not isinstance(ver, dict) or ('review' in ver and not isinstance(ver['review'], bool)):
+                found.append(f'steps/{sid}/verifier: must be an object with optional boolean review')
+        if 'evidence_obligations' in step:
+            ev = step['evidence_obligations']
+            if not isinstance(ev, list) or not all(
+                x in {'captured_input_and_output', 'invocation_observation', 'mandatory_checks', 'semantic_assessment'}
+                for x in ev
+            ):
+                found.append(f'steps/{sid}/evidence_obligations: must be a list of valid evidence obligation names')
         if 'needs' in step:
             nds = step['needs']
             if not isinstance(nds, list) or not all(_text(n) for n in nds):
@@ -758,6 +776,8 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
                     okind = (o or {}).get('kind') if isinstance(o, dict) else None
                     if not isinstance(oname, str) or not ID.fullmatch(oname) or okind not in OUTPUT_KINDS:
                         found.append(f'steps/{sid}/outputs: invalid output spec {o!r}')
+                    elif isinstance(o, dict) and 'review' in o and not isinstance(o['review'], bool):
+                        found.append(f'steps/{sid}/outputs/{oname}/review: must be a boolean')
         if 'workspace' in step and step['workspace'] not in {'none', 'read', 'write'}:
             found.append(f'steps/{sid}/workspace: must be none, read, or write')
         if 'branch' in step:
@@ -1047,8 +1067,8 @@ def problems(ir, selection, catalog=None):
         if delivery.get('declared'):
             min_d = int(delivery.get('min_deliveries') or 1)
             max_d = int(delivery.get('max_deliveries') or min_d)
-            # A wave expands at dispatch. Its sinks describe the work, not each combination.
-            if delivery.get('matrix_wave'):
+            # A wave or attempt-budget contract expands at dispatch. Its sinks describe work orders, not guaranteed winners.
+            if delivery.get('matrix_wave') or delivery.get('budget_mode') == 'attempt_budget':
                 min_d, max_d = 1, min(max_d, MAX_STEPS - 1)
             if not (min_d <= len(deliver_steps) <= max_d):
                 found.append(
@@ -1057,7 +1077,12 @@ def problems(ir, selection, catalog=None):
             if delivery.get('matrix_wave'):
                 integrate_steps = [s for s in steps_raw if isinstance(s, dict) and s.get('kind') == 'integrate']
                 merge_steps = [s for s in steps_raw if isinstance(s, dict) and s.get('kind') == 'merge']
-                if len(integrate_steps) >= 2:
+                independent_alternatives = (
+                    len(deliver_steps) >= 2
+                    and not merge_steps
+                    and not _has_shared_diff_sink(steps_raw)
+                )
+                if len(integrate_steps) >= 2 and not independent_alternatives:
                     if not merge_steps:
                         found.append(
                             'steps: matrix_wave=true with >=2 integrate steps requires a kind="merge" combine_cdr step '
@@ -1084,8 +1109,8 @@ def problems(ir, selection, catalog=None):
                             ]
                             if chained:
                                 found.append(
-                                    f'steps: matrix_wave=true integrate lanes {chained} must branch orthogonally off '
-                                    'inspect_engine (not chain on sibling integrate steps) so each lane edits pinned stock'
+                                    f'steps: matrix_wave=true integrate lanes {chained} must branch orthogonally from '
+                                    'pinned task:source (not chain on sibling integrate steps) so each lane edits pinned stock'
                                 )
         if delivery.get('mode') == 'source_only':
             for step in steps_raw:

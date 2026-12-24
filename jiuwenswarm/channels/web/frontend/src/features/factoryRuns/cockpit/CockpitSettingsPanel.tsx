@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -75,40 +75,73 @@ export function CockpitSettingsPanel({
   const [failoverEnabled, setFailoverEnabled] = useState(false);
   const [roleModels, setRoleModels] = useState<Record<string, string>>({});
 
-  const applySnapshot = useCallback(
-    (snap: ModelProvidersSnapshot) => {
-      setPool(snap);
-      setFailoverEnabled(Boolean(snap?.routing?.failover_enabled));
-      setRoleModels({ ...(snap?.routing?.role_models || {}) });
-      setSelectedModels((prev) => ({
-        codex:
-          snap?.routing?.default_provider === 'codex' && snap?.routing?.default_model
-            ? snap.routing.default_model
-            : snap?.providers?.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
-        gemini:
-          snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
-            ? snap.routing.default_model
-            : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
-      }));
-      onPoolUpdated?.(snap);
+  const onPoolUpdatedRef = useRef(onPoolUpdated);
+  useEffect(() => {
+    onPoolUpdatedRef.current = onPoolUpdated;
+  }, [onPoolUpdated]);
+
+  const applySnapshot = useCallback((snap: ModelProvidersSnapshot) => {
+    setPool(snap);
+    setFailoverEnabled(Boolean(snap?.routing?.failover_enabled));
+    setRoleModels({ ...(snap?.routing?.role_models || {}) });
+    setSelectedModels((prev) => ({
+      codex:
+        snap?.routing?.default_provider === 'codex' && snap?.routing?.default_model
+          ? snap.routing.default_model
+          : snap?.providers?.codex?.models?.[0] || prev.codex || 'gpt-6.2-sol',
+      gemini:
+        snap?.routing?.default_provider === 'gemini' && snap?.routing?.default_model
+          ? snap.routing.default_model
+          : snap?.providers?.gemini?.models?.[0] || prev.gemini || 'gemini-2.5-pro',
+    }));
+    onPoolUpdatedRef.current?.(snap);
+  }, []);
+
+  const inFlightRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  const fetchPool = useCallback(
+    async (signal?: AbortSignal, options?: { skipIfInFlight?: boolean }) => {
+      if (signal?.aborted) return;
+      if (options?.skipIfInFlight && inFlightRef.current && !inFlightRef.current.signal.aborted) {
+        return;
+      }
+      if (!options?.skipIfInFlight) {
+        inFlightRef.current?.abort();
+      }
+      const ctrl = new AbortController();
+      const abortOnExternal = () => ctrl.abort();
+      signal?.addEventListener('abort', abortOnExternal, { once: true });
+      inFlightRef.current = ctrl;
+      try {
+        const snap = await cockpitApi.getModelProviders(ctrl.signal);
+        if (ctrl.signal.aborted || !mountedRef.current) return;
+        applySnapshot(snap);
+        setLoadError(null);
+      } catch (err) {
+        if (ctrl.signal.aborted || !mountedRef.current) return;
+        setLoadError(err instanceof Error ? err.message : 'Failed to load model settings.');
+      } finally {
+        signal?.removeEventListener('abort', abortOnExternal);
+        if (inFlightRef.current === ctrl) {
+          inFlightRef.current = null;
+        }
+        if (mountedRef.current) setLoading(false);
+      }
     },
-    [onPoolUpdated],
+    [applySnapshot],
   );
 
-  const fetchPool = useCallback(async () => {
-    try {
-      const snap = await cockpitApi.getModelProviders();
-      applySnapshot(snap);
-      setLoadError(null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load model settings.');
-    } finally {
-      setLoading(false);
-    }
-  }, [applySnapshot]);
-
   useEffect(() => {
-    void fetchPool();
+    mountedRef.current = true;
+    const controller = new AbortController();
+    void fetchPool(controller.signal);
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
+    };
   }, [fetchPool]);
 
   // Poll automatically while either provider is in an active OAuth sign-in flow
@@ -116,10 +149,14 @@ export function CockpitSettingsPanel({
     pool?.providers?.codex?.state === 'signing_in' || pool?.providers?.gemini?.state === 'signing_in';
   useEffect(() => {
     if (!anySigningIn) return;
+    const controller = new AbortController();
     const timer = window.setInterval(() => {
-      void fetchPool();
+      void fetchPool(controller.signal, { skipIfInFlight: true });
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
   }, [anySigningIn, fetchPool]);
 
   const summary = activePoolSummary(pool);

@@ -1529,6 +1529,8 @@ function SchedulerStage({
   const [capsules, setCapsules] = useState<CapsuleCard[]>([]);
   const [busyAction, setBusyAction] = useState(false);
   const [error, setError] = useState('');
+  const inFlightRef = useRef<AbortController | null>(null);
+  const pollSeqRef = useRef(0);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const capsuleNameById = useMemo(
@@ -1536,19 +1538,21 @@ function SchedulerStage({
     [capsules],
   );
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (signal?: AbortSignal) => {
     try {
       const [schedRes, planRes, envRes] = await Promise.all([
         schedulerApi.runs(),
         plannerApi.runs(),
         schedulerApi.environment().catch(() => null),
       ]);
+      if (signal?.aborted) return;
       setRuns(schedRes.runs);
       if (envRes) setSchedEnv(envRes);
       const succeeded = planRes.runs.filter((r) => r.state === 'succeeded');
       setVerifiedPlans(succeeded);
       setChosenPlanId((old) => old || incomingPlanId || succeeded[0]?.id || '');
     } catch (err) {
+      if (signal?.aborted) return;
       setError(String(err instanceof Error ? err.message : err));
     }
   }, [incomingPlanId]);
@@ -1559,31 +1563,37 @@ function SchedulerStage({
 
   useEffect(() => {
     const controller = new AbortController();
-    void refreshAll();
+    void refreshAll(controller.signal);
     void capsuleApi
       .catalog(controller.signal, false)
-      .then((res) => setCapsules(res.capsules))
+      .then((res) => {
+        if (!controller.signal.aborted) setCapsules(res.capsules);
+      })
       .catch(() => {});
     return () => controller.abort();
   }, [refreshAll]);
 
-  const loadDetail = useCallback(async (runId: string) => {
+  const loadDetail = useCallback(async (runId: string, signal?: AbortSignal) => {
     if (!runId) {
       setDetail(null);
       return;
     }
+    const seq = ++pollSeqRef.current;
     try {
       const next = await schedulerApi.detail(runId);
+      if (signal?.aborted || seq !== pollSeqRef.current) return;
       setDetail(next);
       setSelectedNodeId((old) => {
-        if (old && next.nodes.some((n) => n.node_id === old)) return old;
-        const firstFinalized = next.nodes.find((n) => n.finalized)?.node_id;
-        const firstToFinalize = next.next_work.to_finalize?.[0]
+        const nodes = Array.isArray(next.nodes) ? next.nodes : [];
+        if (old && nodes.some((n) => n.node_id === old)) return old;
+        const firstFinalized = nodes.find((n) => n.finalized)?.node_id;
+        const firstToFinalize = next.next_work?.to_finalize?.[0]
           ? frontierNodeId(next.next_work.to_finalize[0])
           : undefined;
-        return firstFinalized || firstToFinalize || next.nodes[0]?.node_id || '';
+        return firstFinalized || firstToFinalize || nodes[0]?.node_id || '';
       });
     } catch (err) {
+      if (signal?.aborted || seq !== pollSeqRef.current) return;
       setError(String(err instanceof Error ? err.message : err));
     }
   }, []);
@@ -1594,13 +1604,37 @@ function SchedulerStage({
       setDetail(null);
       return;
     }
-    void loadDetail(activeRunId);
+    const effectController = new AbortController();
+    const pollOnce = async () => {
+      if (effectController.signal.aborted) return;
+      if (inFlightRef.current && !inFlightRef.current.signal.aborted) return;
+      const tickController = new AbortController();
+      const abortTick = () => tickController.abort();
+      effectController.signal.addEventListener('abort', abortTick, { once: true });
+      inFlightRef.current = tickController;
+      try {
+        await loadDetail(activeRunId, tickController.signal);
+        if (isControllerActive && !tickController.signal.aborted) {
+          await refreshAll(tickController.signal);
+        }
+      } finally {
+        effectController.signal.removeEventListener('abort', abortTick);
+        if (inFlightRef.current === tickController) {
+          inFlightRef.current = null;
+        }
+      }
+    };
+    void pollOnce();
     const intervalMs = isControllerActive ? 1200 : 3000;
     const timer = window.setInterval(() => {
-      void loadDetail(activeRunId);
-      if (isControllerActive) void refreshAll();
+      void pollOnce();
     }, intervalMs);
-    return () => window.clearInterval(timer);
+    return () => {
+      effectController.abort();
+      inFlightRef.current?.abort();
+      inFlightRef.current = null;
+      window.clearInterval(timer);
+    };
   }, [activeRunId, isControllerActive, loadDetail, refreshAll]);
 
   const handleInitFromPlan = async (autoStart = false) => {
@@ -1995,9 +2029,9 @@ function SchedulerStage({
                   </span>
                 </div>
 
-                {(finalOutputs.terminal_decision.summary || finalOutputs.terminal_decision.stop_reason) && (
+                {(finalOutputs.terminal_decision?.summary || finalOutputs.terminal_decision?.stop_reason) && (
                   <p className="factory-muted" style={{ margin: '0 0 12px', fontSize: 12.5 }}>
-                    {finalOutputs.terminal_decision.summary || finalOutputs.terminal_decision.stop_reason}
+                    {finalOutputs.terminal_decision?.summary || finalOutputs.terminal_decision?.stop_reason}
                   </p>
                 )}
 
@@ -2158,11 +2192,11 @@ function SchedulerStage({
                   <div className="sf-deliverable-box" data-testid="sf-final-audit-links">
                     <h4>
                       <span>{t('softwareFactory.scheduler.finalDeliverables.auditTitle')}</span>
-                      {finalOutputs.run_record.available && (
+                      {finalOutputs.run_record?.available && (
                         <span className="planner-badge is-good">{finalOutputs.run_record.schema}</span>
                       )}
                     </h4>
-                    {finalOutputs.run_record.available && (
+                    {finalOutputs.run_record?.available && (
                       <dl className="sf-kv-list">
                         <dt>contract</dt>
                         <dd><code>{shortDigest(finalOutputs.run_record.contract_sha256, 16)}</code></dd>
@@ -2173,7 +2207,7 @@ function SchedulerStage({
                       </dl>
                     )}
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-                      {finalOutputs.audit_links.graph_json_url && (
+                      {finalOutputs.audit_links?.graph_json_url && (
                         <a
                           href={apiAssetHref(finalOutputs.audit_links.graph_json_url)}
                           className="planner-btn"
@@ -2184,7 +2218,7 @@ function SchedulerStage({
                           graph.json
                         </a>
                       )}
-                      {finalOutputs.audit_links.intent_footage_url && (
+                      {finalOutputs.audit_links?.intent_footage_url && (
                         <a
                           href={apiAssetHref(finalOutputs.audit_links.intent_footage_url)}
                           className="planner-btn"
@@ -2195,7 +2229,7 @@ function SchedulerStage({
                           Stage 1 footage.jsonl
                         </a>
                       )}
-                      {finalOutputs.audit_links.planner_footage_url && (
+                      {finalOutputs.audit_links?.planner_footage_url && (
                         <a
                           href={apiAssetHref(finalOutputs.audit_links.planner_footage_url)}
                           className="planner-btn"

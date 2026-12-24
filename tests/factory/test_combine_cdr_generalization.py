@@ -414,7 +414,7 @@ def test_plan_ir_enforces_compact_combine_cdr_topology_when_matrix_wave_true():
         ],
     }
     errs_chained = plan_ir.problems(bad_chained, selection, catalog={})
-    assert any('must branch orthogonally off inspect_engine' in e for e in errs_chained), errs_chained
+    assert any('must branch orthogonally from pinned task:source' in e for e in errs_chained), errs_chained
 
     # 3) Accepts compact orthogonal integrate_* -> combine_cdr -> single deliver
     good_compact = {

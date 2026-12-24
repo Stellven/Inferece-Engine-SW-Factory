@@ -385,7 +385,9 @@ def seam_warnings(task_input):
         )
     eng_status = engine_info(task_input).get('description_status', '')
     if is_stale_description_status(eng_status):
-        warnings.append(f"engine_description_status: {eng_status}; inspect_engine must verify source anchors against pinned commit")
+        warnings.append(
+            f"engine_description_status: {eng_status}; verify source anchors directly against pinned commit before editing"
+        )
     return warnings
 
 

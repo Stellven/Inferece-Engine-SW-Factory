@@ -1554,6 +1554,7 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
     pkg = {
         'schema': 'factory.lab-package/1',
         'package_id': 'pkg-seams-173',
+        'contract': {'document': {'target': {'profile': 'spark-gb10'}}},
         'origin': {'task_id': 'task-173', 'run_id': 'run-173', 'node_id': 'deliver_1'},
         'release': {'digest': 'e' * 64},
         'lab_task': {'lab_task_id': 'lt-173'},
@@ -1823,13 +1824,15 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         idx_home = tmp_path / 'idx-factory-home'
         with Store(idx_home) as idx_store:
             idx_store.create_task({'task_id': 'task-173', 'objective': 'seams-test'})
+            idx_store.put_artifact('task-173', 'lab-package:' + pkg['package_id'], json.dumps(pkg).encode('utf-8'), 'application/json', None)
             idx_store.put_artifact('task-173', f'{req_id}:report.json', json.dumps(report_msg).encode('utf-8'), 'application/json', None)
             idx_store.append_observation(
                 'task-173',
                 {
                     'obs_id': f'{req_id}:report',
                     'kind': 'lab_report',
-                    'values': {'request_id': req_id, 'valid': True, 'verdict': 'pass'},
+                    'values': {'request_id': req_id, 'package_id': pkg['package_id'], 'files': [],
+                               'valid': True, 'verdict': 'pass'},
                     'source_artifacts': [f'{req_id}:report.json'],
                 },
             )

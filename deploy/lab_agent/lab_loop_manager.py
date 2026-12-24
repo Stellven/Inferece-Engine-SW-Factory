@@ -49,6 +49,7 @@ from weakref import WeakValueDictionary
 
 from deploy.lab_agent.device_dispatch import DeviceDispatcher
 from deploy.lab_agent.device_queue import QueueFull
+from deploy.lab_agent.diagnostic_params import STREAMING_LIMITS, VARIANCE_LIMITS, validate_probe_params
 from jiuwenswarm.factory import release as release_mod
 from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
@@ -79,6 +80,7 @@ from jiuwenswarm.factory.lab_packaging import (
     validate_lab_package_v2,
 )
 from jiuwenswarm.factory.lab_screening_wave import LabScreenings
+from jiuwenswarm.factory.redact import sanitize
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
 
@@ -92,6 +94,10 @@ def _derive_request_id(task_id: str, package_id: str, idem_key: str, run_id: str
         except (TypeError, ValueError):
             pass
     return request_id_for(task_id, package_id, idem_key)
+
+
+def _report_attachment_id(request_id: str, ref: dict) -> str:
+    return f"{request_id}:file:{ref['sha256'][:16]}:{ref['name']}"
 
 
 def _package_contract_document(package: dict) -> dict:
@@ -565,8 +571,15 @@ SHARED_VOCABULARY = {
         "default_boundary": "repeat_variance_cv_pct",
         "default_memory_pool": None,
     },
-    "ttft_cv_pct": {
+    "ttft_cv_pct": {  # Historical server-side variance records.
         "unified_term": "ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_cv_pct": {
+        "unified_term": "server_prompt_eval_cv_pct",
         "default_unit": "%",
         "default_timing_source": "server_timings.prompt_ms",
         "default_boundary": "repeat_variance_cv_pct",
@@ -597,13 +610,24 @@ SHARED_VOCABULARY = {
 
 # Optional standalone diagnostic tests (off by default; RSI discovers via GET /v1/experiments and runs via POST /v1/experiments).
 OPTIONAL_DIAGNOSTIC_TESTS: dict[str, dict] = {
+    "streaming_latency": {
+        "id": "streaming_latency",
+        "title": "Streaming Latency",
+        "description": "Time one short stream from send to first nonempty content and completion. Report server prompt evaluation separately.",
+        "default_enabled": False,
+        "default_params": {"n_predict": 12},
+        "limits": STREAMING_LIMITS,
+        "metrics": ["client_ttft_ms", "total_request_duration_ms", "server_prompt_eval_ms"],
+        "requires_tools": [],
+    },
     "repeat_variance": {
         "id": "repeat_variance",
         "title": "Repeat Variance Probe",
-        "description": "Re-run the same prompt sequentially with cache_prompt=false to quantify decode, TTFT, and wall-clock variance (stdev / CV%).",
+        "description": "Warm up once, then measure repeated requests with the same prompt, fixed seed and prompt caching disabled.",
         "default_enabled": False,
         "default_params": {"repeats": 5, "n_predict": 32},
-        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "ttft_cv_pct", "total_request_duration_cv_pct"],
+        "limits": VARIANCE_LIMITS,
+        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "server_prompt_eval_cv_pct", "total_request_duration_cv_pct"],
         "requires_tools": [],
     },
     "long_context_probe": {
@@ -756,26 +780,86 @@ class MeasurementIndex:
             db.execute("CREATE INDEX IF NOT EXISTS idx_meas_task_role ON measurements(task_id, role, engine_id)")
 
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
+        # A failed recheck must also evict any rows from an earlier, successful indexing.
+        db.execute("DELETE FROM measurements WHERE task_id=? AND request_id=?", (task_id, request_id))
         report_aid = f"{request_id}:report.json"
         try:
-            rep_art = store.read_artifact(task_id, report_aid)
-            envelope = json.loads((self.factory_home / rep_art["location"]).read_bytes().decode("utf-8"))
-        except Exception:
-            return 0
-        body = envelope.get("body")
-        if not isinstance(body, dict) or body.get("schema") != "factory.lab-report/1":
+            receipt = store.read(task_id, f"{request_id}:report")
+            values = receipt["values"]
+            if (receipt["kind"] != "lab_report" or values.get("valid") is not True
+                    or values["request_id"] != request_id or report_aid not in receipt["source_artifacts"]):
+                return 0
+            report_bytes = store.artifact_bytes(task_id, report_aid)
+            envelope = json.loads(report_bytes)
+            body = envelope["body"]
+            if (envelope["request_id"] != request_id or body["schema"] != "factory.lab-report/1"
+                    or body["request_id"] != request_id
+                    or body["package_id"] != values["package_id"]):
+                return 0
+            pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + body["package_id"]))
+            contract_doc = _package_contract_document(pkg)
+            if pkg["package_id"] != body["package_id"] or not contract_doc:
+                return 0
+            loop_ext = (contract_doc.get("extensions") or {}).get("factory.lab-loop") or {}
+
+            # Answers on the same thread can carry files with the same names as the report.
+            attached = {ref["name"]: ref for ref in envelope["files"]}
+            report_sha = hashlib.sha256(report_bytes).hexdigest()
+            if "v2_request_id" in values:
+                # V2 receipts pin the envelope and list artifact IDs without duplicating file metadata.
+                if values["report_sha256"] != report_sha:
+                    return 0
+                files = {name: dict(ref, artifact_id=_report_attachment_id(request_id, ref))
+                         for name, ref in attached.items()}
+            else:
+                files = {ref["name"]: ref for ref in values["files"]}
+                if len(files) != len(values["files"]):
+                    return 0
+            if len(attached) != len(envelope["files"]) or files.keys() != attached.keys():
+                return 0
+            for name, ref in files.items():
+                if (ref["artifact_id"] not in receipt["source_artifacts"]
+                        or ref["sha256"] != attached[name]["sha256"] or ref["size"] != attached[name]["size"]):
+                    return 0
+
+            verified = {}
+
+            def read_file(name, limit=None):
+                ref = files[name]
+                if limit is not None and ref["size"] > limit:
+                    raise ValueError("Report attachment exceeds evidence limit")
+                if name not in verified:
+                    data = store.artifact_bytes(task_id, ref["artifact_id"])
+                    if len(data) != ref["size"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+                        raise ValueError("Stored attachment differs from the report")
+                    verified[name] = data
+                return verified[name]
+
+            # Older receipts may predate the linked-evidence checks. Index the exact bytes checked here.
+            if "diagnostic_source" in loop_ext:
+                from jiuwenswarm.factory.lab_observed_report import validate_linked_diagnostics
+                if validate_linked_diagnostics(body, pkg, read_file):
+                    return 0
+            telemetry = {}
+            measurement_record = {}
+            for name in files:
+                if name not in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json", "measurement-record.json"):
+                    continue
+                data = read_file(name)
+                try:
+                    doc = json.loads(data)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                if name != "measurement-record.json":
+                    telemetry = doc
+                elif doc.get("schema") == "factory.lab-measurement-record/1":
+                    measurement_record = doc
+        except (FactoryError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return 0
 
-        report_sha = rep_art["sha256"]
         f_run_id = factory_run_id(str(self.factory_home), task_id)
-        pkg_id = body.get("package_id")
-        pkg = {}
-        if pkg_id:
-            try:
-                pkg = json.loads(store.artifact_bytes(task_id, f"lab-package:{pkg_id}").decode("utf-8"))
-            except Exception:
-                pkg = {}
-        contract_doc = _package_contract_document(pkg)
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
         protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
@@ -796,29 +880,11 @@ class MeasurementIndex:
             or ((admission.get("pack") or {}).get("manifest_sha256"))
         )
 
-        supporting_files = []
-        telemetry = {}
-        measurement_record = {}
-        with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
-            frows = fdb.execute(
-                "SELECT artifact_id, sha256, size, media_type, location FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
-                (task_id, f"{request_id}:file:%"),
-            ).fetchall()
-        for aid, sha, sz, mtype, loc in frows:
-            fname = aid.split(":")[-1]
-            supporting_files.append({"name": fname, "artifact_id": aid, "sha256": sha, "size": sz, "media_type": mtype})
-            if fname in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json"):
-                try:
-                    telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                except Exception:
-                    telemetry = {}
-            elif fname == "measurement-record.json":
-                try:
-                    rec_doc = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                    if isinstance(rec_doc, dict) and rec_doc.get("schema") == "factory.lab-measurement-record/1":
-                        measurement_record = rec_doc
-                except Exception:
-                    measurement_record = {}
+        supporting_files = [
+            dict(name=ref["name"], artifact_id=ref["artifact_id"], sha256=ref["sha256"], size=ref["size"],
+                 media_type=ref.get("media_type") or "application/octet-stream")
+            for ref in files.values()
+        ]
 
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
@@ -920,7 +986,6 @@ class MeasurementIndex:
                 count += 1
             return count
 
-        loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
         deviations_text = str((body.get("sections") or {}).get("deviations") or "").lower()
         is_legacy_sim = (
             exec_info.get("execution_mode") == "simulated_failure"
@@ -1835,9 +1900,12 @@ class NSparkLabManager:
                 continue
             seen.add(diag_id)
             merged_params = dict(catalog[diag_id].get("default_params") or {})
-            if isinstance(extra_params.get(diag_id), dict):
+            if diag_id in extra_params:
+                if not isinstance(extra_params[diag_id], dict):
+                    raise ValueError(f"diagnostic_params[{diag_id!r}] must be an object")
                 merged_params.update(extra_params[diag_id])
             merged_params.update(item_params)
+            validate_probe_params(diag_id, merged_params)
             normalized.append({"id": diag_id, "params": merged_params})
         return normalized
 
@@ -1970,7 +2038,47 @@ class NSparkLabManager:
             self._save_state()
             self._changed.notify_all()
 
+    def _diagnostic_source(self, payload, tests, purpose):
+        """Link an investigation to a verified Manager receipt without replaying its launch settings."""
+        if not {"source_request_id", "source_report_sha256", "diagnostic_question"}.intersection(payload):
+            return None
+        if purpose != "diagnostic_profiling" or not 1 <= len(tests) <= 2:
+            raise ValueError("A report-linked experiment requires one or two diagnostic tests")
+        rid = payload.get("source_request_id")
+        digest = payload.get("source_report_sha256")
+        question = payload.get("diagnostic_question")
+        if (not isinstance(rid, str) or not re.fullmatch(r"labreq-[a-f0-9]{16,64}", rid)
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not isinstance(question, str) or not question.strip() or len(question) > 600):
+            raise ValueError("Expected source_request_id, source_report_sha256 and a question of 1–600 characters")
+        question = question.strip()
+        if sanitize(question) != question:
+            raise ValueError("Remove sensitive content from diagnostic_question")
+        # The public report SHA covers the stored message envelope, including file references.
+        with self._lock:
+            task_id = self.req_custody.get(rid, {}).get("task_id")
+            if not task_id:
+                task_id = next((r["task_id"] for r in self.runs.values() if r.get("request_id") == rid), None)
+        if not task_id:
+            raise ValueError("Unknown diagnostic source request")
+        try:
+            with Store(self.factory_home) as store:
+                observation = store.read(task_id, rid + ":report")
+                envelope = store.read_artifact(task_id, rid + ":report.json")
+        except (FactoryError, OSError) as exc:
+            raise ValueError("Diagnostic source report is unavailable or damaged") from exc
+        if (observation["kind"] != "lab_report" or observation["values"].get("valid") is not True
+                or observation["values"].get("request_id") != rid
+                or envelope["artifact_id"] not in observation["source_artifacts"]
+                or envelope["sha256"] != digest):
+            raise ValueError("Diagnostic source does not match a verified Lab report")
+        return {"request_id": rid, "report_sha256": digest, "question": question}
+
     def submit_experiment(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("lab_loop_ext", {}), dict):
+            raise ValueError("Experiment and lab_loop_ext must be JSON objects")
+        if "diagnostic_source" in payload or "diagnostic_source" in payload.get("lab_loop_ext", {}):
+            raise ValueError("Use the source report fields to link a diagnostic")
         engine_id = None
         if "engine_experiment" in payload:
             from jiuwenswarm.factory.managed_engine_experiment import PROFILE, enrollment
@@ -2027,6 +2135,7 @@ class NSparkLabManager:
             if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                 raise ValueError("The experiment task or contract id is already in use")
 
+        source = self._diagnostic_source(payload, diagnostic_tests, purpose)
         lab_loop_hint = dict(payload.get("lab_loop_ext") or {})
         for key in ("model_id", "model_ref", "simulate_failure"):
             if key in payload and key not in lab_loop_hint:
@@ -2086,10 +2195,15 @@ class NSparkLabManager:
                     proposal_id=payload.get("proposal_id") or run_id,
                     hypothesis_id=payload.get("hypothesis_id") or run_id,
                     diagnostic_tests=[d["id"] for d in diagnostic_tests],
+                    _diagnostic_plan=diagnostic_tests,
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
                     _notification_authorized=engine_id is None)
+                if source:
+                    self.runs[run_id].update(source_request_id=source["request_id"],
+                                             source_report_sha256=source["report_sha256"],
+                                             _diagnostic_source=source)
                 if engine_id:
                     self.runs[run_id]["engine_id"] = engine_id
                 if queued:
@@ -2112,9 +2226,16 @@ class NSparkLabManager:
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
-        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        # Honor the settings admitted before queueing even if the catalog changed on restart.
+        diagnostic_tests = record.get("_diagnostic_plan")
+        if diagnostic_tests is None:
+            diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        lab_loop_ext.pop("diagnostic_tests", None)
+        lab_loop_ext.pop("diagnostic_source", None)
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
+            if source := record.get("_diagnostic_source"):
+                lab_loop_ext["diagnostic_source"] = source
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
         managed = None
         if request := payload.get("engine_experiment"):
@@ -2308,7 +2429,8 @@ class NSparkLabManager:
             report_sha = store.read_artifact(task_id, collected["report_artifact_id"])["sha256"]
             accepted = valid and body["verdict"] == "pass"
             summary = body.get("summary") or "; ".join(collected["problems"])
-            if store.get_task(task_id)["current_decision_rev"] == 0:
+            diagnostic = record.get("purpose") == "diagnostic_profiling"
+            if not diagnostic and store.get_task(task_id)["current_decision_rev"] == 0:
                 store.advance_decision(task_id, 0, dict(action={"type": "accept" if accepted else "reject"},
                                                        evidence_ids=[collected["evidence_id"]],
                                                        reason_for_change=summary))
@@ -2316,7 +2438,8 @@ class NSparkLabManager:
             instructions = record.get("_instructions", {})
             question = instructions.get("diagnosis_question")
             diagnosis = record.get("diagnosis_request")
-            if valid and instructions.get("auto_request_diagnosis", True) and (not accepted or question) and not diagnosis:
+            if (valid and not diagnostic and instructions.get("auto_request_diagnosis", True)
+                    and (not accepted or question) and not diagnosis):
                 try:
                     diagnosis = self.request_diagnosis(request_id=request_id, run_id=record["factory_run_id"],
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
@@ -3285,7 +3408,7 @@ class NSparkLabManager:
             file_art_ids = [report_art_id]
             for ref in attached:
                 fpath = mb.file_path(agent_req_id, ref)
-                aid = f"{agent_req_id}:file:{ref['sha256'][:16]}:{ref['name']}"
+                aid = _report_attachment_id(agent_req_id, ref)
                 store.put_artifact(task_id, aid, fpath, ref.get("media_type") or "application/octet-stream", None)
                 file_art_ids.append(aid)
             obs_id = f"{agent_req_id}:report"
@@ -3388,6 +3511,9 @@ class NSparkLabManager:
         rows = self.index.query(q_params)["measurements"]
         by_req: dict[str, dict] = {}
         for row in rows:
+            # A short diagnostic stream cannot stand in for the measured workload.
+            if (row.get("workload") or "").startswith("diagnostic:"):
+                continue
             if row.get("measurement_status") != "measured" or row.get("value") is None:
                 continue
             rid = row["request_id"]

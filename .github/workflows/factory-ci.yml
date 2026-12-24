@@ -69,7 +69,12 @@ jobs:
             tests/factory/test_gui_wave_objective_model_binding.py \
             tests/factory/test_gemini_model_pool_and_auth_api.py \
             tests/factory/test_rsi_594_nonblocking_boundary_scorecard.py \
-            tests/factory/test_openjiuwen_deep_agent_architecture_guard.py
+            tests/factory/test_openjiuwen_deep_agent_architecture_guard.py \
+            tests/factory/test_scheduler_internal_seams.py \
+            tests/factory/test_scheduler_boundary_parsers.py \
+            tests/factory/test_scheduler_delivery_and_runtime_boundary.py \
+            tests/factory/test_readback_scorecard_and_readonly.py \
+            tests/factory/test_actor_window_and_predictor.py
 
   deterministic-agent-replay:
     runs-on: ubuntu-latest

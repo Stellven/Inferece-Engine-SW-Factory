@@ -721,26 +721,229 @@ def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _ensure_wave_cdr_report(directory, spec, shape, deliveries, board):
+def _normalized_runtime_signature(runtime):
+    if not isinstance(runtime, dict):
+        return (), ()
+    env_map = {}
+    for k, v in (runtime.get('switches') or {}).items():
+        if isinstance(v, bool):
+            env_map[str(k)] = '1' if v else '0'
+    for k, v in (runtime.get('env') or {}).items():
+        env_map[str(k)] = str(v)
+    env = tuple(sorted(env_map.items()))
+    args = runtime.get('args')
+    if isinstance(args, (list, tuple)):
+        launch = tuple(str(x) for x in args)
+    elif isinstance(runtime.get('launch'), dict):
+        pairs = []
+        for flag, val in sorted(runtime['launch'].items()):
+            pairs.extend((str(flag), str(val)))
+        launch = tuple(pairs)
+    else:
+        launch = ()
+    return env, launch
+
+
+def _manifest_row_runtime_signature(row):
+    env = tuple(sorted((str(k), str(v)) for k, v in (row.get('env_flags') or {}).items()))
+    pairs = []
+    for flag, val in sorted((row.get('launch_flags') or {}).items()):
+        pairs.extend((str(flag), str(val)))
+    return env, tuple(pairs)
+
+
+def _match_cdr_manifest_row(manifest, *, source_tree=None, runtime=None, used_indices=None):
+    if not isinstance(manifest, dict):
+        return None, None
+    sources = manifest.get('sources') or {}
+    rows = manifest.get('deliveries') or []
+    used = used_indices if used_indices is not None else set()
+    rt_sig = _normalized_runtime_signature(runtime) if runtime is not None else None
+    tree_matches = []
+    for idx, row in enumerate(rows):
+        if idx in used or not isinstance(row, dict) or 'composition_error' in row:
+            continue
+        skey = row.get('source_key')
+        src = sources.get(skey) if isinstance(skey, str) else None
+        if source_tree is not None and (not isinstance(src, dict) or src.get('tree') != source_tree):
+            continue
+        tree_matches.append((idx, row))
+    if not tree_matches:
+        return None, None
+    if rt_sig is not None:
+        for idx, row in tree_matches:
+            if _manifest_row_runtime_signature(row) == rt_sig:
+                return idx, row
+    return tree_matches[0]
+
+
+def _upstream_cdr_artifacts(store, task_id, nodes, delivery):
+    """Return ``(manifest, report, record)`` for an upstream direct ``combine_cdr`` node, if any."""
+    if not hasattr(store, '_db'):
+        return None, None, None
+    from .scheduler import _host_records
+
+    by_id = {node['node_id']: node for node in nodes}
+    ancestors = set()
+    pending = list(delivery.get('depends_on') or ())
+    while pending:
+        nid = pending.pop()
+        if nid in ancestors:
+            continue
+        ancestors.add(nid)
+        parent = by_id.get(nid)
+        if parent:
+            pending.extend(parent.get('depends_on') or ())
+    if not ancestors:
+        return None, None, None
+
+    def _load_json(info, fallback_path):
+        if isinstance(info, dict) and info.get('id') and hasattr(store, 'artifact_bytes'):
+            try:
+                parsed = json.loads(store.artifact_bytes(task_id, info['id']))
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        if isinstance(fallback_path, str) and fallback_path:
+            path = Path(fallback_path)
+            if path.is_file():
+                try:
+                    parsed = json.loads(path.read_text(encoding='utf-8'))
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+        return None
+
+    for _, record, _ in reversed(_host_records(store, task_id, 'direct_combine_cdr')):
+        if record.get('node_id') not in ancestors:
+            continue
+        artifacts = record.get('artifacts') or {}
+        manifest = _load_json(artifacts.get('manifest'), record.get('manifest_path'))
+        report = _load_json(artifacts.get('report'), record.get('report_path'))
+        if manifest is not None or report is not None:
+            return manifest, report, record
+    return None, None, None
+
+
+def _reconcile_cdr_report(report, deliveries, wave_name, *, manifest=None):
     from . import cdr_pipeline
 
-    try:
-        report = read_object(directory / 'cdr-filter-report.json')
-    except (FileNotFoundError, ValueError):
-        report = {}
-    rows = report.get('matrix')
+    if not isinstance(report, dict) or report.get('schema') != cdr_pipeline.CDR_REPORT_SCHEMA:
+        return None
     funnel = report.get('funnel')
-    matching_report = (
-        report.get('schema') == cdr_pipeline.CDR_REPORT_SCHEMA
-        and report.get('wave_id') == directory.name
-        and isinstance(funnel, dict)
-        and all(type(funnel.get(key)) is int for key in cdr_pipeline.FUNNEL_COUNTS)
-        and isinstance(rows, list)
-        and len(rows) == len(deliveries)
-        and all(isinstance(row, dict) and isinstance(row.get('combo_id'), str)
-                and isinstance(row.get('choices'), dict) for row in rows)
-        and {row['combo_id'] for row in rows} == {row['id'] for row in deliveries}
-    )
+    rows = report.get('matrix')
+    if (not isinstance(funnel, dict)
+            or not all(type(funnel.get(key)) is int for key in cdr_pipeline.FUNNEL_COUNTS)
+            or not isinstance(rows, list)
+            or len(rows) < len(deliveries)
+            or (not deliveries and rows)
+            or not all(isinstance(row, dict) and isinstance(row.get('combo_id'), str)
+                       and isinstance(row.get('choices'), dict) for row in rows)):
+        return None
+    by_combo = {row['combo_id']: idx for idx, row in enumerate(rows)}
+    if len(by_combo) != len(rows):
+        return None
+
+    used_rows = set()
+    used_manifest = set()
+    mapped = []
+    report_wave = report.get('wave_id')
+    for pos, delivery in enumerate(deliveries, start=1):
+        did = delivery['id']
+        matched_idx = None
+        for candidate_id in (did, delivery.get('cdr_combo_id'), delivery.get('original_combo_id')):
+            if isinstance(candidate_id, str) and candidate_id in by_combo and by_combo[candidate_id] not in used_rows:
+                matched_idx = by_combo[candidate_id]
+                break
+        if matched_idx is None and isinstance(delivery.get('choices'), dict):
+            skey = delivery.get('cdr_source_key')
+            for idx, row in enumerate(rows):
+                if idx in used_rows:
+                    continue
+                if row.get('choices') == delivery['choices'] and (skey is None or row.get('source_key') == skey):
+                    matched_idx = idx
+                    break
+        if matched_idx is None and isinstance(manifest, dict):
+            head_tree = (delivery.get('source') or {}).get('head_tree')
+            midx, mrow = _match_cdr_manifest_row(
+                manifest, source_tree=head_tree, runtime=delivery.get('runtime'), used_indices=used_manifest,
+            )
+            if midx is not None and mrow is not None:
+                cid = mrow.get('combo_id')
+                if isinstance(cid, str) and cid in by_combo and by_combo[cid] not in used_rows:
+                    used_manifest.add(midx)
+                    matched_idx = by_combo[cid]
+        if (matched_idx is None and len(rows) == len(deliveries)
+                and isinstance(report_wave, str) and report_wave):
+            positional_id = f'{report_wave}-{pos}'
+            idx = by_combo.get(positional_id)
+            if idx is not None and idx not in used_rows:
+                d_choices = delivery.get('choices')
+                if d_choices is None or rows[idx].get('choices') == d_choices:
+                    matched_idx = idx
+        if matched_idx is None:
+            return None
+        used_rows.add(matched_idx)
+        row_copy = json.loads(json.dumps(rows[matched_idx]))
+        if row_copy['combo_id'] != did:
+            row_copy.setdefault('original_combo_id', row_copy['combo_id'])
+            row_copy['combo_id'] = did
+        mapped.append(row_copy)
+
+    reconciled = json.loads(json.dumps(report))
+    reconciled['wave_id'] = wave_name
+    reconciled['matrix'] = mapped
+    return reconciled
+
+
+def _ensure_wave_cdr_report(directory, spec, shape, deliveries, board, *, source_report=None):
+    from . import cdr_pipeline
+
+    candidates = []
+    if isinstance(source_report, dict):
+        candidates.append(source_report)
+    try:
+        candidates.append(read_object(directory / 'cdr-filter-report.json'))
+    except (FileNotFoundError, ValueError):
+        pass
+    seen_paths = set()
+    report_paths = []
+    seen_inline = set()
+    for delivery in deliveries:
+        rpath = delivery.get('cdr_report_path')
+        if isinstance(rpath, str) and rpath and rpath not in seen_paths:
+            seen_paths.add(rpath)
+            report_paths.append(rpath)
+            try:
+                candidates.append(read_object(Path(rpath)))
+            except (FileNotFoundError, ValueError, OSError):
+                pass
+        inline_rep = delivery.get('cdr_report')
+        if isinstance(inline_rep, dict) and id(inline_rep) not in seen_inline:
+            seen_inline.add(id(inline_rep))
+            candidates.append(inline_rep)
+    manifest = None
+    for mpath in (
+        directory / 'cdr-composed-manifest.json',
+        *(Path(p).with_name('cdr-composed-manifest.json') for p in report_paths),
+    ):
+        try:
+            manifest = read_object(mpath)
+            break
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+
+    report = None
+    for candidate in candidates:
+        reconciled = _reconcile_cdr_report(candidate, deliveries, directory.name, manifest=manifest)
+        if reconciled is not None:
+            report = reconciled
+            break
+
+    matching_report = report is not None
+    rows = report.get('matrix') if matching_report else []
     if not matching_report or any(not _speed(row.get('predicted_tok_s')) for row in rows):
         fallback = cdr_pipeline.run_cdr_filter_pipeline(
             deliveries, wave_id=directory.name, target_profile=spec['target_profile'],
@@ -757,6 +960,98 @@ def _ensure_wave_cdr_report(directory, spec, shape, deliveries, board):
     report = cdr_pipeline.attach_lab_effectiveness(report, board['results'])
     cdr_pipeline.write_cdr_artifacts(directory, report)
     return report
+
+
+def _calibrate_wave_predictor(store, task_id, spec, cdr_report, board, *, full_gpu=True):
+    """Feed certified Lab stock and passing candidate measurements back into perf_predictor."""
+    import inspect
+    from . import perf_predictor
+    from .store import NotFound
+
+    target_profile = spec.get('target_profile') or BLUEZONE
+    wave = (cdr_report or {}).get('wave_id') or spec.get('wave_id') or task_id
+    try:
+        store.get_task(task_id)
+    except NotFound:
+        if spec.get('campaign_id') == task_id:
+            _ensure_campaign_task(store, spec)
+        else:
+            return None
+
+    cal_kind_fn = getattr(perf_predictor, '_calibration_kind', None)
+    kind = cal_kind_fn(target_profile) if callable(cal_kind_fn) else getattr(
+        perf_predictor, 'CALIBRATION_KIND', 'predictor_calibration',
+    )
+    existing_ids = {
+        row[0] for row in store._db.execute(
+            '''SELECT json_extract("values", '$.last_request_id') FROM observations WHERE kind=?''',
+            (kind,),
+        ).fetchall()
+        if row[0]
+    }
+    pack = spec.get('prediction_pack') or {'quant_family': spec.get('weight_quant')}
+    updated = None
+
+    def _supports_kw(fn, name):
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _latest_cal():
+        if _supports_kw(perf_predictor.latest_calibration, 'target_profile'):
+            return perf_predictor.latest_calibration(store, target_profile=target_profile)
+        return perf_predictor.latest_calibration(store)
+
+    def _predict_stock(cal):
+        kw = {'full_gpu': full_gpu}
+        if _supports_kw(perf_predictor.predict_candidate, 'target_profile'):
+            kw['target_profile'] = target_profile
+        if _supports_kw(perf_predictor.predict_candidate, 'calibration'):
+            kw['calibration'] = cal
+        return perf_predictor.predict_candidate(pack, **kw)['predicted_decode_tok_s']
+
+    def _run_calibrate(req_id, pred_tok_s, meas_tok_s):
+        kw = {
+            'predicted_decode_tok_s': float(pred_tok_s),
+            'measured_decode_tok_s': float(meas_tok_s),
+            'full_gpu': full_gpu,
+        }
+        if _supports_kw(perf_predictor.calibrate_predictor, 'target_profile'):
+            kw['target_profile'] = target_profile
+        return perf_predictor.calibrate_predictor(store, task_id, req_id, **kw)
+
+    results = (board or {}).get('results') or ()
+    stock = next(
+        (row for row in results if row.get('role') == 'baseline'
+         and row.get('parity') is True and _speed(row.get('decode_tok_s'))),
+        None,
+    )
+    if stock is not None:
+        stock_req = f'{wave}:stock'
+        if stock_req not in existing_ids:
+            cal = _latest_cal()
+            pred_stock = _predict_stock(cal)
+            if _speed(pred_stock):
+                updated = _run_calibrate(stock_req, pred_stock, stock['decode_tok_s'])
+                existing_ids.add(stock_req)
+
+    for row in (cdr_report or {}).get('matrix') or ():
+        if not isinstance(row, dict) or row.get('parity') is not True:
+            continue
+        cid = row.get('combo_id')
+        pred = row.get('predicted_tok_s')
+        actual = row.get('actual_tok_s')
+        if not isinstance(cid, str) or not cid or not _speed(pred) or not _speed(actual):
+            continue
+        cand_req = f'{wave}:{cid}'
+        if cand_req in existing_ids:
+            continue
+        updated = _run_calibrate(cand_req, pred, actual)
+        existing_ids.add(cand_req)
+
+    return updated or _latest_cal()
 
 
 def _source_quality_required(package):
@@ -1282,61 +1577,91 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
     if nodes is None:
         nodes = all_nodes
     deliveries = []
+    custody_all = getattr(lab_manager, 'custody_receipts', None)
+    seen = set()
     for node in nodes:
         if node.get('kind') != 'deliver' or node.get('state') != 'done':
             continue
-        custody = lab_manager.custody_receipt(store, task, node, node['evidence_ids'])
-        if not custody:
+        if callable(custody_all):
+            custodies = list(custody_all(store, task, node, node['evidence_ids']) or ())
+        else:
+            single = lab_manager.custody_receipt(store, task, node, node['evidence_ids'])
+            custodies = [single] if single else []
+        if not custodies:
             raise ValueError('Completed Scheduler delivery is missing current Lab custody evidence')
-        custody_row = store.read(task_id, custody)
-        package_id = custody_row['values']['package_id']
-        package = json.loads(store.artifact_bytes(task_id, f'lab-package:{package_id}'))
-        selected = package['lab_task']['arms']
-        candidate_arms = [arm['id'] for arm in package['contract']['document']['arms']
-                          if arm['role'] in {'candidate', 'combined'} and arm['id'] in selected]
-        if not candidate_arms:
-            raise ValueError('Lab custody package has no candidate source delivery')
-        for arm in candidate_arms:
-            subject = package['subjects'][selected[arm]['subject']]
-            identity = subject.get('identity') or {}
-            artifact_id = identity.get('artifact_id')
-            if not artifact_id or subject.get('kind') != 'source':
-                raise ValueError('Lab custody does not identify a candidate source bundle')
-            artifact = store.read_artifact(task_id, artifact_id)
-            path = (store.home / artifact['location']).resolve(strict=True)
-            if not path.is_relative_to(store.home.resolve()) or not path.is_file():
-                raise ValueError('Lab source bundle escapes the Factory store')
-            if lab_build.sha256_file(path) != artifact['sha256']:
-                raise ValueError('Lab source bundle differs from its stored digest')
-            document = lab_build.read_bundle(path)
-            if document['recipe'] != 'source-only' or document.get('extra_flags') or document.get('deps'):
-                raise ValueError('Bluezone lab expects a source-only bundle with the operator build recipe')
-            source = document['source']
-            if not source.get('base_bundle'):
-                raise ValueError('Bluezone source deliveries must ship the pinned Git base bundle')
-            if any(source[key] != identity[key] for key in ('base_commit', 'head_tree')):
-                raise ValueError('Lab source bundle differs from the admitted source identity')
-            if not all(lab_build.COMMIT.fullmatch(source[key]) for key in ('base_commit', 'head_tree')):
-                raise ValueError('Lab source bundle must identify exact Git objects')
-            row = dict(
-                source=source, bundle=path, bundle_sha256=artifact['sha256'],
-                package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
-                custody_id=custody,
-                runtime=bluezone_screen.arm_runtime(selected[arm]),
-                gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
-            )
-            if scorecard:
-                owners = _scorecard_owners(
-                    store, task, all_nodes, node,
-                    source_head_tree=source.get('head_tree'),
+        manifest, cdr_report, cdr_record = _upstream_cdr_artifacts(store, task_id, all_nodes, node)
+        used_manifest = set()
+        for custody in custodies:
+            custody_row = store.read(task_id, custody)
+            package_id = custody_row['values']['package_id']
+            package = json.loads(store.artifact_bytes(task_id, f'lab-package:{package_id}'))
+            selected = package['lab_task']['arms']
+            candidate_arms = [arm['id'] for arm in package['contract']['document']['arms']
+                              if arm['role'] in {'candidate', 'combined'} and arm['id'] in selected]
+            if not candidate_arms:
+                raise ValueError('Lab custody package has no candidate source delivery')
+            for arm in candidate_arms:
+                key = (package_id, arm)
+                if key in seen:
+                    continue
+                seen.add(key)
+                subject = package['subjects'][selected[arm]['subject']]
+                identity = subject.get('identity') or {}
+                artifact_id = identity.get('artifact_id')
+                if not artifact_id or subject.get('kind') != 'source':
+                    raise ValueError('Lab custody does not identify a candidate source bundle')
+                artifact = store.read_artifact(task_id, artifact_id)
+                path = (store.home / artifact['location']).resolve(strict=True)
+                if not path.is_relative_to(store.home.resolve()) or not path.is_file():
+                    raise ValueError('Lab source bundle escapes the Factory store')
+                if lab_build.sha256_file(path) != artifact['sha256']:
+                    raise ValueError('Lab source bundle differs from its stored digest')
+                document = lab_build.read_bundle(path)
+                if document['recipe'] != 'source-only' or document.get('extra_flags') or document.get('deps'):
+                    raise ValueError('Bluezone lab expects a source-only bundle with the operator build recipe')
+                source = document['source']
+                if not source.get('base_bundle'):
+                    raise ValueError('Bluezone source deliveries must ship the pinned Git base bundle')
+                if any(source[key] != identity[key] for key in ('base_commit', 'head_tree')):
+                    raise ValueError('Lab source bundle differs from the admitted source identity')
+                if not all(lab_build.COMMIT.fullmatch(source[key]) for key in ('base_commit', 'head_tree')):
+                    raise ValueError('Lab source bundle must identify exact Git objects')
+                arm_rt = bluezone_screen.arm_runtime(selected[arm])
+                row = dict(
+                    source=source, bundle=path, bundle_sha256=artifact['sha256'],
+                    package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
+                    custody_id=custody,
+                    runtime=arm_rt,
+                    gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
                 )
-                row.update(
-                    arm=arm,
-                    task_id=task_id,
-                    cc_scorecard_owner=owners[0] if len(owners) == 1 else None,
-                    cc_scorecard_owners=owners,
-                )
-            deliveries.append(row)
+                if manifest is not None:
+                    midx, mrow = _match_cdr_manifest_row(
+                        manifest, source_tree=source['head_tree'], runtime=arm_rt, used_indices=used_manifest,
+                    )
+                    if midx is not None and mrow is not None:
+                        used_manifest.add(midx)
+                        if isinstance(mrow.get('combo_id'), str):
+                            row['cdr_combo_id'] = mrow['combo_id']
+                        if isinstance(mrow.get('source_key'), str):
+                            row['cdr_source_key'] = mrow['source_key']
+                        if isinstance(mrow.get('choices'), dict):
+                            row['choices'] = dict(mrow['choices'])
+                if isinstance(cdr_record, dict) and isinstance(cdr_record.get('report_path'), str):
+                    row['cdr_report_path'] = cdr_record['report_path']
+                elif isinstance(cdr_report, dict):
+                    row['cdr_report'] = cdr_report
+                if scorecard:
+                    owners = _scorecard_owners(
+                        store, task, all_nodes, node,
+                        source_head_tree=source.get('head_tree'),
+                    )
+                    row.update(
+                        arm=arm,
+                        task_id=task_id,
+                        cc_scorecard_owner=owners[0] if len(owners) == 1 else None,
+                        cc_scorecard_owners=owners,
+                    )
+                deliveries.append(row)
     return deliveries
 
 
@@ -2377,11 +2702,20 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     source = contender['source']
     commit = await asyncio.to_thread(_retain_winner_source, directory, contender)
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
-    _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
+    wave_cdr_report = _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
     scorecard_warning = None
     if managed:
         scorecard_warning = _safe_update_cc_scorecard(directory, spec, deliveries, board['results'],
                                                       certified=True, handoff=handoff, board=board)
+        with Store(campaign_home) as campaign_store:
+            _calibrate_wave_predictor(
+                campaign_store,
+                spec['campaign_id'],
+                prediction_spec,
+                wave_cdr_report,
+                board,
+                full_gpu=bool(model_fully_resident if model_fully_resident is not None else True),
+            )
     refs = dispatch.get('kernel_profiles', {})
     winner_ref = refs.get(winner['id'])
     if enrollment is not None and winner_ref:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 import time
@@ -34,6 +35,7 @@ from jiuwenswarm.factory import (
 )
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.redact import sanitize
+from jiuwenswarm.factory.store import Store
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import read_json_body
 
 DEV_PROXY_PORT = '5175'  # the local web port: the dev proxy forwards from it to a loopback backend
@@ -151,12 +153,9 @@ class FactorySchedulerService:
             meta = _read_json(folder / 'planner_handoff' / 'metadata.json') or {}
             tid = meta.get('task_id')
             if not tid:
-                ctrl = Controller(folder)
-                try:
-                    rows = ctrl.store._db.execute('SELECT task_id FROM tasks ORDER BY created DESC LIMIT 1').fetchall()
+                with Store.open_readonly(folder) as store:
+                    rows = store._db.execute('SELECT task_id FROM tasks ORDER BY created DESC LIMIT 1').fetchall()
                     tid = rows[0][0] if rows else None
-                finally:
-                    ctrl.store.close()
             if not tid:
                 continue
             rid = scheduler_handoff.compute_run_id(folder, tid)
@@ -249,13 +248,10 @@ class FactorySchedulerService:
     def listing(self) -> dict[str, Any]:
         rows = []
         for rid, folder, tid, meta in self._homes():
-            ctrl = Controller(folder)
-            try:
-                nw = scheduler.next_work(ctrl.store, tid)
-                paused = run_pause.current(ctrl.store, tid)
-                finals = scheduler.recorded_finals(ctrl.store, tid)
-            finally:
-                ctrl.store.close()
+            with Store.open_readonly(folder) as store:
+                nw = scheduler.next_work(store, tid)
+                paused = run_pause.current(store, tid)
+                finals = scheduler.recorded_finals(store, tid)
             rows.append({
                 'run_id': rid,
                 'task_id': tid,
@@ -280,7 +276,7 @@ class FactorySchedulerService:
 
     def _extract_final_outputs(
         self,
-        ctrl: Controller,
+        ctrl: Controller | Store,
         folder: Path,
         tid: str,
         run_id: str,
@@ -288,7 +284,7 @@ class FactorySchedulerService:
         nw: dict[str, Any],
         paused: Any,
     ) -> dict[str, Any]:
-        store = ctrl.store
+        store = getattr(ctrl, 'store', ctrl)
         # 1. Sealed Release (`factory.release/1`)
         release_view: dict[str, Any] | None = None
         rel_row = store._db.execute(
@@ -553,13 +549,11 @@ class FactorySchedulerService:
 
     def run_record(self, run_id: str) -> dict[str, Any]:
         folder, tid, _ = self._resolve(run_id)
-        ctrl = Controller(folder)
-        try:
-            doc = run_record_mod.run_record(ctrl.store, tid)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        finally:
-            ctrl.store.close()
+        with Store.open_readonly(folder) as store:
+            try:
+                doc = run_record_mod.run_record(store, tid)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
         return sanitize(doc)
 
     def detail(self, run_id: str) -> dict[str, Any]:
@@ -571,25 +565,22 @@ class FactorySchedulerService:
             for n in ((node_contract.from_contract(handoff_contract) or {}).get('nodes') or [])
         }
 
-        ctrl = Controller(folder)
-        try:
-            task = ctrl.store.get_task(tid)
-            nw = scheduler.next_work(ctrl.store, tid)
-            live_graph = taskgraph.plan_get(ctrl.store, tid)
-            paused = run_pause.current(ctrl.store, tid)
-            finals = scheduler.recorded_finals(ctrl.store, tid)
-            turns = scheduler.turn_outcomes(ctrl.store, tid)
-            refusal_rows = ctrl.store._db.execute(
+        with Store.open_readonly(folder) as store:
+            task = store.get_task(tid)
+            nw = scheduler.next_work(store, tid)
+            live_graph = taskgraph.plan_get(store, tid)
+            paused = run_pause.current(store, tid)
+            finals = scheduler.recorded_finals(store, tid)
+            turns = scheduler.turn_outcomes(store, tid)
+            refusal_rows = store._db.execute(
                 'SELECT obs_id, "values", created FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
                 (tid, scheduler.REFUSAL_KIND),
             ).fetchall()
-            attempts_rows = ctrl.store._db.execute(
+            attempts_rows = store._db.execute(
                 'SELECT attempt_id, kind, state, started FROM attempts WHERE task_id=? ORDER BY rowid DESC LIMIT 25',
                 (tid,),
             ).fetchall()
-            final_outputs = self._extract_final_outputs(ctrl, folder, tid, run_id, meta, nw, paused)
-        finally:
-            ctrl.store.close()
+            final_outputs = self._extract_final_outputs(store, folder, tid, run_id, meta, nw, paused)
 
         latest_final_by_node: dict[str, dict[str, Any]] = {}
         for rec in finals:
@@ -661,13 +652,11 @@ class FactorySchedulerService:
 
     def node_brief(self, run_id: str, node_id: str) -> dict[str, Any]:
         folder, tid, _ = self._resolve(run_id)
-        ctrl = Controller(folder)
-        try:
-            brief = scheduler.finalize_brief(ctrl.store, tid, node_id)
-        except ValueError as exc:
-            raise HTTPException(404, str(exc)) from None
-        finally:
-            ctrl.store.close()
+        with Store.open_readonly(folder) as store:
+            try:
+                brief = scheduler.finalize_brief(store, tid, node_id)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
         return sanitize(brief)
 
     def finalize(self, run_id: str, payload: Any) -> dict[str, Any]:
@@ -699,10 +688,13 @@ class FactorySchedulerService:
         folder, tid, _ = self._resolve(run_id)
         if run_id in self.active_controllers:
             raise HTTPException(409, 'Controller is already running for this scheduled task')
-        ctrl_probe = Controller(folder)
-        try:
-            task = ctrl_probe.store.get_task(tid)
-            if not ctrl_probe.has_session(tid):
+        with Store.open_readonly(folder) as store:
+            task = store.get_task(tid)
+            has_session = (
+                bool(re.fullmatch(r'[A-Za-z0-9_-]+', tid))
+                and (folder / 'sessions' / f'{tid}.state.json').is_file()
+            )
+            if not has_session:
                 if self.scheduler_runner is None:
                     from jiuwenswarm.factory.scheduler_agent import unavailable
                     if missing := unavailable(folder, tid):
@@ -711,12 +703,10 @@ class FactorySchedulerService:
                 if self.controller_facade is None:
                     from jiuwenswarm.factory.node_worker import worker_start_problem
                     from jiuwenswarm.factory.scheduler import next_work
-                    if problem := worker_start_problem(folder, next_work(ctrl_probe.store, tid)):
+                    if problem := worker_start_problem(folder, next_work(store, tid)):
                         raise HTTPException(503, {'message': 'The Factory worker is not ready for this run',
                                                   'problems': [problem]})
             grants = list(task.get('allowed_effects') or ['workspace.read', 'workspace.write', 'process.exec'])
-        finally:
-            ctrl_probe.store.close()
 
         async def go():
             ctrl = Controller(

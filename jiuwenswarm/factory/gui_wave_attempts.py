@@ -24,6 +24,7 @@ _REMEDIES = {
     'intent_ontology_not_ready': 'Intent Compiler target spec or ontology is not ready on this worker. Check the target profile and workspace ontology directory.',
     'planner_rejected': 'Planner rejected the plan. Check the graph requirements and delivery budget.',
     'planner_failed': 'Planning failed. Check the retained Planner status and proof setup.',
+    'planner_awaiting_cc': 'Planner awaiting missing capability capsules',
     'planner_java_unavailable': 'Check the worker Java runtime and FACTORY_JAVA.',
     'planner_tlc_unavailable': 'Check FACTORY_TLA2TOOLS and the worker temporary directory.',
     'model_endpoint_unavailable': 'Configure FACTORY_AGENT_OPENAI_BASE_URL for the worker.',
@@ -320,6 +321,8 @@ def with_history(root, campaign, *, managed=False):
         view['iterations'] = []
         for iteration in campaign.get('iterations', []):
             item = {'note': '', 'best_decode_tok_s': None, **iteration}
+            raw_note = item.get('note')
+            item['note'] = raw_note if isinstance(raw_note, str) else ('' if raw_note is None else str(raw_note))
             if item.get('status') == 'failed' and item['note']:
                 item['note'] = public_error(item['note'])
             view['iterations'].append(item)

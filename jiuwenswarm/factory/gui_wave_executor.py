@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ from .redact import sanitize
 from . import bluezone_screen
 
 BLUEZONE = 'bluezone-sm89'
+_LOG = logging.getLogger(__name__)
 BUILTIN_WORKER = (sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor')
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
 WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
@@ -369,6 +371,7 @@ class WaveExecutor:
         self._process_lock = threading.Lock()
         self._processes: dict[str, tuple[subprocess.Popen, Path, str | None]] = {}
         self._cancelled_campaigns: set[str] = set()
+        self._cancel_errors: dict[str, str] = {}
         self._closed = False
 
     @staticmethod
@@ -506,22 +509,32 @@ class WaveExecutor:
         for root in roots:
             dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id), cancelled=cancelled)
 
-    def cancel(self, campaign_id: str, *, grace_s: float = 3.0) -> bool:
+    def cancel(self, campaign_id: str, *, grace_s: float = 3.0) -> dict[str, object]:
         with self._process_lock:
             entry = self._processes.pop(campaign_id, None)
             if entry is None:
-                return False
+                return {'cancelled': False, 'abandon_error': None}
             self._cancelled_campaigns.add(campaign_id)
+            self._cancel_errors.pop(campaign_id, None)
         proc, directory, attempt_id = entry
         try:
             self._terminate_graceful(proc, grace_s=grace_s)
         finally:
             self._clear_worker_pid(directory)
+        abandon_error: str | None = None
         try:
             self._abandon_dispatch(directory, attempt_id, cancelled=True)
-        except (OSError, sqlite3.Error, ValueError):
-            pass
-        return True
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            abandon_error = sanitize(f'{type(exc).__name__}: {exc}')[:240]
+            with self._process_lock:
+                self._cancel_errors[campaign_id] = abandon_error
+            _LOG.warning(
+                'WaveExecutor.cancel failed to abandon dispatch for campaign %s (attempt=%s): %s',
+                campaign_id,
+                attempt_id,
+                abandon_error,
+            )
+        return {'cancelled': True, 'abandon_error': abandon_error}
 
     def was_cancelled(self, campaign_id: str) -> bool:
         with self._process_lock:

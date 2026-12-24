@@ -493,7 +493,7 @@ def main() -> None:
         studio_url=args.studio_url or None,
         lab_url=args.lab_url or None,
         lab_queue_token_file=args.lab_queue_token_file,
-        rsi_url=args.rsi_url or None,
+        rsi_url=args.rsi_url,
         rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
         extra_stores=extra_store_list,
         read_only=not args.allow_writes,

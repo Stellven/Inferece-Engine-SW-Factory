@@ -1248,7 +1248,7 @@ def test_read_deployment_provenance_scrubs_embedded_secrets_and_handles_nongit_f
             'schema': 'e2e-deploy-manifest/1',
             'release': 'rel-598',
             'base_sha': 'd7b89baf2',
-            'dist_source': '/home/tcpuser01/private/dist',
+            'dist_source': '/home/testuser/private/dist',
             'merged_prs': [598],
             'secret_key': 'sk-must-not-appear-at-all',
         }),
@@ -1259,7 +1259,7 @@ def test_read_deployment_provenance_scrubs_embedded_secrets_and_handles_nongit_f
     assert dep['host'] == 'test-host'
     assert dep['port'] == 19216
     assert dep['read_only'] is False
-    assert '/home/tcpuser01' not in (dep['dist_source'] or '')
+    assert '/home/testuser' not in (dep['dist_source'] or '')
     assert 'sk-must-not-appear-at-all' not in json.dumps(dep)
 
     empty_dir = tmp_path / 'no-git-dir'
@@ -1443,5 +1443,947 @@ def test_cross_language_cockpit_api_attempt_enums_guard(
             _assert_valid_attempt(row)
     with open(completed_wave / 'wave-result.json', encoding='utf-8') as _f:
         assert json.load(_f)['status'] == 'completed'
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 1: #610 opaque task IDs, queue filter_qs, queue auth
+# ---------------------------------------------------------------------------
+
+def test_pr610_opaque_task_id_campaign_wave_filter_queue_qs_and_queue_auth(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Simulate Lab Manager #610 with opaque task IDs:
+    - Preserve verified campaign_id, wave_id, and target_profile through aggregation so
+      collect() recheck keeps the matching row (1 row + 1 receipt, zero unrelated detail probes).
+    - Forward filter_qs to /v1/queue.
+    - Match /v1/queue without query string when applying queue_token auth.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    req_match = 'labreq-opaque111122223333'
+    req_other = 'labreq-opaque444455556666'
+    cid_match = 'crun-opaque000001'
+    wid_match = 'gui-wave-crun-opaque000001-iter1'
+    cid_other = 'crun-opaque000002'
+    wid_other = 'gui-wave-crun-opaque000002-iter1'
+    recorded: list[tuple[str, dict[str, list[str]], str | None]] = []
+
+    all_deliveries = [
+        {
+            'request_id': req_match,
+            'task_id': 'opaque-task-001',
+            'campaign_id': cid_match,
+            'wave_id': wid_match,
+            'target_profile': 'bluezone-sm89',
+            'state': 'reported',
+        },
+        {
+            'request_id': req_other,
+            'task_id': 'opaque-task-002',
+            'campaign_id': cid_other,
+            'wave_id': wid_other,
+            'target_profile': 'spark-gb10',
+            'state': 'reported',
+        },
+    ]
+
+    class OpaqueLab610Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            parsed = urlsplit(self.path)
+            qs = parse_qs(parsed.query)
+            auth = self.headers.get('Authorization')
+            recorded.append((parsed.path, qs, auth))
+            path = parsed.path
+            if path == '/v1/health':
+                return self._send(200, {'status': 'ok', 'role': 'factory'})
+            if path == '/v1/targets':
+                return self._send(200, {
+                    'targets': [
+                        {'target_id': 'bluezone-01', 'profile': 'bluezone-sm89', 'enabled': True, 'readiness': {'ready': True}},
+                        {'target_id': 'tpc-spark-001', 'profile': 'spark-gb10', 'enabled': True, 'readiness': {'ready': True}},
+                    ],
+                })
+            if path == '/v1/queue':
+                if auth not in {'Bearer full-lab-tok', 'Bearer queue-viewer-tok'}:
+                    return self._send(401, {'error': 'queue auth required'})
+                want_c = (qs.get('campaign_id') or [None])[0]
+                want_w = (qs.get('wave_id') or [None])[0]
+                filtered = [
+                    d for d in all_deliveries
+                    if (not want_c or d['campaign_id'] == want_c)
+                    and (not want_w or d['wave_id'] == want_w)
+                ]
+                return self._send(200, {
+                    'deliveries': filtered,
+                    'devices': [
+                        {
+                            'target_id': 'bluezone-01',
+                            'profile': 'bluezone-sm89',
+                            'state': 'idle',
+                            'queue_depth': 0,
+                            'gpu_uuid': 'GPU-opaque-1',
+                            'lease_owner': None,
+                            'free_vram_bytes': 12 << 30,
+                            'observed_at': '2026-12-24T12:00:00Z',
+                        },
+                    ],
+                    'pending': [],
+                })
+            if path == '/v1/requests':
+                if auth != 'Bearer full-lab-tok':
+                    return self._send(401, {'error': 'full token required'})
+                return self._send(200, {
+                    'requests': [
+                        {
+                            'request_id': req_match,
+                            'campaign_id': cid_match,
+                            'wave_id': wid_match,
+                            'target_profile': 'bluezone-sm89',
+                        },
+                        {
+                            'request_id': req_other,
+                            'campaign_id': cid_other,
+                            'wave_id': wid_other,
+                            'target_profile': 'spark-gb10',
+                        },
+                    ],
+                })
+            if path == '/v1/runs':
+                return self._send(200, {
+                    'runs': [
+                        {
+                            'run_id': 'opaque-run-001',
+                            'task_id': 'opaque-task-001',
+                            'factory_run_id': 'opaque-frun-001',
+                            'campaign_id': cid_match,
+                            'wave_id': wid_match,
+                            'target_id': 'bluezone-01',
+                            'target_profile': 'bluezone-sm89',
+                            'request_id': req_match,
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                        {
+                            'run_id': 'opaque-run-002',
+                            'task_id': 'opaque-task-002',
+                            'factory_run_id': 'opaque-frun-002',
+                            'campaign_id': cid_other,
+                            'wave_id': wid_other,
+                            'target_id': 'tpc-spark-001',
+                            'target_profile': 'spark-gb10',
+                            'request_id': req_other,
+                            'state': 'reported',
+                            'outcome': 'completed',
+                            'report_valid': True,
+                        },
+                    ],
+                })
+            if path == '/v1/measurements':
+                return self._send(200, {'measurements': []})
+            if path == '/v1/retries':
+                return self._send(200, {'retries': []})
+            if path == f'/v1/requests/{req_match}/package':
+                # Completely opaque task_id & run_id with zero campaign/wave tokens
+                return self._send(200, {
+                    'schema': 'factory.lab-package/1',
+                    'package_id': 'pkg-opaque-1',
+                    'origin': {'task_id': 'opaque-task-001', 'run_id': 'opaque-frun-001'},
+                    'release': {'digest': '1' * 64},
+                })
+            if path == f'/v1/requests/{req_other}/package':
+                return self._send(200, {
+                    'schema': 'factory.lab-package/1',
+                    'package_id': 'pkg-opaque-2',
+                    'origin': {'task_id': 'opaque-task-002', 'run_id': 'opaque-frun-002'},
+                    'release': {'digest': '2' * 64},
+                })
+            if path.endswith('/messages'):
+                return self._send(200, {'messages': [], 'invalid': []})
+            if path.endswith('/diagnoses'):
+                return self._send(200, {'messages': []})
+            return self._send(404, {'error': 'not found'})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), OpaqueLab610Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+        app = FastAPI()
+        service = FactoryCockpitService(
+            lab_adapter=LabBridgeAdapter(manager_url=lab_url, token='full-lab-tok'),
+        )
+        attach_cockpit_routes(app, service)
+        client = TestClient(app)
+
+        for params, expected_key, expected_val in (
+            ({'campaign_id': cid_match}, 'campaign_id', cid_match),
+            ({'wave_id': wid_match}, 'wave_id', wid_match),
+        ):
+            recorded.clear()
+            resp = client.get('/api/factory/cockpit/lab/requests', params=params)
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+            assert [r['request_id'] for r in data['requests']] == [req_match], (
+                f'Opaque filter {params} dropped or leaked rows: {data["requests"]}'
+            )
+            row = data['requests'][0]
+            assert row['campaign_id'] == cid_match
+            assert row['wave_id'] == wid_match
+            assert row['target_profile'] == 'bluezone-sm89'
+            assert len(data['queue']['deliveries']) == 1
+            assert data['queue']['deliveries'][0]['request_id'] == req_match
+
+            queue_calls = [(qs, auth) for p, qs, auth in recorded if p == '/v1/queue']
+            assert len(queue_calls) == 1
+            assert queue_calls[0][0].get(expected_key) == [expected_val]
+
+            unrelated_probes = [p for p, _, _ in recorded if req_other in p]
+            assert unrelated_probes == [], f'Unrelated detail probes fired: {unrelated_probes}'
+
+        # Queue-token viewer: query string on /v1/queue must still receive Bearer queue_token
+        recorded.clear()
+        viewer = LabBridgeAdapter(manager_url=lab_url, queue_token='queue-viewer-tok')
+        viewed = viewer.collect(campaign_id=cid_match)
+        assert viewed['gateway_capabilities']['queue'] is True
+        queue_calls = [(qs, auth) for p, qs, auth in recorded if p == '/v1/queue']
+        assert queue_calls == [({'campaign_id': [cid_match]}, 'Bearer queue-viewer-tok')]
+        assert viewed['queue']['deliveries'] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 2: merged_prs dict compatibility + cached git fallback
+# ---------------------------------------------------------------------------
+
+def test_deployment_provenance_merged_prs_dicts_scrub_and_cached_git_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """DEPLOYED_MANIFEST merged_prs accepts both int and {"pr": int, "sha": str} entries
+    with strict allowlist + secret scrubbing, and missing-manifest git fallback caches per root.
+    """
+    from jiuwenswarm.factory import cockpit_adapters
+
+    monkeypatch.delenv('FACTORY_DEPLOYED_MANIFEST', raising=False)
+    manifest_dir = tmp_path / 'with-manifest'
+    manifest_dir.mkdir()
+    (manifest_dir / 'DEPLOYED_MANIFEST.json').write_text(
+        json.dumps({
+            'schema': 'e2e-deploy-manifest/1',
+            'release': '20261224-pr608',
+            'base_sha': '0f7ef9a1d',
+            'merged_prs': [
+                598,
+                {
+                    'pr': 608,
+                    'sha': 'd5c5e5346',
+                    'api_token': 'sk-dict-secret-must-not-leak',
+                    'host_path': '/home/testuser/private/token',
+                },
+                {
+                    'pr': 610,
+                    'sha': 'sk-embedded-in-sha-secret',
+                },
+                {'pr': True, 'sha': 'ignore-bool'},
+            ],
+        }),
+        encoding='utf-8',
+    )
+    dep = cockpit_adapters.read_deployment_provenance(manifest_dir, host='test-host', port=19216, read_only=False)
+    assert dep['source'] == 'deployed_manifest'
+    assert dep['merged_prs'][0] == 598
+    assert dep['merged_prs'][1] == {'pr': 608, 'sha': 'd5c5e5346'}
+    assert len(dep['merged_prs']) == 3
+    assert dep['merged_prs'][2]['pr'] == 610
+    serialized = json.dumps(dep)
+    assert 'sk-dict-secret-must-not-leak' not in serialized
+    assert 'sk-embedded-in-sha-secret' not in serialized
+    assert '/home/testuser' not in serialized
+    assert 'ignore-bool' not in serialized
+
+    # Verify missing-manifest git fallback caches per repo root
+    with cockpit_adapters._GIT_PROVENANCE_CACHE_LOCK:
+        cockpit_adapters._GIT_PROVENANCE_CACHE.clear()
+
+    repo_a = tmp_path / 'repo-a'
+    repo_b = tmp_path / 'repo-b'
+    repo_a.mkdir()
+    repo_b.mkdir()
+    git_calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        git_calls.append(list(cmd))
+        if '--short' in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout='abc1234\n', stderr='')
+        return subprocess.CompletedProcess(cmd, 0, stdout='M2\n', stderr='')
+
+    monkeypatch.setattr(cockpit_adapters.subprocess, 'run', fake_run)
+
+    first_a = cockpit_adapters.read_deployment_provenance(repo_a, host='h1', port=19210, read_only=True)
+    assert first_a['source'] == 'git_fallback'
+    assert first_a['base_sha'] == 'abc1234'
+    assert first_a['base_ref'] == 'M2'
+    calls_after_first_a = len(git_calls)
+    assert calls_after_first_a >= 1
+
+    # Repeated polls for repo_a must NOT invoke git again
+    for _ in range(5):
+        again_a = cockpit_adapters.read_deployment_provenance(repo_a, host='h1', port=19210, read_only=True)
+        assert again_a['base_sha'] == 'abc1234'
+        assert again_a['base_ref'] == 'M2'
+    assert len(git_calls) == calls_after_first_a, f'Expected cached git fallback, saw extra calls: {git_calls}'
+
+    # Distinct repo_b executes git once and then stays cached
+    first_b = cockpit_adapters.read_deployment_provenance(repo_b, host='h1', port=19210, read_only=True)
+    assert first_b['base_sha'] == 'abc1234'
+    calls_after_first_b = len(git_calls)
+    assert calls_after_first_b > calls_after_first_a
+    cockpit_adapters.read_deployment_provenance(repo_b, host='h1', port=19210, read_only=True)
+    assert len(git_calls) == calls_after_first_b
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 3: Fail-closed partial/incomplete/not_run & report_valid=False
+# ---------------------------------------------------------------------------
+
+def test_fail_closed_partial_incomplete_top_level_not_run_and_detail_report_valid_false(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """partial, incomplete, and top-level not_run outcomes never report passing/valid,
+    and request detail readback with report_valid=False always returns valid=False.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    partial_sum = _summarize_report_checks({
+        'outcome': 'partial',
+        'checks': [{'test_id': 't1', 'verdict': 'pass'}],
+    })
+    assert partial_sum is not None and partial_sum != 'checks: all pass' and 'partial' in partial_sum
+
+    incomplete_sum = _summarize_report_checks({
+        'outcome': 'incomplete',
+        'checks': {'t1': True},
+    })
+    assert incomplete_sum is not None and incomplete_sum != 'checks: all pass' and 'incomplete' in incomplete_sum
+
+    top_not_run_field = _summarize_report_checks({
+        'outcome': 'completed',
+        'checks': {'t1': 'pass'},
+        'not_run': ['t2'],
+    })
+    assert top_not_run_field is not None and top_not_run_field != 'checks: all pass' and 'not_run' in top_not_run_field
+
+    top_outcome_not_run = _summarize_report_checks({'outcome': 'not_run', 'checks': []})
+    assert top_outcome_not_run is not None and top_outcome_not_run != 'checks: all pass' and 'not_run' in top_outcome_not_run
+
+    top_status_not_run = _summarize_report_checks({'status': 'not_run'})
+    assert top_status_not_run is not None and top_status_not_run != 'checks: all pass' and 'not_run' in top_status_not_run
+
+    runs_fixture = [
+        {
+            'run_id': 'r-invalid',
+            'request_id': 'labreq-invalid00000001',
+            'state': 'reported',
+            'outcome': 'completed',
+            'report_valid': False,
+        },
+        {
+            'run_id': 'r-partial',
+            'request_id': 'labreq-partial00000002',
+            'state': 'reported',
+            'outcome': 'partial',
+            'report_valid': True,
+        },
+        {
+            'run_id': 'r-incomplete',
+            'request_id': 'labreq-incompl00000003',
+            'state': 'reported',
+            'outcome': 'incomplete',
+            'report_valid': True,
+        },
+        {
+            'run_id': 'r-notrun',
+            'request_id': 'labreq-notrun000000004',
+            'state': 'reported',
+            'outcome': 'not_run',
+            'report_valid': True,
+        },
+    ]
+
+    class OutcomeLabHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = urlsplit(self.path).path
+            if path == '/v1/health':
+                return self._send(200, {'status': 'ok'})
+            if path == '/v1/requests':
+                return self._send(401, {'error': 'auth required'})
+            if path == '/v1/runs':
+                return self._send(200, {'runs': runs_fixture})
+            if path == '/v1/measurements':
+                return self._send(200, {'measurements': [
+                    {
+                        'request_id': 'labreq-invalid00000001',
+                        'original_metric': 'decode_tok_s',
+                        'value': 100.0,
+                        'measurement_status': 'measured',
+                    },
+                ]})
+            if path in {'/v1/targets', '/v1/retries', '/v1/queue'}:
+                return self._send(200, {'targets': [], 'retries': [], 'deliveries': []})
+            return self._send(404, {'error': 'not found'})
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), OutcomeLabHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+        adapter = LabBridgeAdapter(manager_url=lab_url, token='')
+        collected = {r['request_id']: r for r in adapter.collect()['requests']}
+
+        # List synthesis (lines ~3854-3863) AND detail readback (lines ~4352-4353)
+        for rid in (
+            'labreq-invalid00000001',
+            'labreq-partial00000002',
+            'labreq-incompl00000003',
+            'labreq-notrun000000004',
+        ):
+            row = collected[rid]
+            detail = adapter.get_request_detail(rid)
+            assert detail is not None
+            assert row['valid'] is False, f'List row for {rid} must have valid=False, got {row}'
+            assert detail['valid'] is False, f'Detail for {rid} must have valid=False, got {detail}'
+            if rid == 'labreq-invalid00000001':
+                assert row['report_valid'] is False
+                assert detail['report_valid'] is False
+            else:
+                assert row['verdict'] != 'pass'
+                assert detail['verdict'] != 'pass'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 4: screen_status omission, note coercion, planner_awaiting_cc, stop_persisted stage_status
+# ---------------------------------------------------------------------------
+
+def test_attempt_and_telemetry_fixes_screen_status_note_remedy_and_stop_persisted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Covers all 4 attempt & telemetry sub-items:
+    1. Omit screen_status when empty/None instead of emitting null.
+    2. Coerce iteration note to str so None/null never overwrites '' with null.
+    3. planner_awaiting_cc registered in gui_wave_attempts._REMEDIES.
+    4. _stop_persisted_campaign_locked writes stage_status='failed' with legal stage & status='abandoned'.
+    """
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    # 1. Omit screen_status when status is None or empty string on a screened candidate
+    wave_dir = tmp_path / 'wave-screen-test'
+    wave_dir.mkdir()
+    (wave_dir / 'wave-screen-test-leaderboard.json').write_text(
+        json.dumps({
+            'target_profile': 'bluezone-sm89',
+            'model': 'granite-4.0-h-tiny',
+            'results': [
+                {
+                    'id': 'cand-none-status',
+                    'quant': 'Q4_K_M',
+                    'status': None,
+                    'screen_ok': True,
+                    'decode_tok_s': 210.0,
+                    'vram_peak_mib': 4096,
+                    'parity': True,
+                    'stage1': True,
+                },
+                {
+                    'id': 'cand-empty-status',
+                    'quant': 'Q4_K_M',
+                    'status': '   ',
+                    'screen_ok': False,
+                    'decode_tok_s': None,
+                },
+                {
+                    'id': 'cand-real-status',
+                    'quant': 'Q4_K_M',
+                    'status': 'tier1_only',
+                    'screen_ok': True,
+                    'decode_tok_s': 205.0,
+                },
+            ],
+        }),
+        encoding='utf-8',
+    )
+    adapter = FactoryLoopAdapter(extra_store_dirs=[tmp_path])
+    scanned = adapter._scan_cdr_waves()
+    cands = {c['id']: c for c in scanned['waves'][0]['candidates']}
+    assert 'screen_status' not in cands['cand-none-status']
+    assert cands['cand-none-status']['screen_ok'] is True
+    assert 'screen_status' not in cands['cand-empty-status']
+    assert cands['cand-empty-status']['screen_ok'] is False
+    assert cands['cand-real-status']['screen_status'] == 'tier1_only'
+
+    # 2. Force note to str so None/null never overwrites '' with None
+    cid_note = 'crun-444400001111'
+    wid_note = f'gui-wave-{cid_note}-iter1'
+    camp_note = {
+        'campaign_id': cid_note,
+        'iterations_k': 2,
+        'iterations': [
+            {'iteration': 1, 'status': 'completed', 'note': None},
+            {'iteration': 2, 'status': 'failed', 'note': None},
+        ],
+        'wave_attempts': [
+            {
+                'attempt_id': 'attempt-' + ('e' * 32),
+                'campaign_id': cid_note,
+                'wave_id': wid_note,
+                'iteration': 1,
+                'started_at': time.time() - 5,
+                'status': 'awaiting_lifecycle',
+                'stage': 'planner',
+                'stage_status': 'awaiting_cc',
+                'error_id': 'planner_awaiting_cc',
+                'source': 'recorded',
+                'terminal': False,
+            },
+        ],
+    }
+    viewed = gui_wave_attempts.with_history(tmp_path, camp_note, managed=False)
+    assert viewed['iterations'][0]['note'] == '' and isinstance(viewed['iterations'][0]['note'], str)
+    assert viewed['iterations'][1]['note'] == '' and isinstance(viewed['iterations'][1]['note'], str)
+
+    # 3. planner_awaiting_cc in _REMEDIES & preserved through _recorded/with_history
+    assert 'planner_awaiting_cc' in gui_wave_attempts._REMEDIES
+    diag = gui_wave_attempts.diagnostic('planner_awaiting_cc', 'planner')
+    assert diag['error_id'] == 'planner_awaiting_cc'
+    assert 'Unclassified' not in diag['reason']
+    assert viewed['wave_attempts'][0]['error_id'] == 'planner_awaiting_cc'
+    assert viewed['wave_attempts'][0]['reason'] == gui_wave_attempts._REMEDIES['planner_awaiting_cc']
+
+    # 4. _stop_persisted_campaign_locked writes stage_status='failed' with legal stage & status='abandoned'
+    cid_stop = 'crun-444400002222'
+    wid_stop = f'gui-wave-{cid_stop}-iter1'
+    now = time.time() - 20
+    (tmp_path / '.campaigns').mkdir(parents=True, exist_ok=True)
+    (tmp_path / '.campaigns' / f'{cid_stop}.json').write_text(
+        json.dumps({
+            'schema': 'factory.continuous-run/1',
+            'campaign_id': cid_stop,
+            'prompt': 'Test stop persisted stage_status',
+            'target_profile': 'bluezone-sm89',
+            'dimension_shape': '2x1x1',
+            'iterations_k': 1,
+            'deliveries_per_run': 2,
+            'status': 'running',
+            'current_iteration': 1,
+            'completed_iterations': 0,
+            'stop_after_current': False,
+            'wave_id': wid_stop,
+            'created_at': now,
+            'updated_at': now,
+            'iterations': [
+                {'iteration': 1, 'status': 'running', 'wave_id': wid_stop, 'started_at': now, 'finished_at': None, 'note': ''},
+            ],
+            'wave_attempts': [
+                {
+                    'attempt_id': 'attempt-' + ('f' * 32),
+                    'campaign_id': cid_stop,
+                    'wave_id': wid_stop,
+                    'iteration': 1,
+                    'started_at': now,
+                    'source': 'recorded',
+                    'status': 'running',
+                    'stage': 'not_a_legal_stage',
+                    'terminal': False,
+                },
+            ],
+        }),
+        encoding='utf-8',
+    )
+    ctrl = ContinuousRunController(factory_adapter=FactoryLoopAdapter(extra_store_dirs=[tmp_path]))
+    stopped = ctrl.stop_after_current(cid_stop)
+    att = stopped['wave_attempts'][0]
+    assert att['status'] == 'abandoned'
+    assert att['stage'] in gui_wave_attempts.STAGES
+    assert att['stage'] == 'worker'
+    assert att['stage_status'] == 'failed'
+    assert att['stage_status'] in gui_wave_attempts.STAGE_STATUSES
+    assert att['terminal'] is False
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 5: RO export_custody, SQLite-first batch_progress, no fabricated delivered
+# ---------------------------------------------------------------------------
+
+def test_readonly_export_custody_sqlite_first_batch_progress_and_no_fabricated_delivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Proves all 3 Item 5 fixes:
+    1. export_custody opens Factory store via Store.open_readonly (never RW Store).
+    2. _retained_campaign_batch_progress prioritizes fresh factory.sqlite over stale JSON batch_progress.
+    3. Terminal campaign missing actual_deliveries does NOT fabricate delivered from target/deliveries_per_run.
+    """
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    # 1. Read-only export_custody
+    store_home = tmp_path / 'custody-store'
+    rid = 'labreq-' + ('5' * 24)
+    task_id = 'task-custody-ro'
+    pkg_id = 'pkg-custody-ro'
+    pkg = {
+        'schema': 'factory.lab-package/1',
+        'package_id': pkg_id,
+        'origin': {'task_id': task_id, 'run_id': 'run-custody-1'},
+        'lab_task': {'purpose': 'benchmark', 'arms': {}, 'extensions': {}},
+        'contract': {'id': 'c1', 'sha256': 'a' * 64, 'document': {'target': {'profile': 'bluezone-sm89'}}},
+        'release': {'digest': 'b' * 64},
+    }
+    report_body = {
+        'schema': 'factory.lab-report/1',
+        'request_id': rid,
+        'package_id': pkg_id,
+        'outcome': 'completed',
+        'verdict': 'pass',
+        'files': [],
+    }
+    envelope = {
+        'id': 'lab-000001',
+        'request_id': rid,
+        'sender': 'lab',
+        'type': 'report',
+        'body': report_body,
+        'files': [],
+    }
+    if not hasattr(os, 'O_DIRECTORY'):
+        monkeypatch.setattr(Store, '_fsync_dir', staticmethod(lambda _p: None))
+    with Store(store_home) as rw:
+        rw.create_task({'task_id': task_id, 'objective': 'Verify RO custody export'})
+        rw.put_artifact(task_id, f'lab-package:{pkg_id}', json.dumps(pkg).encode('utf-8'), 'application/json', None)
+        rw.put_artifact(task_id, f'{rid}:report.json', json.dumps(envelope).encode('utf-8'), 'application/json', None)
+        rw.append_observation(task_id, {
+            'obs_id': f'{rid}:report',
+            'kind': 'lab_report',
+            'values': {
+                'request_id': rid,
+                'package_id': pkg_id,
+                'valid': False,
+                'verdict': 'fail',
+                'problems': ['test-ro-check'],
+            },
+            'source_artifacts': [f'{rid}:report.json'],
+        })
+
+    ro_opened: list[Path] = []
+    orig_open_ro = Store.open_readonly
+
+    def spy_open_ro(cls, home):
+        ro_opened.append(Path(home))
+        return orig_open_ro(home)
+
+    def forbid_rw_store(*args, **kwargs):
+        raise AssertionError('export_custody must use Store.open_readonly, never RW Store(...)')
+
+    monkeypatch.setattr(Store, 'open_readonly', classmethod(spy_open_ro))
+    monkeypatch.setattr(Store, '__init__', forbid_rw_store)
+    if os.name == 'nt':
+        from jiuwenswarm.factory import lab_report_custody as _lrc
+
+        def _win_export(manager, t_id, r_id, output):
+            dest = Path(output).absolute()
+            dest.mkdir(parents=True, exist_ok=False)
+            return _lrc._write_view(manager, t_id, r_id, dest)
+
+        monkeypatch.setattr(_lrc, 'export_received_report', _win_export)
+
+    class _FakeOwnerFactory:
+        def find_store_for_request(self, _req_id: str):
+            return (store_home, task_id)
+
+    lab_adapter = LabBridgeAdapter(
+        mailbox_dir=tmp_path / 'unused-mailbox',
+        custody_export_root=tmp_path / 'custody-out',
+    )
+    exported = lab_adapter.export_custody(rid, factory_adapter=_FakeOwnerFactory())
+    assert exported['request_id'] == rid
+    assert exported['archive_bytes'] > 0
+    assert ro_opened == [store_home]
+
+    # Restore Store.__init__ for remaining sub-tests
+    monkeypatch.undo()
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    # 2. SQLite-first batch_progress over stale JSON campaign['batch_progress']
+    cid_sq = 'crun-555500001111'
+    wid_sq = f'gui-wave-{cid_sq}-iter1'
+    now = time.time() - 10
+    stale_root = tmp_path / 'sqlite-first'
+    (stale_root / '.campaigns').mkdir(parents=True)
+    with Store(stale_root / cid_sq / 'factory') as rw:
+        bt = f'{wid_sq}-batch1'
+        rw.create_task({'task_id': bt, 'objective': 'Fresh SQLite progress'})
+        for idx in range(1, 7):
+            req_i = f'labreq-{cid_sq}-{idx:02d}'
+            rw.append_observation(bt, {
+                'obs_id': f'{req_i}:report',
+                'kind': 'lab_report',
+                'values': {'request_id': req_i, 'package_id': f'p{idx}', 'outcome': 'completed', 'verdict': 'pass', 'valid': True},
+            })
+    stale_camp = {
+        'schema': 'factory.continuous-run/1',
+        'campaign_id': cid_sq,
+        'prompt': 'SQLite first',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '4x1x2',
+        'iterations_k': 1,
+        'deliveries_per_run': 8,
+        'status': 'completed',
+        'current_iteration': 1,
+        'completed_iterations': 1,
+        'stop_after_current': False,
+        'wave_id': wid_sq,
+        'created_at': now - 30,
+        'updated_at': now,
+        'batch_progress': {
+            'source': 'stale_json',
+            'delivered_count': 1,
+            'stage_label': 'Stale 1/8',
+        },
+        'iterations': [{'iteration': 1, 'status': 'completed', 'wave_id': wid_sq, 'note': ''}],
+    }
+    (stale_root / '.campaigns' / f'{cid_sq}.json').write_text(json.dumps(stale_camp), encoding='utf-8')
+    ctrl_sq = ContinuousRunController(factory_adapter=FactoryLoopAdapter(extra_store_dirs=[stale_root]))
+    camp_sq = ctrl_sq.status()['campaigns'][0]
+    assert camp_sq['batch_progress']['source'] == 'factory_sqlite'
+    assert camp_sq['batch_progress']['delivered_count'] == 6
+
+    # 3. No fabricated delivered count when actual_deliveries is missing
+    nofab_root = tmp_path / 'no-fabricated'
+    (nofab_root / '.campaigns').mkdir(parents=True)
+    cid_nf = 'crun-555500002222'
+    camp_nf = {
+        'schema': 'factory.continuous-run/1',
+        'campaign_id': cid_nf,
+        'prompt': 'No fabricated delivered',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '4x1x4',
+        'iterations_k': 1,
+        'deliveries_per_run': 16,
+        'status': 'completed',
+        'current_iteration': 1,
+        'completed_iterations': 1,
+        'stop_after_current': False,
+        'created_at': now - 30,
+        'updated_at': now,
+        'iterations': [{'iteration': 1, 'status': 'completed', 'note': ''}],
+    }
+    assert FactoryLoopAdapter._retained_campaign_batch_progress(nofab_root, camp_nf) is None
+    (nofab_root / '.campaigns' / f'{cid_nf}.json').write_text(json.dumps(camp_nf), encoding='utf-8')
+    ctrl_nf = ContinuousRunController(factory_adapter=FactoryLoopAdapter(extra_store_dirs=[nofab_root]))
+    got_nf = ctrl_nf.status()['campaigns'][0]
+    assert got_nf.get('batch_progress') is None
+    assert got_nf.get('actual_deliveries') is None
+
+    # Explicit integer actual_deliveries IS honored without falling back to deliveries_per_run
+    camp_with_actual = dict(camp_nf, actual_deliveries=5)
+    bp_actual = FactoryLoopAdapter._retained_campaign_batch_progress(nofab_root, camp_with_actual)
+    assert bp_actual is not None
+    assert bp_actual['delivered_count'] == 5
+    assert bp_actual['build_total'] == 16
+
+
+# ---------------------------------------------------------------------------
+# PR #608 Review Item 6: --rsi-url "", _abandon_dispatch error surfacing, no :18768/studio-route.env
+# ---------------------------------------------------------------------------
+
+def test_cli_empty_rsi_url_does_not_fallback_to_19207(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Passing --rsi-url "" to cockpit_tailnet_server.main() must keep rsi_url=''
+    and MUST NOT fall back to http://127.0.0.1:19207.
+    """
+    import cockpit_tailnet_server
+    import uvicorn
+
+    monkeypatch.delenv('RSI_COCKPIT_URL', raising=False)
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        ['cockpit_tailnet_server.py', '--dist', str(tmp_path), '--lab-url', '', '--rsi-url', ''],
+    )
+    captured: dict[str, object] = {}
+
+    def fake_uvicorn_run(app, **kwargs):
+        captured['app'] = app
+        captured['kwargs'] = kwargs
+
+    monkeypatch.setattr(uvicorn, 'run', fake_uvicorn_run)
+    cockpit_tailnet_server.main()
+
+    app = captured['app']
+    svc: FactoryCockpitService = app.state.factory_cockpit_service
+    assert svc.rsi_adapter._resolved_url() == '', (
+        f'Expected empty RSI URL on --rsi-url "", got {svc.rsi_adapter._resolved_url()!r}'
+    )
+
+
+def test_wave_executor_cancel_logs_and_surfaces_abandon_dispatch_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """WaveExecutor.cancel must NOT silently swallow _abandon_dispatch errors with pass:
+    it logs a warning, surfaces abandon_error in cancel result & stop_now, and finishes teardown.
+    """
+    import logging
+
+    cid = 'crun-666600001111'
+    wave_id = f'gui-wave-{cid}-iter1'
+    attempt_id = 'attempt-' + ('6' * 32)
+    wave_dir = tmp_path / wave_id
+    (wave_dir / 'wave-lab').mkdir(parents=True)
+
+    popen_kwargs = (
+        {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == 'nt'
+        else {'start_new_session': True}
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **popen_kwargs,
+    )
+    try:
+        wave_exec = executor.WaveExecutor(tmp_path)
+        wave_exec._processes[cid] = (proc, wave_dir, attempt_id)
+
+        def boom_abandon(directory, att_id, *, cancelled=True):
+            raise OSError('dispatcher queue db locked')
+
+        monkeypatch.setattr(wave_exec, '_abandon_dispatch', boom_abandon)
+
+        with caplog.at_level(logging.WARNING, logger='jiuwenswarm.factory.gui_wave_executor'):
+            res = wave_exec.cancel(cid, grace_s=0.5)
+
+        assert res['cancelled'] is True
+        assert isinstance(res['abandon_error'], str)
+        assert 'OSError' in res['abandon_error']
+        assert 'dispatcher queue db locked' in res['abandon_error']
+        assert wave_exec._cancel_errors.get(cid) == res['abandon_error']
+        assert _wait_until(lambda: not _pid_alive(proc.pid), timeout_s=3.5), 'Teardown aborted on abandon error'
+        assert any('dispatcher queue db locked' in rec.message for rec in caplog.records)
+    finally:
+        _kill_pid_best_effort(proc.pid)
+
+    # Also verify ContinuousRunController.stop_now surfaces cancel_error without aborting cancel
+    cid2 = 'crun-666600002222'
+    wave_id2 = f'gui-wave-{cid2}-iter1'
+    now = time.time()
+    fake_exec = type(
+        'FakeExec',
+        (),
+        {
+            'root': tmp_path,
+            'cancel': lambda self, _cid, *, grace_s=3.0: {'cancelled': True, 'abandon_error': 'ValueError: bad lease'},
+        },
+    )()
+    ctrl = ContinuousRunController(wave_executor=fake_exec)
+    camp = {
+        'schema': 'factory.continuous-run/1',
+        'campaign_id': cid2,
+        'prompt': 'Surface cancel_error',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '2x1x1',
+        'iterations_k': 1,
+        'deliveries_per_run': 2,
+        'status': 'running',
+        'current_iteration': 1,
+        'completed_iterations': 0,
+        'stop_after_current': False,
+        'wave_id': wave_id2,
+        'created_at': now,
+        'updated_at': now,
+        'iterations': [{'iteration': 1, 'status': 'running', 'wave_id': wave_id2, 'started_at': now, 'finished_at': None, 'note': ''}],
+        'wave_attempts': [],
+    }
+    with ctrl._lock:
+        ctrl._campaigns[cid2] = camp
+        ctrl._order.append(cid2)
+        ctrl._active_ids.add(cid2)
+    stopped = ctrl.stop_now(cid2)
+    assert stopped['status'] == 'cancelled'
+    assert stopped.get('cancel_error') == 'ValueError: bad lease'
+
+
+def test_detect_bridge_diagnostic_has_no_hardcoded_18768_or_studio_route_env(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_detect_bridge_diagnostic must contain zero hardcoded :18768 or studio-route.env
+    references in both source and generated diagnostics.
+    """
+    import inspect
+
+    src = inspect.getsource(FactoryLoopAdapter._detect_bridge_diagnostic)
+    assert '18768' not in src, 'Hardcoded 18768 must not remain in _detect_bridge_diagnostic'
+    assert 'studio-route.env' not in src, 'Hardcoded studio-route.env must not remain in _detect_bridge_diagnostic'
+
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    diag = FactoryLoopAdapter._detect_bridge_diagnostic(
+        None,
+        {'error': 'provider_error:TURN_FAILED (insufficient_quota)'},
+    )
+    assert diag is not None
+    assert diag['code'] == 'model_bridge_quota_depleted'
+    assert diag['endpoint'] == ''
+    serialized = json.dumps(diag)
+    assert '18768' not in serialized
+    assert 'studio-route.env' not in serialized
+
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:24000/v1')
+    diag_env = FactoryLoopAdapter._detect_bridge_diagnostic(
+        None,
+        {'error': 'provider_error:TURN_FAILED'},
+    )
+    assert diag_env is not None
+    assert diag_env['code'] == 'model_bridge_turn_failed'
+    assert diag_env['endpoint'] == 'http://127.0.0.1:24000/v1'
+    serialized_env = json.dumps(diag_env)
+    assert '18768' not in serialized_env
+    assert 'studio-route.env' not in serialized_env
+
 
 

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -135,6 +136,47 @@ def _safe_str(value: Any, *, max_len: int = 160) -> str | None:
     return text[:max_len] if text else None
 
 
+_GIT_PROVENANCE_CACHE_LOCK = threading.Lock()
+_GIT_PROVENANCE_CACHE: dict[str, tuple[str | None, str | None]] = {}
+
+
+def _cached_git_provenance(resolved_root: Path) -> tuple[str | None, str | None]:
+    key = str(resolved_root)
+    with _GIT_PROVENANCE_CACHE_LOCK:
+        cached = _GIT_PROVENANCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base_sha: str | None = None
+    base_ref: str | None = None
+    try:
+        sha_proc = subprocess.run(
+            ['git', '-C', key, 'rev-parse', '--short', 'HEAD'],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if sha_proc.returncode == 0 and sha_proc.stdout.strip():
+            base_sha = sha_proc.stdout.strip()[:64]
+            ref_proc = subprocess.run(
+                ['git', '-C', key, 'rev-parse', '--abbrev-ref', 'HEAD'],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+                base_ref = ref_proc.stdout.strip()[:120]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    result = (base_sha, base_ref)
+    with _GIT_PROVENANCE_CACHE_LOCK:
+        if len(_GIT_PROVENANCE_CACHE) >= 64:
+            _GIT_PROVENANCE_CACHE.clear()
+        _GIT_PROVENANCE_CACHE[key] = result
+    return result
+
+
 def read_deployment_provenance(
     repo_root: Path | str | None = None,
     *,
@@ -180,13 +222,21 @@ def read_deployment_provenance(
 
     if manifest is not None:
         raw_prs = manifest.get('merged_prs')
-        merged_prs: list[int | str] = []
+        merged_prs: list[int | str | dict[str, Any]] = []
         if isinstance(raw_prs, list):
             for entry in raw_prs[:64]:
                 if type(entry) is int:
                     merged_prs.append(entry)
                 elif isinstance(entry, str) and entry.strip():
                     merged_prs.append(entry.strip()[:32])
+                elif isinstance(entry, dict):
+                    pr_num = entry.get('pr')
+                    pr_sha = _safe_str(entry.get('sha'), max_len=64)
+                    if type(pr_num) is int:
+                        pr_item: dict[str, Any] = {'pr': pr_num}
+                        if pr_sha is not None:
+                            pr_item['sha'] = pr_sha
+                        merged_prs.append(pr_item)
         manifest_port = manifest.get('port') if type(manifest.get('port')) is int else None
         manifest_ro = manifest.get('read_only') if type(manifest.get('read_only')) is bool else None
         raw_result: dict[str, Any] = {
@@ -204,29 +254,7 @@ def read_deployment_provenance(
             'source': 'deployed_manifest',
         }
     else:
-        base_sha: str | None = None
-        base_ref: str | None = None
-        try:
-            sha_proc = subprocess.run(
-                ['git', '-C', str(resolved_root), 'rev-parse', '--short', 'HEAD'],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if sha_proc.returncode == 0 and sha_proc.stdout.strip():
-                base_sha = sha_proc.stdout.strip()[:64]
-            ref_proc = subprocess.run(
-                ['git', '-C', str(resolved_root), 'rev-parse', '--abbrev-ref', 'HEAD'],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if ref_proc.returncode == 0 and ref_proc.stdout.strip():
-                base_ref = ref_proc.stdout.strip()[:120]
-        except (OSError, subprocess.SubprocessError):
-            pass
+        base_sha, base_ref = _cached_git_provenance(resolved_root)
         raw_result = {
             'schema': 'factory.deployment-provenance/1',
             'release': None,
@@ -478,7 +506,41 @@ def _bound_mailbox_thread(request_id, package, messages, invalid):
 _CHECK_PASS_TOKENS = frozenset({'pass', 'passed', 'ok', 'true', 'succeeded', 'success'})
 _CHECK_FAIL_TOKENS = frozenset({'fail', 'failed', 'error', 'blocked', 'false', 'rejected'})
 _CHECK_NOT_RUN_TOKENS = frozenset({'not_run', 'not-run', 'skipped', 'skip', 'unrun', 'pending', 'omitted'})
-_FAILED_OUTCOME_TOKENS = frozenset({'fail', 'failed', 'error', 'blocked', 'rejected', 'cancelled'})
+_FAILED_OUTCOME_TOKENS = frozenset({
+    'fail', 'failed', 'error', 'blocked', 'rejected', 'cancelled',
+    'partial', 'incomplete', 'not_run', 'not-run', 'skipped', 'unrun', 'omitted',
+})
+
+
+def _derive_run_verdict_and_valid(
+    raw_state: str,
+    outcome: Any,
+    raw_report_valid: Any,
+    *,
+    has_measurements: bool,
+) -> tuple[bool | None, Any, bool | None]:
+    outcome_l = str(outcome or '').strip().lower()
+    non_passing = outcome_l in _FAILED_OUTCOME_TOKENS
+    report_valid = (
+        raw_report_valid
+        if isinstance(raw_report_valid, bool)
+        else (True if (has_measurements and not non_passing) else None)
+    )
+    verdict_val = (
+        'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+        else 'fail' if (
+            outcome_l in {'failed', 'fail', 'blocked', 'error', 'rejected', 'cancelled'}
+            or raw_state == 'failed'
+        )
+        else outcome
+    )
+    if report_valid is False or verdict_val == 'fail' or non_passing:
+        valid_val: bool | None = False
+    elif report_valid is True and verdict_val == 'pass':
+        valid_val = True
+    else:
+        valid_val = None
+    return report_valid, verdict_val, valid_val
 
 
 def _classify_check_entry(raw: Any) -> str:
@@ -523,12 +585,48 @@ def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
                 entries.append((cid, _classify_check_entry(item)))
             else:
                 entries.append(('check', _classify_check_entry(item)))
-    if not entries:
-        return None
+
+    existing_not_run_ids = {cid for cid, bucket in entries if bucket == 'not_run'}
+    top_not_run = report_body.get('not_run')
+    if isinstance(top_not_run, dict):
+        for key in top_not_run:
+            cid = str(key)
+            if cid not in existing_not_run_ids:
+                entries.append((cid, 'not_run'))
+                existing_not_run_ids.add(cid)
+    elif isinstance(top_not_run, list):
+        for item in top_not_run:
+            if isinstance(item, dict):
+                cid = str(item.get('id') or item.get('test_id') or item.get('name') or item.get('check') or 'check')
+            elif isinstance(item, str) and item.strip():
+                cid = item.strip()
+            else:
+                cid = 'check'
+            if cid not in existing_not_run_ids:
+                entries.append((cid, 'not_run'))
+                existing_not_run_ids.add(cid)
+    elif isinstance(top_not_run, str) and top_not_run.strip():
+        cid = top_not_run.strip()
+        if cid not in existing_not_run_ids:
+            entries.append((cid, 'not_run'))
+    elif top_not_run is True:
+        entries.append(('report', 'not_run'))
 
     outcome = str(report_body.get('outcome') or '').strip().lower()
-    outcome_failed = outcome in _FAILED_OUTCOME_TOKENS
-    suffix = f' (outcome={outcome})' if outcome_failed else ''
+    top_status = str(report_body.get('status') or '').strip().lower()
+    non_pass_outcome = (
+        outcome if outcome in _FAILED_OUTCOME_TOKENS
+        else (top_status if top_status in _FAILED_OUTCOME_TOKENS else None)
+    )
+    if not entries:
+        if outcome in _CHECK_NOT_RUN_TOKENS or top_status in _CHECK_NOT_RUN_TOKENS:
+            return f'checks: not_run (outcome={non_pass_outcome})'
+        if non_pass_outcome in {'partial', 'incomplete'}:
+            return f'checks: none (outcome={non_pass_outcome})'
+        return None
+
+    outcome_failed = non_pass_outcome is not None
+    suffix = f' (outcome={non_pass_outcome})' if outcome_failed else ''
     total = len(entries)
     failed = [cid for cid, bucket in entries if bucket == 'fail']
     not_run = [cid for cid, bucket in entries if bucket == 'not_run']
@@ -1983,17 +2081,17 @@ class FactoryLoopAdapter:
         *,
         sqlite_state: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        if isinstance(campaign.get('batch_progress'), dict) and campaign['batch_progress']:
-            return campaign['batch_progress']
         resolved_sqlite = sqlite_state if sqlite_state is not None else cls._read_wave_sqlite_state(root, campaign)
         if resolved_sqlite is not None:
             return {k: v for k, v in resolved_sqlite.items() if k != 'receipts'}
+        if isinstance(campaign.get('batch_progress'), dict) and campaign['batch_progress']:
+            return campaign['batch_progress']
         if cls._is_terminal_campaign_status(campaign.get('status')):
             status = str(campaign['status']).strip().lower()
             actual = campaign.get('actual_deliveries')
             target = int(campaign.get('deliveries_per_run') or 0)
-            if isinstance(actual, int) or target > 0:
-                delivered = actual if isinstance(actual, int) else (target if status == 'completed' else 0)
+            if type(actual) is int:
+                delivered = max(0, actual)
                 total = max(target, delivered)
                 return {
                     'source': 'campaign_ledger',
@@ -2152,30 +2250,50 @@ class FactoryLoopAdapter:
                                         signals.append(val.strip())
 
         bridge_re = re.compile(
-            r'provider_error\s*:\s*TURN_FAILED|TURN_FAILED|18768|workspace credit|credit[s]?\s+(deplet|exhaust)|insufficient[_\s]+quota|quota\s+(exceed|deplet|exhaust)',
+            r'provider_error\s*:\s*TURN_FAILED|TURN_FAILED|workspace credit|credit[s]?\s+(deplet|exhaust)|insufficient[_\s]+quota|quota\s+(exceed|deplet|exhaust)',
             re.IGNORECASE,
         )
         matched = [s for s in signals if bridge_re.search(s)]
         if not matched:
             return None
 
+        endpoint = ''
+        url_re = re.compile(r'https?://[^\s"\'`,;)}\]]+', re.IGNORECASE)
+        for sig in matched:
+            found = url_re.search(sig)
+            if found:
+                parsed = urlsplit(found.group(0).rstrip('.,;:'))
+                if parsed.scheme in {'http', 'https'} and parsed.hostname:
+                    port_part = f':{parsed.port}' if parsed.port else ''
+                    path_part = parsed.path.rstrip('/')
+                    endpoint = f'{parsed.scheme}://{parsed.hostname}{port_part}{path_part}'
+                    break
+        if not endpoint:
+            env_endpoint = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
+            if env_endpoint:
+                parsed = urlsplit(env_endpoint)
+                if parsed.scheme in {'http', 'https'} and parsed.hostname:
+                    port_part = f':{parsed.port}' if parsed.port else ''
+                    path_part = parsed.path.rstrip('/')
+                    endpoint = f'{parsed.scheme}://{parsed.hostname}{port_part}{path_part}'
+
         quota_re = re.compile(r'credit|quota|402|billing|deplet|exhaust', re.IGNORECASE)
         is_quota = any(quota_re.search(s) for s in matched)
         return {
             'code': 'model_bridge_quota_depleted' if is_quota else 'model_bridge_turn_failed',
             'severity': 'error',
-            'endpoint': 'http://127.0.0.1:18768',
+            'endpoint': endpoint,
             'failure_count': len(matched),
             'summary': (
-                'Local model bridge (:18768) reported workspace credit/quota depletion (provider_error:TURN_FAILED).'
+                'Model bridge reported workspace credit/quota depletion (provider_error:TURN_FAILED).'
                 if is_quota
-                else 'Local model bridge (:18768) returned repeated provider_error:TURN_FAILED responses.'
+                else 'Model bridge returned repeated provider_error:TURN_FAILED responses.'
             ),
             'guidance': (
-                'Replenish workspace credits or switch the active model route on :18768 (studio-route.env), '
+                'Replenish workspace credits or switch the active model route/endpoint, '
                 'then resume or restart the continuous run — retries will keep failing until quota is restored.'
                 if is_quota
-                else 'Inspect the local :18768 model bridge health/logs and upstream provider quota, '
+                else 'Inspect the configured model bridge health/logs and upstream provider quota, '
                 'then pause/resume the wave once provider turns succeed.'
             ),
             'raw_error': matched[-1][:180],
@@ -2529,6 +2647,22 @@ class FactoryLoopAdapter:
                     and (cand.vram, dec) in frontier_keys
                 )
                 diagnostic = evidence(folder, cand.id, references.get(cand.id))
+                raw_screen_status = cand.data.get('status')
+                screen_status = (
+                    raw_screen_status.strip()
+                    if isinstance(raw_screen_status, str) and raw_screen_status.strip()
+                    else None
+                )
+                has_screen = (
+                    'screen_ok' in cand.data
+                    or screen_status in engineering_report.SCREEN_OUTCOMES
+                    or screen_status == 'tier1_only'
+                )
+                screen_fields: dict[str, Any] = {}
+                if has_screen:
+                    if screen_status is not None:
+                        screen_fields['screen_status'] = screen_status
+                    screen_fields['screen_ok'] = cand.data.get('screen_ok')
                 cand_rows.append({
                     **partial_metrics,
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
@@ -2551,10 +2685,7 @@ class FactoryLoopAdapter:
                     'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
-                    **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
-                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
-                       or cand.data.get('status') == 'tier1_only'
-                       else {}),
+                    **screen_fields,
                     'eligible': cand.eligible and not partial,
                     'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
@@ -3338,7 +3469,7 @@ class LabBridgeAdapter:
             'advisories': advisories,
             'outcome': str(outcome) if outcome else None,
             'verdict': verdict,
-            'valid': None,
+            'valid': False if raw_report_valid is False else None,
             'report_valid': raw_report_valid,
             'checks_summary': _summarize_report_checks(report_body),
             'report_sha256': report_sha256,
@@ -3492,7 +3623,7 @@ class LabBridgeAdapter:
         """Keep the queue timeout and response limit identical for connection tests and refreshes."""
         if not url:
             return 0, {}
-        if path == '/v1/queue':
+        if urlsplit(path).path == '/v1/queue':
             limit = 4 << 20
             if self._queue_token and url == self._resolved_url():
                 # The other probes run concurrently with the same headers.
@@ -3645,6 +3776,7 @@ class LabBridgeAdapter:
         }
         filter_qs = f'?{urlencode(filter_params)}' if filter_params else ''
         req_path = f'/v1/requests{filter_qs}'
+        queue_path = f'/v1/queue{filter_qs}'
         runs_path = f'/v1/runs{filter_qs}'
         meas_path = '/v1/measurements?' + urlencode({'measurement_status': 'measured', 'limit': '200', **filter_params})
 
@@ -3655,7 +3787,7 @@ class LabBridgeAdapter:
         # costs one timeout per refresh instead of one timeout per index.
         with ThreadPoolExecutor(max_workers=4) as pool:
             (h_status, health), (r_status, req_resp), (qs, qbody), (ts_code, tbody) = pool.map(
-                probe, ('/v1/health', req_path, '/v1/queue', '/v1/targets'),
+                probe, ('/v1/health', req_path, queue_path, '/v1/targets'),
             )
         # A Manager can serve its protected queue while worker health or
         # request discovery is unavailable. Each response describes only its own endpoint.
@@ -3749,7 +3881,7 @@ class LabBridgeAdapter:
         for qrow in queue_info.get('deliveries') or ():
             if isinstance(qrow, dict) and qrow.get('request_id'):
                 queue_by_req[str(qrow['request_id'])] = qrow
-        if isinstance(qbody, dict) and isinstance(qbody.get('pending'), list):
+        if not self._queue_token and isinstance(qbody, dict) and isinstance(qbody.get('pending'), list):
             for job in qbody['pending']:
                 if isinstance(job, dict) and job.get('request_id'):
                     queue_by_req.setdefault(str(job['request_id']), job)
@@ -3846,21 +3978,15 @@ class LabBridgeAdapter:
             first_row = mrows[0] if mrows else {}
             raw_state = str(mrun.get('state') or ('reported' if mrows else 'queued')).strip().lower()
             outcome = mrun.get('outcome') or first_row.get('outcome')
-            report_valid = mrun.get('report_valid') if isinstance(mrun.get('report_valid'), bool) else (True if mrows else None)
+            report_valid, verdict_val, valid_val = _derive_run_verdict_and_valid(
+                raw_state,
+                outcome,
+                mrun.get('report_valid'),
+                has_measurements=bool(mrows),
+            )
             ts = parse_timestamp(first_row.get('recorded_at') or mrun.get('updated_at') or mrun.get('created_at'))
             diag_req = mrun.get('diagnosis_request')
             diag_count = 1 if diag_req else 0
-            outcome_l = str(outcome or '').strip().lower()
-            verdict_val = (
-                'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
-                else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
-                else outcome
-            )
-            valid_val = (
-                True if (report_valid is True and verdict_val == 'pass')
-                else False if (report_valid is False or verdict_val == 'fail')
-                else None
-            )
             synth = {
                 'request_id': rid,
                 'task_id': mrun.get('task_id') or first_row.get('task_id'),
@@ -3923,8 +4049,64 @@ class LabBridgeAdapter:
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
                     item['report_valid'] = mrun['report_valid']
+                if item.get('report_valid') is False:
+                    item['valid'] = False
                 if not item.get('report_sha256') and mrun.get('report_sha256'):
                     item['report_sha256'] = str(mrun['report_sha256'])
+            # Preserve verified campaign_id, wave_id, and target_profile from Lab metadata
+            # so collect() can recheck scope filters even when task_ids are opaque.
+            scope_sources: list[dict[str, Any]] = []
+            if rid in req_entry_by_id:
+                scope_sources.append(req_entry_by_id[rid])
+            if rid in runs_by_req:
+                scope_sources.append(runs_by_req[rid])
+            if rid in meas_by_req:
+                scope_sources.extend(meas_by_req[rid])
+            if rid in queue_by_req:
+                scope_sources.append(queue_by_req[rid])
+            if rid in stored_by_req:
+                scope_sources.append(stored_by_req[rid])
+
+            seen_campaigns: list[str] = []
+            seen_waves: list[str] = []
+            seen_profiles: dict[str, str] = {}
+            for src in scope_sources:
+                if not isinstance(src, dict):
+                    continue
+                for ckey in ('campaign_id', 'continuous_campaign_id'):
+                    cval = src.get(ckey)
+                    if isinstance(cval, str) and cval.strip() and cval.strip() not in seen_campaigns:
+                        seen_campaigns.append(cval.strip())
+                wval = src.get('wave_id')
+                if isinstance(wval, str) and wval.strip() and wval.strip() not in seen_waves:
+                    seen_waves.append(wval.strip())
+                for pkey in ('target_profile', 'accepted_profile', 'profile'):
+                    pval = src.get(pkey)
+                    if isinstance(pval, str) and pval.strip():
+                        seen_profiles.setdefault(pval.strip().lower(), pval.strip())
+                rt = receipt_target(src)
+                if isinstance(rt, str) and rt.strip():
+                    seen_profiles.setdefault(rt.strip().lower(), rt.strip())
+                tid = src.get('target_id') or src.get('accepted_by') or src.get('target_affinity')
+                if isinstance(tid, str) and tid.strip():
+                    mapped_prof = target_profiles.get(tid.strip())
+                    if mapped_prof:
+                        seen_profiles.setdefault(mapped_prof.lower(), mapped_prof)
+            if not item.get('campaign_id') and len(seen_campaigns) == 1:
+                item['campaign_id'] = seen_campaigns[0]
+            if not item.get('wave_id') and len(seen_waves) == 1:
+                item['wave_id'] = seen_waves[0]
+            item_profile = item.get('target_profile') or item.get('accepted_profile')
+            if not item_profile and item.get('target_id'):
+                item_profile = target_profiles.get(str(item['target_id']).strip())
+            if isinstance(item_profile, str) and item_profile.strip():
+                seen_profiles.setdefault(item_profile.strip().lower(), item_profile.strip())
+            if len(seen_profiles) == 1:
+                verified_profile = next(iter(seen_profiles.values()))
+                if not item.get('target_profile'):
+                    item['target_profile'] = verified_profile
+                if not item.get('accepted_profile'):
+                    item['accepted_profile'] = verified_profile
             for row in meas_by_req.get(rid, []):
                 m_dict = item.setdefault('metrics', {})
                 m_dict.setdefault('benchmark_observations', []).append(
@@ -4071,6 +4253,9 @@ class LabBridgeAdapter:
                 for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'engine_id', 'package_id', 'release_digest'):
                     if item.get(key) is not None:
                         existing[key] = item[key]
+                for scope_key in ('campaign_id', 'wave_id', 'target_profile'):
+                    if not existing.get(scope_key) and item.get(scope_key):
+                        existing[scope_key] = item[scope_key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
                     merged_metrics = {**(existing.get('metrics') or {}), **(item.get('metrics') or {})}
                     if existing.get('report_sha256') == item.get('report_sha256'):
@@ -4088,6 +4273,8 @@ class LabBridgeAdapter:
                             existing[opt_key] = item[opt_key]
                     if existing.get('report_valid') is None and item.get('valid') is not None:
                         existing['report_valid'] = item['valid']
+                if existing.get('report_valid') is False:
+                    existing['valid'] = False
 
         if status == CapabilityStatus.DEGRADED_OFFLINE.value and merged_from_sqlite:
             status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
@@ -4291,16 +4478,11 @@ class LabBridgeAdapter:
                         mrun_d = mrun or {}
                         outcome = mrun_d.get('outcome') or first_row.get('outcome')
                         raw_state = str(mrun_d.get('state') or ('reported' if mrows else 'queued')).strip().lower()
-                        report_valid = (
-                            mrun_d.get('report_valid')
-                            if isinstance(mrun_d.get('report_valid'), bool)
-                            else (True if mrows else None)
-                        )
-                        outcome_l = str(outcome or '').strip().lower()
-                        verdict_val = (
-                            'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
-                            else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
-                            else outcome
+                        report_valid, verdict_val, valid_val = _derive_run_verdict_and_valid(
+                            raw_state,
+                            outcome,
+                            mrun_d.get('report_valid'),
+                            has_measurements=bool(mrows),
                         )
                         metrics_map: dict[str, Any] = {}
                         results_list: list[dict[str, Any]] = []
@@ -4350,7 +4532,7 @@ class LabBridgeAdapter:
                             'advisories': [],
                             'outcome': str(outcome) if outcome else None,
                             'verdict': verdict_val,
-                            'valid': True if (report_valid is True and verdict_val == 'pass') else (False if verdict_val == 'fail' else None),
+                            'valid': valid_val,
                             'report_valid': report_valid,
                             'checks_summary': mrun_d.get('summary') if isinstance(mrun_d.get('summary'), str) else None,
                             'report_sha256': mrun_d.get('report_sha256') or first_row.get('report_sha256'),
@@ -4541,13 +4723,10 @@ class LabBridgeAdapter:
         if export_dir.parent != custody_root:
             raise ValueError('Invalid custody export destination')
 
-        store = Store(folder)
-        try:
+        with Store.open_readonly(folder) as store:
             mb_spec = self._resolved_url() or self._resolved_mailbox_dir()
             manager = LabManager(store, route='mailbox', mailbox=mb_spec) if mb_spec else LabManager(store, route='mailbox')
             receipt = lab_report_custody.export_received_report(manager, task_id, req_id, export_dir)
-        finally:
-            store.close()
 
         archive_path = (custody_root / f'{export_id}.tar.gz').resolve()
         exported_files = sorted(
@@ -6068,9 +6247,12 @@ class ContinuousRunController:
                         it['note'] = 'Interrupted by Cockpit server restart (worker process exited)'
                 for row in camp.get('wave_attempts') or ():
                     if isinstance(row, dict) and row.get('status') == 'running':
+                        legal_stage = row.get('stage') if row.get('stage') in attempts.STAGES else 'worker'
                         row.update(
-                            attempts.diagnostic('worker_exited', row.get('stage') or 'worker'),
+                            attempts.diagnostic('worker_exited', legal_stage),
                             status='abandoned',
+                            stage=legal_stage,
+                            stage_status='failed',
                             terminal=False,
                             finished_at=now,
                         )
@@ -6165,13 +6347,21 @@ class ContinuousRunController:
                 from .gui_wave_executor import WaveExecutor
 
                 active_attempt_id = self._mark_attempts_abandoned(camp, now)
+                abandon_errors: list[str] = []
                 for wid in running_wave_ids:
                     wave_dir = wave_root / wid
                     if wave_dir.is_dir() and not wave_dir.is_symlink():
                         try:
                             WaveExecutor._abandon_dispatch(wave_dir, active_attempt_id, cancelled=True)
-                        except (OSError, sqlite3.Error, ValueError):
-                            pass
+                        except (OSError, sqlite3.Error, ValueError) as exc:
+                            err_msg = sanitize(f'{type(exc).__name__}: {exc}')[:240]
+                            abandon_errors.append(err_msg)
+                            logging.getLogger(__name__).warning(
+                                'Persisted campaign %s stop failed to abandon dispatch for %s: %s',
+                                campaign_id,
+                                wid,
+                                err_msg,
+                            )
                 for it in iterations:
                     if isinstance(it, dict) and it.get('status') in {'running', 'awaiting_lifecycle'}:
                         it['status'] = 'cancelled'
@@ -6180,6 +6370,10 @@ class ContinuousRunController:
                 camp['status'] = 'cancelled'
                 camp.pop('worker_alive_external', None)
                 camp.pop('cancel_state', None)
+                if abandon_errors:
+                    camp['cancel_error'] = '; '.join(abandon_errors)[:240]
+                else:
+                    camp.pop('cancel_error', None)
         camp['updated_at'] = now
         camp['updated_at_iso'] = iso_utc(now)
         atomic_json(path, sanitize(camp))
@@ -6230,8 +6424,11 @@ class ContinuousRunController:
             wave_exec = self._wave_executor
             thread = self._threads.get(campaign_id)
 
+        abandon_error: str | None = None
         if wave_exec is not None and callable(getattr(wave_exec, 'cancel', None)):
-            wave_exec.cancel(campaign_id, grace_s=grace_s)
+            cancel_res = wave_exec.cancel(campaign_id, grace_s=grace_s)
+            if isinstance(cancel_res, dict) and cancel_res.get('abandon_error'):
+                abandon_error = str(cancel_res['abandon_error'])
         if thread is not None and thread.is_alive():
             thread.join(timeout=max(0.5, float(grace_s) + 1.0))
 
@@ -6251,6 +6448,10 @@ class ContinuousRunController:
             self._mark_attempts_abandoned(camp, now)
             camp['status'] = 'cancelled'
             camp['stop_after_current'] = True
+            if abandon_error:
+                camp['cancel_error'] = sanitize(abandon_error)[:240]
+            else:
+                camp.pop('cancel_error', None)
             camp['updated_at'] = now
             camp['updated_at_iso'] = iso_utc(now)
             self._active_ids.discard(campaign_id)
@@ -6332,7 +6533,7 @@ class ContinuousRunController:
                          if row.get('wave_attempts') else row for row in campaigns]
         wave_root_for_managed = self._wave_executor.root if self._wave_executor is not None else None
         for row in campaigns:
-            if wave_root_for_managed is not None and not row.get('batch_progress'):
+            if wave_root_for_managed is not None:
                 bp = FactoryLoopAdapter._retained_campaign_batch_progress(wave_root_for_managed, row)
                 if bp:
                     row['batch_progress'] = bp

@@ -74,11 +74,26 @@ def test_invalid_source_never_reaches_assemble(tmp_path, monkeypatch, mode, cont
     with pytest.raises(ValueError, match=error):
         gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, mode)
     assemble.assert_not_called()
+    # A newly added file needs no cold import of the engine's Git history to reject it.
+    assert not (tmp_path / 'cache' / 'git').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The isolated build CLI requires Linux prctl')
+def test_isolated_runtime_error_survives_wave_diagnostic_limit(tmp_path):
+    bundle = _bundle(tmp_path, b'{"LLAMA_BLUEZONE_CUDA_DECODE":true}')
+    result = subprocess.run([sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_lab', 'build',
+                             bundle, tmp_path / 'cache', tmp_path, 'managed'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode
+    # lab_python retains the last 600 characters. The wave saves the first 600 including its prefix.
+    error = f'Isolated lab process failed: {result.stderr[-600:].strip()}'
+    assert 'LLAMA_BLUEZONE_CUDA_DECODE' in error[:600]
 
 
 @pytest.mark.parametrize('base,content,expected', [
     (None, json.dumps(VALID).encode(), VALID),
     (b'{"bad":true}', b'{}', {}),
+    (b'{}', json.dumps(VALID).encode(), VALID),
     (b'{"bad":true}', None, None),
     (json.dumps(VALID).encode(), json.dumps(VALID).encode(), VALID),
     (None, None, None),
@@ -101,6 +116,14 @@ def test_build_uses_final_tree_even_when_no_cached_checkout_exists(tmp_path, mon
     ('// diagnostics only\nfprintf(stderr, "active");\n', False),
     ('if (enabled) { GGML_LOG_INFO("active"); }\n', False),
     ('GGML_LOG_INFO("%s",\n    marker);\n', False),
+    ('GGML_LOG_INFO("active; parameters loaded");\n', False),
+    (r'GGML_LOG_INFO("active \"; // \""); /* comment; */', False),
+    ('GGML_LOG_INFO(R"msg(active "; parameters)msg");\n', False),
+    ('if (getenv("LLAMA_PRINT")) { GGML_LOG_INFO("active"); }\n', False),
+    ('if (trace && (n > 0))\n  std::cerr << "active;" << n << std::endl;\n', False),
+    ('if (getenv("LOG")) { GGML_LOG_INFO("active;"); compute(); }\n', True),
+    ('/* comment; */ output[0] = 42;\n', True),
+    ('if (enabled) {\n    compute();\n    GGML_LOG_INFO("done;");\n}\n', True),
     ('GGML_LOG_INFO("active"); output[i] += a[i] * b[i];\n', True),
     ('if (enabled) { compute(); }\n', True),
     ('GGML_LOG_INFO("active");\noutput[i] += a[i] * b[i];\n', True),
@@ -125,6 +148,15 @@ def test_worker_distinguishes_runtime_experiments_from_trivial_patches(tmp_path,
     row = {}
     gui_wave_lab._activation(row, arm, [])
     assert (row.get('status') != 'inactive') is eligible
+
+
+@pytest.mark.parametrize('base', [b'{}', b'{"env":{"LLAMA_DEBUG_KERNEL":"1"}}'], ids=['modified', 'inherited'])
+def test_bad_runtime_still_checked_against_base(tmp_path, monkeypatch, base):
+    bundle = _bundle(tmp_path, b'{"env":{"LLAMA_DEBUG_KERNEL":"1"}}', base=base)
+    monkeypatch.setattr(lab_build, 'assemble', lambda *a, **kw: pytest.fail('unexpected compile'))
+    with pytest.raises(ValueError, match='LLAMA_DEBUG_KERNEL'):
+        gui_wave_lab._build(bundle, tmp_path / 'cache', tmp_path, 'managed')
+    assert (tmp_path / 'cache' / 'git').is_dir()
 
 
 def test_executable_runtime_file_rejected_before_build(tmp_path, monkeypatch):
@@ -153,14 +185,16 @@ def test_valid_source_compiles_once_and_reuses_the_verified_receipt(tmp_path):
     # A real CMake build exercises Lab's checkout, compilation and cache without a CUDA toolchain.
     bundle = _bundle(tmp_path, json.dumps(VALID).encode(), buildable=True)
     cache = tmp_path / 'cache'
-    first = gui_wave_lab._build(bundle, cache, tmp_path, 'managed')
-    again = gui_wave_lab._build(bundle, cache, tmp_path, 'managed')
+    target = 'spark-gb10' if platform.machine() in ('aarch64', 'arm64') else 'bluezone-sm89'
+    first = gui_wave_lab._build(bundle, cache, tmp_path, 'managed', target_profile=target)
+    again = gui_wave_lab._build(bundle, cache, tmp_path, 'managed', target_profile=target)
     assert first['status'] == 'succeeded' and 'compile' in first['seconds']
     assert again['reused'] and again['build_key'] == first['build_key']
     assert first['runtime'] == again['runtime'] == VALID
     assert lab_build.sha256_file(Path(again['app']) / 'llama-server') == first['executable_sha256']
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='The isolated build CLI requires Linux prctl')
 def test_isolated_build_cli_checks_the_selected_machine_before_cmake(tmp_path):
     bundle = _bundle(tmp_path, b'{}', buildable=True)
     cache = tmp_path / 'cache'
@@ -177,6 +211,32 @@ def test_isolated_build_cli_checks_the_selected_machine_before_cmake(tmp_path):
     record = json.loads(result.stdout)
     assert record['machine'] == platform.machine() and record['status'] == 'succeeded'
     assert f'-DCMAKE_CUDA_ARCHITECTURES={native[1]}-real' in record['flags']
+
+
+@pytest.mark.parametrize('key', [
+    'LLAMA_KV_OFFLOAD', 'LLAMA_MOE_OFFLOAD', 'GGML_CUDA_OFFSET', 'GGML_OFFLOAD_EXPERTS', 'LLAMA_CUTOFF_K',
+])
+def test_optimization_names_are_not_opt_out_tokens(key):
+    runtime = {'env': {key: '1'}}
+    assert screen.validate_runtime_file(json.dumps(runtime).encode()) == runtime
+    assert fresh.runtime_launch(runtime) == ([], runtime['env'])
+    assert screen.launch(screen.arm_runtime(runtime)) == ([], runtime['env'])
+
+
+@pytest.mark.parametrize('key', [
+    'LLAMA_FOO_OFF', 'LLAMA_OFF_KERNEL', 'LLAMA_DEBUG_KERNEL', 'GGML_DISABLE_FUSION',
+    'GGML_LOG_LEVEL', 'LLAMA_LOG_LEVEL_OVERRIDE', 'LLAMA_DUMP_TENSORS', 'GGML_TRACE', 'AI4R_VERBOSE',
+])
+def test_explicit_opt_out_and_debug_controls_stay_blocked(key):
+    with pytest.raises(ValueError, match=key):
+        screen.launch({'switches': {key: True}}, allowed_env_keys=[key])
+    with pytest.raises(ValueError, match=key):
+        screen.arm_runtime({'env': {key: '1'}})
+
+
+def test_runtime_file_rejects_unknown_mode():
+    with pytest.raises(ValueError, match='managd'):
+        screen.validate_runtime_file(b'{}', mode='managd')
 
 
 def test_fresh_and_managed_use_identical_launch_rules():

@@ -11,7 +11,6 @@ from .capability_capsules.cuda_op_timer.run import HTTP
 from .contract_v2 import HOST_PATH
 from .fresh_bluezone import RUNTIME_FILE, RUNTIME_SWITCHES, speculation_launch
 from .lab_quality import requires_quality
-from .scheduler_direct import _OPT_OUT_OR_DEBUG_TOKENS
 from .targets import BLUEZONE, lab_profile
 
 SCREEN = 'screen'
@@ -24,6 +23,8 @@ UNRANKED = USAGE_ONLY | {'parity_failed'}
 
 ENV_KEY_RE = re.compile(r'\A[A-Z][A-Z0-9_]{1,96}\Z')
 SAFE_ENV_KEY_RE = re.compile(r'\A(?:LLAMA|GGML|AI4R|FACTORY_OPT)_[A-Z0-9_]{1,64}\Z')
+# Match complete controls, so OFF does not also reject OFFLOAD, OFFSET or CUTOFF.
+_OPT_OUT_OR_DEBUG = re.compile(r'(?:^|_)(?:DISABLE|OFF|DEBUG|VERBOSE|TRACE|LOG_LEVEL|DUMP)(?:_|$)')
 ENV_VALUE_RE = re.compile(r'\A[A-Za-z0-9._:+,-]{1,128}\Z')
 MAX_ENV_VALUE_LEN = 128
 MAX_RUNTIME_BYTES = 4096
@@ -94,8 +95,17 @@ def _validate_env_key(key, allowed):
         raise ValueError(f'Forbidden Bluezone runtime environment variable: {key}')
     if not (SAFE_ENV_KEY_RE.fullmatch(key) or key in allowed):
         raise ValueError(f'Unsupported Bluezone runtime environment variable: {key}')
-    if any(token in key for token in _OPT_OUT_OR_DEBUG_TOKENS):
+    if _OPT_OUT_OR_DEBUG.search(key):
         raise ValueError(f'Disallowed Bluezone opt-out or debug runtime environment variable: {key}')
+
+
+def is_opt_in_env_key(key):
+    """Return whether a patch can opt in to this flag without an explicit allowlist."""
+    try:
+        _validate_env_key(key, ())
+    except ValueError:
+        return False
+    return True
 
 
 def _validate_env_value(key, value):
@@ -265,6 +275,8 @@ def _unique_fields(pairs):
 
 def validate_runtime_file(blob_bytes, *, mode='managed'):
     """Validate the exact source blob. Return the settings retained in the build receipt."""
+    if mode not in ('managed', 'fresh', 'release'):
+        raise ValueError(f'Unsupported Bluezone runtime mode: {mode!r}')
     if len(blob_bytes) > MAX_RUNTIME_BYTES:
         raise ValueError(f'{RUNTIME_FILE} exceeds {MAX_RUNTIME_BYTES} bytes')
     try:
@@ -360,6 +372,14 @@ def markers_observed(markers, devices):
                 and sample['stock_activation_markers'].get(marker) is False for marker in markers)
         for sample in devices
     )
+
+
+def substantive_treatment(candidate):
+    """A runtime-only arm needs real launch options. A logging-only patch never qualifies."""
+    substantive = candidate['substantive_patch_ok']
+    if substantive is None and not any(launch(candidate.get('runtime', {}))):
+        return False
+    return substantive
 
 
 def activation_verified(row, delivery=None):
@@ -477,6 +497,11 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
     screens, ranking = {}, []
     for candidate in contenders:
         name = candidate['id']
+        # Known no-ops must not take a GPU probe or consume one of the shortlist slots.
+        if 'substantive_patch_ok' in candidate and substantive_treatment(candidate) is False:
+            screens[name] = dict(id=name, status='inactive', substantive_patch_ok=False, screen_ok=None,
+                                 stage1_ok=None, parity=None, gpu_results={})
+            continue
         quality = requires_quality(candidate.get('cdr_traits', ()), candidate.get('gate_policy', 'bit_exact'))
         rows, samples = measure_pair(pool, candidate, SCREEN, refs)
         if samples.keys() != refs.keys() or any('error' in row for row in rows):
@@ -495,5 +520,5 @@ def screen_wave(pool, measure_pair, stock, contenders, rank, *, target_profile=B
         screens[name]['status'] = 'shortlisted'
     summary = dict(stock=base, selected=selected, seconds=time.monotonic() - start,
                    stock_reference_seconds=reference_seconds,
-                   candidates=list(screens.values()))
+                   candidates=[row for row in screens.values() if SCREEN in row['gpu_results']])
     return screens, summary

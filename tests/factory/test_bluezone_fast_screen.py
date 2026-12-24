@@ -499,6 +499,33 @@ def test_32_combos_separate_screens_from_formal_results(tmp_path, lab_run):
     assert matrix['id21']['actual_tok_s'] == 379
 
 
+@pytest.mark.parametrize('substantive,runtime', [
+    (False, {'launch': {'-fa': 'on'}}),
+    (None, {'activation_markers': ['just a marker']}),
+])
+def test_inactive_sources_cannot_fill_the_shortlist(tmp_path, lab_run, substantive, runtime):
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch
+
+    run, contenders, calls = lab_run
+    # All eight higher IDs would outscore id1 in the short probe. id1 changes only runtime.
+    good = dict(contenders[0], substantive_patch_ok=None)
+    inactive = [dict(c, substantive_patch_ok=substantive, runtime=runtime)
+                for c in contenders[1:screen.SHORTLIST + 1]]
+    rows = {row['id']: row for row in run([*inactive, good])}
+    summary = executor.read_object(tmp_path / 'lab/screening.json')
+    assert summary['selected'] == [good['id']]
+    assert rows[good['id']]['status'] == 'certified'
+    assert {c[0] for c in calls} == {0, 1}
+    for candidate in inactive:
+        row = rows[candidate['id']]
+        assert row['status'] == 'inactive' and row['substantive_patch_ok'] is False
+        assert row['screen_ok'] is row['stage1_ok'] is row['parity'] is None
+        assert row['gpu_results'] == {}
+    stock = next(row for row in rows.values() if row.get('role') == 'baseline')
+    rows.pop(stock['id'])
+    dispatch._check_screening(summary, rows, stock)
+
+
 def test_all_screened_out_cannot_create_a_winner(lab_run):
     run, contenders, calls = lab_run
     rows = run(contenders[-4:])
@@ -845,7 +872,10 @@ def test_formal_activation_rejects_inactive_and_logging_only_siblings(lab_run, s
     for name in ('id1', 'id3', 'id4'):
         row = candidates[name]
         assert row['status'] == 'inactive' and 'tier2' not in row['gpu_results']
-        assert row['stage1_ok'] is True and all(item['parity'] for item in row['gpu_results']['tier1'])
+        if name == 'id4' and screened:
+            assert row['stage1_ok'] is None and row['gpu_results'] == {}
+        else:
+            assert row['stage1_ok'] is True and all(item['parity'] for item in row['gpu_results']['tier1'])
     good = candidates['id2']
     assert good['activation_markers_ok'] is True and good['parity'] is True
     assert good['activation_markers'] == ['candidate 2 active']

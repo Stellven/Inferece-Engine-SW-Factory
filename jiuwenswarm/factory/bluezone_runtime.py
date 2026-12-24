@@ -12,49 +12,90 @@ LIBRARY = re.compile(r'[A-Za-z0-9_+.-]+\.so(?:\.[A-Za-z0-9_+.-]+)?')
 EXECUTABLE = '@executable'
 
 
+def precheck_runtime_addition(patch, *, mode):
+    """Reject a bad new file before importing the bundled engine history.
+
+    Only additions can be read from an empty index. This check cannot admit a
+    source. The full patch and its expected tree are always verified on success.
+    """
+    from .bluezone_screen import RUNTIME_FILE
+    from .lab_build import BuildError, _git
+
+    if not patch.stat().st_size:
+        return
+    with tempfile.TemporaryDirectory(prefix='bluezone-addition-') as scratch:
+        _git(scratch, 'init', '-q', '--bare', '--template=')
+        try:
+            _git(scratch, 'apply', '--cached', '--whitespace=nowarn', f'--include={RUNTIME_FILE}',
+                 str(patch.resolve()))
+        except BuildError:
+            # Modifications and deletions need the base index in runtime_from_patch.
+            return
+        _runtime_at_tree(scratch, _git(scratch, 'write-tree'), mode)
+
+
 def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
     """Source custody validates runtime only. Lab owns the activation decision."""
     return inspect_patch(repo, base, patch, expected_tree=expected_tree, mode=mode)[0]
 
 
-# The four-arm control discounts diagnostics, comments and the guard around a
-# one-time log. A hit in a program that only added a print is not activation.
-_LOG_CALL = re.compile(
-    r'(?:if\s*\(\s*!?\s*\w+\s*\)\s*\{?\s*)?'
-    r'(?:(?:GGML|LLAMA)_LOG_\w+\b|LOG_(?:INF|DBG|WRN|ERR)\b|(?:std::)?(?:fprintf\s*\(\s*stderr\b|printf\s*\()'
-    r'|std::(?:cout|cerr)\b)'
+# Mask quoted text and comments before scanning statements. A separator inside
+# a diagnostic string must never turn the rest of the message into source code.
+_CPP_LITERAL = re.compile(
+    r'//[^\n]*|/\*.*?(?:\*/|\Z)|R"(?P<tag>[^\s()\\]{0,16})\(.*?\)(?P=tag)"'
+    r"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.DOTALL,
+)
+_DIAGNOSTIC = re.compile(
+    r'(?:(?:GGML|LLAMA)_LOG_\w+|LOG_(?:INF|DBG|WRN|ERR)|(?:std::)?printf)\s*\('
+    r'|(?:std::)?fprintf\s*\(\s*stderr\b|std::(?:cout|cerr)\s*<<'
 )
 _TRIVIAL = re.compile(
-    r'(?://|/\*|\*(?:/|\s)|[{}();,]\s*$|(?:static\s+)?(?:const\s+)?bool\s+\w+\s*='
-    r'|if\s*\(\s*!?\s*\w+\s*\)\s*\{?\s*$|\w+\s*=\s*(?:true|false)\s*;|return\s*;|")'
+    r'[\s{}();,]+|(?:(?:static\s+)?(?:const\s+)?bool\s+)?\w+\s*=\s*(?:true|false)\s*;|return\s*;'
 )
+_GUARD = re.compile(r'if\s*\(')
 
 
-def substantive_patch(diff):
-    """Inspect a canonical Git diff excluding the runtime file. None denotes no source change."""
-    if not diff:
-        return None
-    in_log = False
-    for line in diff.decode('utf-8', errors='replace').splitlines():
-        if not line.startswith('+') or line.startswith('+++ '):
-            in_log = False
-            continue
-        code = line[1:].strip()
-        # Skip continuation arguments, but inspect any code after the log statement.
-        while in_log or _LOG_CALL.match(code):
-            _, end, rest = code.partition(';')
-            in_log = not end
-            code = rest.strip()
-            if in_log:
-                break
-        if code and not _TRIVIAL.match(code):
+def _has_work(added):
+    """Discount logging and its guards, preserving other statements in the same block."""
+    code = _CPP_LITERAL.sub(lambda m: ' ' if m[0].startswith('/') else '""', added)
+    pos = 0
+    while pos < len(code):
+        if match := _TRIVIAL.match(code, pos):
+            pos = match.end()
+        elif match := _GUARD.match(code, pos):
+            # A condition may contain nested calls such as getenv(). Inspect the body.
+            pos, depth = match.end(), 1
+            while depth and pos < len(code):
+                depth += (code[pos] == '(') - (code[pos] == ')')
+                pos += 1
+        elif _DIAGNOSTIC.match(code, pos):
+            end = code.find(';', pos)
+            if end < 0:
+                return False
+            pos = end + 1
+        else:
             return True
     return False
 
 
+def substantive_patch(diff):
+    """Inspect contiguous additions in the verified zero-context diff, excluding runtime."""
+    if not diff:
+        return None
+    added = []
+    for line in diff.decode('utf-8', errors='replace').splitlines():
+        if line.startswith('+') and not line.startswith('+++ '):
+            added.append(line[1:])
+        elif added:
+            if _has_work('\n'.join(added)):
+                return True
+            added.clear()
+    return _has_work('\n'.join(added))
+
+
 def inspect_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
     """Read the post-image from the sealed patch, without checking out or running candidate code."""
-    from .bluezone_screen import MAX_RUNTIME_BYTES, RUNTIME_FILE, validate_runtime_file
+    from .bluezone_screen import RUNTIME_FILE
     from .lab_build import _git
 
     # Borrow the base objects without writing to the Actor's checkout or the Lab mirror.
@@ -68,18 +109,26 @@ def inspect_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
         tree = _git(scratch, 'write-tree')
         if expected_tree is not None and tree != expected_tree:
             raise ValueError('Bluezone runtime source differs from the admitted tree')
-        entry = _git(scratch, 'ls-tree', '-l', tree, '--', RUNTIME_FILE)
-        runtime = substantive = None
-        if entry:
-            permissions, kind, oid, size = entry.split('\t', 1)[0].split()
-            if (permissions, kind) != ('100644', 'blob') or int(size) > MAX_RUNTIME_BYTES:
-                raise ValueError(f'{RUNTIME_FILE} must be a regular 100644 file of at most {MAX_RUNTIME_BYTES} bytes')
-            runtime = validate_runtime_file(_git(scratch, 'cat-file', 'blob', oid, binary=True), mode=mode)
+        runtime = _runtime_at_tree(scratch, tree, mode)
+        substantive = None
         if expected_tree is not None:
             diff = _git(scratch, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '-U0',
                         base, tree, '--', f':(exclude){RUNTIME_FILE}', binary=True)
             substantive = substantive_patch(diff)
         return runtime, substantive
+
+
+def _runtime_at_tree(scratch, tree, mode):
+    from .bluezone_screen import MAX_RUNTIME_BYTES, RUNTIME_FILE, validate_runtime_file
+    from .lab_build import _git
+
+    entry = _git(scratch, 'ls-tree', '-l', tree, '--', RUNTIME_FILE)
+    if not entry:
+        return None
+    permissions, kind, oid, size = entry.split('\t', 1)[0].split()
+    if (permissions, kind) != ('100644', 'blob') or int(size) > MAX_RUNTIME_BYTES:
+        raise ValueError(f'{RUNTIME_FILE} must be a regular 100644 file of at most {MAX_RUNTIME_BYTES} bytes')
+    return validate_runtime_file(_git(scratch, 'cat-file', 'blob', oid, binary=True), mode=mode)
 
 
 def library_manifest(binary):

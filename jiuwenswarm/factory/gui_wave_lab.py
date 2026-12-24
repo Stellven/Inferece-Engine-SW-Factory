@@ -182,9 +182,7 @@ def _activation(row, candidate, devices):
     """Keep measured parity independent of whether the claimed code was active."""
     runtime = candidate.get('runtime', {})
     if 'substantive_patch_ok' in candidate:
-        substantive = candidate['substantive_patch_ok']
-        # An unchanged source needs an actual runtime treatment for a comparison.
-        row['substantive_patch_ok'] = False if substantive is None and not any(screening.launch(runtime)) else substantive
+        row['substantive_patch_ok'] = screening.substantive_treatment(candidate)
     markers = runtime.get('activation_markers')
     if markers:
         row['activation_markers'] = list(markers)
@@ -746,9 +744,11 @@ def _bundle_runtime(bundle, cache, mode):
     with tempfile.TemporaryDirectory(dir=lab_build._mkdir(cache / 'tmp')) as scratch:
         files = Path(scratch)
         source = lab_build._unpack(bundle, files)['source']
+        patch = files / source['patch']['name']
+        bluezone_runtime.precheck_runtime_addition(patch, mode=mode)
         repo = lab_build._mirror(cache, source, files, {})
         return bluezone_runtime.inspect_patch(
-            repo, source['base_commit'], files / source['patch']['name'], expected_tree=source['head_tree'], mode=mode,
+            repo, source['base_commit'], patch, expected_tree=source['head_tree'], mode=mode,
         )
 
 
@@ -804,7 +804,11 @@ if __name__ == '__main__':
         parser.add_argument('mode', nargs='?')
         parser.add_argument('shared_ccache', nargs='?')
         parser.add_argument('jobs', nargs='?', type=int)
-        result = _build(**vars(parser.parse_args(args)))
+        try:
+            result = _build(**vars(parser.parse_args(args)))
+        except ValueError as exc:
+            # Preserve the offending key within the wave's bounded diagnostic.
+            raise SystemExit(str(exc)) from exc
     elif action == 'profile':
         from .gui_kernel_profile import isolated
         result = isolated(*args)

@@ -279,3 +279,66 @@ def qualify_seed(directory, inputs, gpus, handoff, seed):
     write_json(directory / 'wave-handoff.json', handoff)
     write_json(directory / f'{directory.name}-leaderboard.json', board)
     return board
+
+
+def _measure(directory, inputs, gpus, deliveries, handoff, release, fresh, seed):
+    if seed:
+        board = qualify_seed(directory, inputs, gpus, handoff, seed)
+    else:
+        board = run_native(directory, inputs, gpus, deliveries, handoff, release=release, fresh=fresh)
+    return handoff, board
+
+
+def _main(argv):
+    """Private child of dispatch. All host inputs arrive on inherited descriptors."""
+    from contextlib import ExitStack
+    import json
+    import os
+    import signal
+    from threading import Thread
+    import time
+
+    from .gui_wave_isolation import share_gpu_locks
+    from .release_gate.contract import GateError
+
+    parent, source, destination, *leases = map(int, argv)
+    if os.getpgrp() != os.getpid():
+        raise RuntimeError('Native measurements require their own process group')
+
+    def watch_owner():
+        # A forced Cockpit shutdown may kill the dispatcher without unwinding
+        # its process_group context. Never continue in a detached GPU session.
+        while os.getppid() == parent:
+            time.sleep(0.25)
+        os.killpg(os.getpid(), signal.SIGKILL)
+
+    Thread(target=watch_owner, daemon=True).start()
+    with os.fdopen(source) as stream:
+        job = json.load(stream)
+    job['directory'] = Path(job['directory'])
+    for name in ('cuda', 'model', 'stock', 'profile'):
+        if name in job['inputs']:
+            job['inputs'][name] = Path(job['inputs'][name])
+    for row in job['deliveries']:
+        row['bundle'] = Path(row['bundle'])
+    if job['seed']:
+        job['seed']['binary'] = Path(job['seed']['binary'])
+    with os.fdopen(destination, 'w') as result, ExitStack() as stack:
+        # The existing inherited-FD path checks the provisioned file and flock.
+        # Reuse the same open file descriptions instead of acquiring a new pair.
+        for gpu, fd in zip(sorted(job['gpus']), leases, strict=True):
+            os.environ['FACTORY_LAB_BLUEZONE_LEASE_FD'] = str(fd)
+            stack.enter_context(share_gpu_locks([gpu]))
+        try:
+            handoff, board = _measure(**job)
+            reply = dict(handoff=handoff, board=board)
+        except GateError as exc:
+            reply = dict(gate=[exc.state, exc.reason])
+        except Exception as exc:
+            reply = dict(error=sanitize(f'{type(exc).__name__}: {exc}', encoding_errors='replace'))
+        json.dump(reply, result, allow_nan=False)
+
+
+if __name__ == '__main__':
+    import sys
+    _main(sys.argv[1:])

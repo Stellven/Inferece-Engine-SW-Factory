@@ -388,6 +388,44 @@ def verify_wave_report(directory, handoff, board, campaign_id, digest, *, packag
         raise ValueError('Bluezone report differs from retained wave evidence')
 
 
+_WORKER = (sys.executable, '-m', 'jiuwenswarm.factory.bluezone_wave_worker')
+
+
+class _WaveDeadline(TimeoutError):
+    """The budget for this dispatch expired, including time waiting for a pair."""
+
+
+def _run_measurement(wave):
+    """Only the trusted wave owner can pass paths and lease descriptors to this child."""
+    from tempfile import TemporaryFile
+    from .gui_wave_isolation import share_gpu_locks
+    from .lab_build import process_group
+
+    # Keep the Manager and its SQLite handles in the parent. The worker may use
+    # multiple build/measurement threads, so timing out a future cannot stop it.
+    with share_gpu_locks(wave.gpus) as leases, TemporaryFile() as request, TemporaryFile() as result:
+        params = dict(directory=wave.directory, inputs=wave.inputs, gpus=wave.gpus, deliveries=wave.deliveries,
+                      handoff=wave.handoff, release=wave.release, fresh=wave.fresh, seed=wave.seed)
+        request.write(json.dumps(params, default=os.fspath, allow_nan=False).encode())
+        request.seek(0)
+        args = [*_WORKER, str(os.getpid()), str(request.fileno()), str(result.fileno()), *map(str, leases)]
+        wave.remaining()
+        with process_group(args, stdout=None, stderr=None, grace=0.2,
+                           pass_fds=(request.fileno(), result.fileno(), *leases)) as group:
+            if not group.wait_for_exit(wave.remaining()):
+                raise wave.timeout_error()
+        wave.remaining()
+        if group.returncode:
+            raise RuntimeError(f'Bluezone measurement worker exited with status {group.returncode}')
+        result.seek(0)
+        reply = json.load(result)
+        if 'gate' in reply:
+            raise GateError(*reply['gate'])
+        if 'error' in reply:
+            raise RuntimeError(reply['error'])
+        return reply['handoff'], reply['board']
+
+
 class BluezoneWaveAgent(LabAgent):
     """Serve a paired job using host-owned inputs under the current dispatch lease."""
 
@@ -435,14 +473,8 @@ class BluezoneWaveAgent(LabAgent):
         self.accept(rid)
         try:
             self.progress(rid, 'Measuring the admitted wave', dict(gpu_ids=list(wave.gpus)))
-            # Preserve the admission record for reconciliation, including on mailbox retries.
-            handoff = deepcopy(wave.handoff)
-            if wave.seed:
-                board = bluezone_wave_worker.qualify_seed(wave.directory, wave.inputs, wave.gpus,
-                                                          handoff, wave.seed)
-            else:
-                board = bluezone_wave_worker.run_native(wave.directory, wave.inputs, wave.gpus, wave.deliveries,
-                                                        handoff, release=wave.release, fresh=wave.fresh)
+            handoff, board = _run_measurement(wave)
+            wave.remaining()
             wave.check_handoff(handoff)
             # Match the on-disk tier receipts even if a device error contained a secret.
             board = sanitize(board)
@@ -456,7 +488,8 @@ class BluezoneWaveAgent(LabAgent):
                 if self.publication:
                     raise  # Reconcile without failing a possibly committed POST.
             if self.mailbox.thread(rid)['state'] in ('accepted', 'running'):
-                self.fail(rid, f'Bluezone measurement failed: {type(exc).__name__}')
+                detail = str(exc) if isinstance(exc, _WaveDeadline) else type(exc).__name__
+                self.fail(rid, f'Bluezone measurement failed: {detail}')
             raise
 
 
@@ -464,9 +497,12 @@ class _WaveRunner:
     """Serve only this owner's pinned request while the dispatcher holds both UUID locks."""
 
     gate_error = None
+    expired = None
 
-    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed, wait):
+    def __init__(self, manager, agent, directory, inputs, gpus, deliveries, handoff, release, fresh, seed, wait, timeout):
         self.wait = wait
+        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
         self.manager, self.agent = manager, agent
         self.directory, self.inputs, self.gpus = directory, inputs, gpus
         self.deliveries, self.handoff = deliveries, handoff
@@ -478,6 +514,16 @@ class _WaveRunner:
                                          state_file=home / 'discord-notifications.json')
         self.outbox = DiscordNotificationOutbox(notifier, home)
 
+    def timeout_error(self):
+        self.expired = _WaveDeadline(f'Bluezone wave {self.directory.name} dispatch timed out after {self.timeout:g} s')
+        return self.expired
+
+    def remaining(self):
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise self.timeout_error()
+        return seconds
+
     def __call__(self, job):
         self.wait.finish()  # The dispatcher now holds both UUID locks.
         # A lost send or report response can follow a durable mailbox write.
@@ -487,7 +533,10 @@ class _WaveRunner:
                                       ('request_id', 'manager_report_sha256', 'report_sha256')}
         for attempt in range(3):
             try:
-                return self._serve(job)
+                self.remaining()
+                result = self._serve(job)
+                self.remaining()
+                return result
             except MailboxError as exc:
                 # Manager wraps a failed read when reconciling a previous send.
                 remote = exc if isinstance(exc, RemoteError) else exc.__cause__
@@ -498,7 +547,7 @@ class _WaveRunner:
                         return LabResult('failed', dict(collection_pending=True, **self.agent.publication),
                                          f'Bluezone report collection pending: {exc}')
                     raise
-                time.sleep(2 ** attempt)
+                time.sleep(min(2 ** attempt, self.remaining()))
             except GateError as exc:
                 self.gate_error = exc
                 raise
@@ -697,21 +746,14 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
         runner = _WaveRunner(LabManager(store, factory, route='mailbox'),
                              BluezoneWaveAgent(lab, name='bluezone-wave', kind='command', profile=BLUEZONE,
                                                state=store.home / 'wave-agent'),
-                             directory, inputs, gpus, deliveries, sanitize(handoff), release, fresh, seed, wait)
+                             directory, inputs, gpus, deliveries, sanitize(handoff), release, fresh, seed, wait, timeout)
         dispatcher = _dispatcher(gpus, runner)
         job = dispatcher.enqueue(handoff['continuous_campaign_id'], directory.name, BLUEZONE, handoff['model'],
                                  dict(bluezone_wave_task=runner.wave_task_id, package_id=runner.package_id),
                                  required_gpus=2, idempotency_key=runner.wave_task_id)
         if job.state == 'failed' and job.bluezone_collection_pending:
             job = dispatcher.retry_bluezone_collection(job)
-        deadline = time.monotonic() + timeout
-
-        def remaining():
-            seconds = deadline - time.monotonic()
-            if seconds <= 0:
-                raise TimeoutError(f'Bluezone wave {directory.name} dispatch timed out after {timeout:g} s')
-            return seconds
-
+        remaining = runner.remaining
         try:
             while job.state in ('queued', 'leased', 'running'):
                 remaining()
@@ -722,6 +764,8 @@ def dispatch_wave(directory, inputs, gpus, deliveries, handoff, *, release=None,
                     wait.retry(busy)
                     continue
                 job = dispatcher.get_job(job.job_id)
+                if runner.expired:
+                    raise runner.expired
                 if retry_collection and job.state == 'failed' and job.bluezone_collection_pending:
                     # Back off outside the leases and allow just one more collection cycle here.
                     retry_collection = False

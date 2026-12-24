@@ -221,16 +221,16 @@ def export_oci(tag, directory, platform_name='linux/arm64', timeout=1800):
 
 
 
-class BuildError(ValueError):
-    pass
-
-
 def build_diagnostic(error):
     """Keep the compiler's message, excluding the isolated driver traceback and private slot path."""
     from .redact import sanitize
 
     detail = str(error).rsplit('lab_build.BuildError: ', 1)[-1]
     return sanitize(re.sub(r'\S*/slots/[0-9a-f]+/src/', '', detail))[-1200:]
+
+
+class BuildError(ValueError):
+    pass
 
 
 def sha256_file(path):

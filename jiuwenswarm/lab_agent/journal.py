@@ -101,6 +101,18 @@ def _sync_dir(path):
         os.close(fd)
 
 
+class IdempotencyConflict(ValueError):
+    """Submission conflicts with an identity already bound by the journal."""
+
+
+class Deferred(RuntimeError):
+    """The target cannot safely admit or start work right now."""
+
+    def __init__(self, message="", *, code="preflight_unready"):
+        super().__init__(message)
+        self.code = code
+
+
 class Journal:
     @classmethod
     def initialize(cls, db_path, target):
@@ -188,42 +200,55 @@ class Journal:
         result["cancel_requested"] = bool(result["cancel_requested"])
         return result
 
+    def _replay(self, db, request, retry_of):
+        attempt, req, key = (check_name(request.get(k)) for k in ("attempt_id", "request_id", "idempotency_key"))
+        if db.execute("SELECT 1 FROM unstarted_requests WHERE request_id=?", (req,)).fetchone():
+            raise IdempotencyConflict("factory request closed before native admission")
+        prior = db.execute(
+            "SELECT attempt_id,payload_sha256 FROM jobs WHERE attempt_id=? OR idempotency_key=?",
+            (attempt, key),
+        ).fetchall()
+        if prior:
+            if (
+                len(prior) == 1
+                and prior[0]["attempt_id"] == attempt
+                and prior[0]["payload_sha256"] == hashlib.sha256(canonical(request)).hexdigest()
+            ):
+                return self._job(db, attempt)
+            raise IdempotencyConflict("conflicting attempt or idempotency key")
+        old = db.execute(
+            """SELECT attempt_id,machine_readiness,manifest_sha256,request FROM jobs
+               WHERE request_id=? ORDER BY rowid DESC LIMIT 1""",
+            (req,),
+        ).fetchone()
+        if (old or retry_of is not None) and (
+            not old
+            or retry_of != old["attempt_id"]
+            or not old["manifest_sha256"]
+            or old["machine_readiness"] != "ready"
+            or json.loads(old["request"]).get("package_sha256") != request.get("package_sha256")
+        ):
+            raise IdempotencyConflict("new attempt requires an explicit retry of the finished predecessor")
+        return None
+
+    def replay(self, request, *, retry_of=None):
+        """Look up retransmissions before preflight, grant expiry checks or asset pinning."""
+        with self._db(write=False) as db:
+            return self._replay(db, request, retry_of)
+
     def submit(self, request, *, retry_of=None):
-        attempt, req, key = (check_name(request[k]) for k in ("attempt_id", "request_id", "idempotency_key"))
         encoded = canonical(request)
         if request["target"] != self.target or len(encoded) > 1024 * 1024:
             raise ValueError("invalid target or oversized package")
         digest = hashlib.sha256(encoded).hexdigest()
         with self._db() as db:
-            if db.execute("SELECT 1 FROM unstarted_requests WHERE request_id=?", (req,)).fetchone():
-                raise ValueError("factory request closed before native admission")
-            prior = db.execute(
-                "SELECT attempt_id,payload_sha256 FROM jobs WHERE attempt_id=? OR idempotency_key=?",
-                (attempt, key),
-            ).fetchall()
-            if prior:
-                if (
-                    len(prior) == 1
-                    and prior[0]["attempt_id"] == attempt
-                    and prior[0]["payload_sha256"] == digest
-                ):
-                    return self._job(db, attempt)
-                raise ValueError("conflicting attempt or idempotency key")
+            # Recheck atomically with insertion, including the mailbox cancellation fence.
+            previous = self._replay(db, request, retry_of)
+            if previous:
+                return previous
             if db.execute("SELECT quarantine FROM machine").fetchone()[0] is not None:
-                raise ValueError("target quarantined")
-            old = db.execute(
-                """SELECT attempt_id,machine_readiness,manifest_sha256 FROM jobs
-                                WHERE request_id=? ORDER BY rowid DESC LIMIT 1""",
-                (req,),
-            ).fetchone()
-            if old or retry_of is not None:
-                if (
-                    not old
-                    or retry_of != old["attempt_id"]
-                    or not old["manifest_sha256"]
-                    or old["machine_readiness"] != "ready"
-                ):
-                    raise ValueError("new attempt requires an explicit retry of the finished predecessor")
+                raise Deferred("Target is quarantined", code="target_quarantined")
+            attempt, req, key = request["attempt_id"], request["request_id"], request["idempotency_key"]
             db.execute(
                 """INSERT INTO jobs(attempt_id,request_id,idempotency_key,target,request,payload_sha256,stage,retry_of)
                           VALUES(?,?,?,?,?,?,'queued',?)""",
@@ -235,6 +260,17 @@ class Journal:
     def get(self, attempt):
         with self._db(write=False) as db:
             return self._job(db, attempt)
+
+    def audit_orphan_pin(self, attempt):
+        """Record release intent before changing the separate cache under the host lock."""
+        with self._db() as db:
+            if db.execute("SELECT 1 FROM jobs WHERE attempt_id=?", (attempt,)).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO machine_audit SELECT ?,generation,'release_orphan_pin',? FROM machine",
+                (time.time_ns(), check_name(attempt)),
+            )
+            return True
 
     def close_unstarted(self, request_id, attempt_id, package_sha256):
         """Serialize closing a never-submitted mailbox request with native submission."""

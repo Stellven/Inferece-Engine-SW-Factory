@@ -222,6 +222,7 @@ def test_594_zero_mock_combine_cdr_wave_attribution_stock_runtime_isolation_and_
     )
     monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: local_ccs)
     monkeypatch.setenv('FACTORY_HOME', str(home))
+    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
 
     from jiuwenswarm.factory import parallel as _parallel
 

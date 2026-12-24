@@ -712,6 +712,7 @@ def test_579_review_optional_drop_and_rewire_dispatch_binding_e2e(tmp_path: Path
 
     home = tmp_path / 'home'
     monkeypatch.setenv('FACTORY_HOME', str(home))
+    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
     base_repo = home / 'agent-workspace' / 'llama.cpp.git'
     base_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(['git', 'init', '-q'], cwd=base_repo, check=True)

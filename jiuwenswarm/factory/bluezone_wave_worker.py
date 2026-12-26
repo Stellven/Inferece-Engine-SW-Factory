@@ -4,6 +4,7 @@ import subprocess
 
 from . import bluezone_resident, bluezone_runtime, bluezone_screen, fresh_bluezone, gui_wave_lab, lab_build
 from .redact import sanitize
+from .targets import BLUEZONE, lab_profile
 
 
 def _deliveries(deliveries, handoff):
@@ -20,13 +21,13 @@ def is_managed(handoff):
     return handoff.get('fresh_inputs') is None and handoff.get('release_gate') is None
 
 
-def _verified_binary(builds, owner, row, build, *, resident):
+def _verified_binary(builds, owner, row, build, *, resident, target_profile):
     if resident and 'tree_cache_hit' in build:
         from .cdr_fast_build import cached_binary_path
         base, tree = row['source']['base_commit'], row['source']['head_tree']
         if not all(lab_build.COMMIT.fullmatch(sha) for sha in (base, tree)):
             raise ValueError('Invalid resident source identity')
-        binary = cached_binary_path(builds / '.resident' / base, tree)
+        binary = cached_binary_path(builds / '.resident' / base, tree, target_profile=target_profile)
     else:
         binary = builds / f".{owner}" / 'app' / 'llama-server'
     app = binary.parent
@@ -95,7 +96,7 @@ def restore_contenders(directory, deliveries, handoff):
         if owner != row['id'] and (not managed or sources.get(owner) != key):
             raise ValueError('Staged application belongs to a different source')
         sources[row['id']] = key
-        binary = _verified_binary(builds, owner, row, build, resident=resident)
+        binary = _verified_binary(builds, owner, row, build, resident=resident, target_profile=handoff['target_profile'])
         if managed and (build['runtime'] != delivery['runtime'] or build.get('resident') != delivery.get('resident')):
             raise ValueError('Bluezone runtime differs from the wave handoff')
         candidate = _contender(row, build, binary, managed=managed, resident=resident)
@@ -123,10 +124,11 @@ def _stream_builds(produce, measure):
 def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fresh=None):
     """Run one native wave synchronously inside the dispatcher's GPU lock context."""
     from .gui_wave_executor import (
-        BLUEZONE, _prebuild_shared_sources, _stage_build, _unique_launches, _verify_delivery_bundle,
+        _prebuild_shared_sources, _stage_build, _unique_launches, _verify_delivery_bundle,
         read_object, write_json,
     )
 
+    target = lab_profile(handoff['target_profile'])
     measured = fresh is not None
     fast_screen = handoff.get('fast_screen', False)
     resident = handoff.get('resident', False)
@@ -233,9 +235,9 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
     board_path = directory / f'{directory.name}-leaderboard.json'
 
     def leaderboard(results):
-        return {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *duplicates, *failures]}
+        return {'campaign_id': directory.name, 'target': target.name, 'results': [*results, *duplicates, *failures]}
 
-    options = {}
+    options = {'target_profile': target.name}
     if measured:
         options.update(fresh=fresh, checkpoint=lambda rows: write_json(board_path, leaderboard(rows)))
     elif release:
@@ -271,7 +273,7 @@ def run_native(directory, inputs, gpus, deliveries, handoff, *, release=None, fr
 
 
 def qualify_seed(directory, inputs, gpus, handoff, seed):
-    from .gui_wave_executor import BLUEZONE, write_json
+    from .gui_wave_executor import write_json
 
     rows = gui_wave_lab.benchmark(directory, inputs, gpus, [seed], handoff['vram_limit_mib'],
                                   fresh=handoff['fresh_inputs'])

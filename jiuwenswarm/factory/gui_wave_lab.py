@@ -1,4 +1,4 @@
-"""Bluezone's paired, two-tier greedy parity and throughput measurements."""
+"""Native Lab stock comparisons and two-tier greedy parity measurements."""
 from contextlib import ExitStack, contextmanager
 import ctypes
 import json
@@ -8,15 +8,18 @@ import socket
 from statistics import mean, median
 import subprocess
 import sys
+import tempfile
 import time
 from threading import Event, Thread
 from pathlib import Path
 
 from .capability_capsules.cuda_op_timer.run import _fetch
-from .gui_wave_isolation import GpuLeaseBusy, gpu_locks, lab_python
+from .gui_wave_isolation import GpuLeaseBusy, check_gpu_release, gpu_locks, gpu_snapshot, lab_python
+from .lab_process import exit_status, process_group
 from . import bluezone_screen as screening
+from .targets import BLUEZONE, lab_profile
 
-PORT = 5175
+LOOPBACK = '127.0.0.1'
 _LONG_CONTEXT_DOC = "\n".join(
     f"[Section {i:02d}] Subsystem Telemetry & Kernel Scheduling Note {i}: "
     f"On Ada Lovelace (sm_89, 736 GB/s GDDR6X, 64 MiB L2), hybrid Mamba2 + GQA + sparse MoE inference "
@@ -130,11 +133,20 @@ def staged_quant(model):
     return meta['detected_quant']
 
 
-def _server(binary, inputs, gpu, host, runtime=None):
+def isolated_server(binary, inputs, gpu, runtime=None):
+    """Allocate the server and client endpoint in the worker's private network namespace."""
+    with socket.socket() as sock:
+        sock.bind((LOOPBACK, 0))
+        host, port = sock.getsockname()
+        command, env = _server(binary, inputs, gpu, host, runtime, port=port)
+    return command, env, f'http://{host}:{port}'
+
+
+def _server(binary, inputs, gpu, host, runtime=None, *, port=0):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
-               '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(PORT)]
+               '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(port)]
     if runtime:
         args, switches = screening.launch(runtime)
         command.extend(args)
@@ -155,14 +167,14 @@ def _server_log(path, markers):
 
 def _ready(engine, endpoint, interval=0.2):
     deadline = time.monotonic() + 75
-    while time.monotonic() < deadline and engine.poll() is None:
+    while time.monotonic() < deadline and exit_status(engine) is None:
         try:
             if _fetch(endpoint + '/health').get('status') == 'ok':
                 return
         except OSError:
             pass
         time.sleep(interval)
-    code = engine.poll()
+    code = exit_status(engine)
     reason = 'timeout' if code is None else f'exit={code}'
     raise RuntimeError(f'llama-server did not become healthy on {endpoint} ({reason})')
 
@@ -182,51 +194,38 @@ def _measure_stage(endpoint, stage, stream_once, observe=lambda: None, *, record
     return samples
 
 
-def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None, single=False):
+def _measure(binary, inputs, gpu, tier, runtime=None, libraries=None, single=False):
     from .bluezone_runtime import loaded_libraries, verify_libraries
 
     if libraries is not None:
         app_libraries = {name: digest for name, digest in libraries.items() if '/' not in name}
         verify_libraries(binary, app_libraries)
-    command, env = _server(binary, inputs, gpu, host, runtime)
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, PORT))
-    endpoint = f'http://{host}:{PORT}'
+    command, env, endpoint = isolated_server(binary, inputs, gpu, runtime)
     # The isolated driver's stdout carries only the JSON measurement receipt.
-    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                          stdout=sys.stderr, stderr=subprocess.STDOUT) as engine:
-        try:
-            _ready(engine, endpoint)
-            loaded, digests = {}, {}
+    with process_group(command, env=env, stdin=subprocess.DEVNULL,
+                       stdout=sys.stderr, stderr=subprocess.STDOUT) as engine:
+        _ready(engine, endpoint)
+        loaded, digests = {}, {}
 
-            def observe_mappings():
-                if libraries is not None:
-                    current = loaded_libraries(engine.pid, binary, inputs['cuda'], libraries, digests=digests)
-                    if any(loaded.get(name, digest) != digest for name, digest in current.items()):
-                        raise ValueError('Bluezone mapped code changed during measurement')
-                    loaded.update(current)
+        def observe_mappings():
+            if libraries is not None:
+                current = loaded_libraries(engine.pid, binary, inputs['cuda'], libraries, digests=digests)
+                if any(loaded.get(name, digest) != digest for name, digest in current.items()):
+                    raise ValueError('Mapped code changed during measurement')
+                loaded.update(current)
 
-            def measure_stage(stage, stream_once):
-                return _measure_stage(endpoint, stage, stream_once, observe_mappings)
+        def measure_stage(stage, stream_once):
+            return _measure_stage(endpoint, stage, stream_once, observe_mappings)
 
-            if tier in (screening.REFERENCES, screening.FORMAL_REFERENCES):
-                if runtime or libraries is not None or single:
-                    raise ValueError('Stock references require the unmodified managed baseline')
-                return screening.stock_references(measure_stage, include_screen=tier == screening.REFERENCES)
-            samples = measure_stage(tier, single)
-            if libraries is None:
-                return samples
-            verify_libraries(binary, app_libraries)
-            return {'samples': samples, 'loaded_runtime_libraries': loaded}
-        finally:
-            if engine.poll() is None:
-                engine.terminate()
-                try:
-                    engine.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    engine.kill()
-                    engine.wait()
+        if tier in (screening.REFERENCES, screening.FORMAL_REFERENCES):
+            if runtime or libraries is not None or single:
+                raise ValueError('Stock references require the unmodified managed baseline')
+            return screening.stock_references(measure_stage, include_screen=tier == screening.REFERENCES)
+        samples = measure_stage(tier, single)
+        if libraries is None:
+            return samples
+        verify_libraries(binary, app_libraries)
+        return {'samples': samples, 'loaded_runtime_libraries': loaded}
 
 
 def _signature(sample):
@@ -264,6 +263,8 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
             if done.wait(0.1 if resident else 0.5):
                 return
 
+    # A resident session owns its allocation across visits and checks it on close.
+    baseline = None if resident else gpu_snapshot(gpu)
     monitor = Thread(target=sample_memory)
     monitor.start()
     try:
@@ -289,8 +290,10 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
     finally:
         done.set()
         monitor.join()
+        if not resident:
+            check_gpu_release(gpu, baseline)
     if errors or len(usage) < 2 or max(usage) > vram_limit:
-        raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
+        raise ValueError(f'GPU {gpu} VRAM sampling failed or exceeded the target budget')
     if resident:
         return samples, max(usage), visit
     if libraries is not None:
@@ -308,13 +311,13 @@ def sample_result(gpu, samples, peak, control):
 def validate_fresh_samples(samples, tier, peak, budget):
     required = {workload['id']: workload['n_predict'] for workload in WORKLOADS if workload['tier'] <= tier}
     if not isinstance(samples, dict) or samples.keys() != required.keys():
-        raise ValueError(f'Bluezone Tier-{tier} device receipt lacks the required workloads')
+        raise ValueError(f'Tier-{tier} device receipt lacks the required workloads')
     if type(peak) is not int or not 0 < peak <= budget:
-        raise ValueError('Bluezone device receipt has invalid peak VRAM')
+        raise ValueError('Device receipt has invalid peak VRAM')
     metrics = ('decode_tok_s', 'server_decode_tok_s', 'client_decode_tok_s', 'ttft_ms', 'itl_p95_ms')
     for workload, repeats in samples.items():
         if not isinstance(repeats, list) or len(repeats) != tier:
-            raise ValueError(f'Bluezone Tier-{tier} device receipt lacks the required repeats for {workload}')
+            raise ValueError(f'Tier-{tier} device receipt lacks the required repeats for {workload}')
         for sample in repeats:
             tokens = sample.get('tokens') if isinstance(sample, dict) else None
             if (not isinstance(tokens, list) or not 0 < len(tokens) <= required[workload]
@@ -324,7 +327,7 @@ def validate_fresh_samples(samples, tier, peak, budget):
                     or any(type(sample.get(key)) not in (int, float) or not math.isfinite(sample[key])
                            or sample[key] <= 0 for key in metrics)
                     or sample['decode_tok_s'] != sample['client_decode_tok_s']):
-                raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
+                raise ValueError(f'Tier-{tier} device receipt has invalid native samples for {workload}')
 
 
 class GpuLeaseWait:
@@ -362,7 +365,7 @@ class GpuLeaseWait:
 
 @contextmanager
 def _lab_gpu_locks(gpus, on_stage):
-    """Retry only acquisition of the full pair, never the measurement body."""
+    """Retry only acquisition of the full device set, never the measurement body."""
     wait = GpuLeaseWait(on_stage)
     with ExitStack() as leases:
         try:
@@ -378,14 +381,17 @@ def _lab_gpu_locks(gpus, on_stage):
 
 
 def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
-              fast_screen=False, resident=False, on_stage=None):
+              fast_screen=False, resident=False, on_stage=None, target_profile=BLUEZONE):
     from . import cdr_fast_build
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
 
-    if len(set(gpus)) != 2:
-        raise ValueError('The paired lab requires two distinct GPUs')
+    target = lab_profile(target_profile)
+    if target.name != BLUEZONE and (release is not None or fresh is not None):
+        raise ValueError('Fresh and release qualification require Bluezone')
+    target.check_gpus(gpus)
+    target.check_gpus(gpus.values())
     evidence = directory / 'lab'
     evidence.mkdir()
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
@@ -487,7 +493,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                     expected = {item['id'] for item in screening.probes(WORKLOADS)}
                     if (sample.keys() != expected or any(len(repeats) != 1 or
                             len(repeats[0]['tokens']) != screening.WINDOW for repeats in sample.values())):
-                        raise ValueError('Incomplete Bluezone screen windows')
+                        raise ValueError(f'Incomplete {target.name} screen windows')
                 rows.append(sample_result(gpu, sample, peak, control[gpu] if control else sample))
                 if sessions and candidate is not stock:
                     rows[-1]['resident'], = trace
@@ -519,7 +525,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                             runtime_libraries=libraries, loaded_runtime_libraries=loaded)
         if not (release or fresh):
             if sha256_file(binary) != candidate['executable_sha256']:
-                raise ValueError('Bluezone executable changed during measurement')
+                raise ValueError(f'{target.name} executable changed during measurement')
             measured.update(id=candidate['id'], tier=tier, wave_id=directory.name, input_sha256=pins,
                             executable_sha256=candidate['executable_sha256'],
                             gate_policy=candidate.get('gate_policy', 'bit_exact'))
@@ -535,18 +541,19 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     def register(stream):
         for row in stream:
             if row['id'] in candidates or row['id'] == stock['id']:
-                raise ValueError('Duplicate Bluezone candidate identity')
+                raise ValueError(f'Duplicate {target.name} candidate identity')
             candidates[row['id']] = row
             yield row
 
     streaming = iter(contenders) is contenders
     contenders = register(contenders) if streaming else list(register(contenders))
     with (_lab_gpu_locks(gpus, on_stage),
-          cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions)):
+          cdr_fast_build.paired_gpu_sweep(gpus, resident=resident, target_profile=target.name) as (pool, sessions)):
         started = time.monotonic()
         if fast_screen:
             ordered = sessions.order(contenders) if sessions and not streaming else contenders
-            screens, summary = screening.screen_wave(pool, measure_pair, stock, ordered, rank_finalists)
+            screens, summary = screening.screen_wave(pool, measure_pair, stock, ordered, rank_finalists,
+                                                     target_profile=target.name)
             for row in screens.values():
                 row['quant'] = quant
             write_json(evidence / 'screening.json', summary)
@@ -557,7 +564,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 return list(screens.values())
         stock1, reference1 = measure_pair(pool, stock, 1)
         if not all(row['parity'] for row in stock1):
-            raise RuntimeError('Tier-1 stock measurements failed on the GPU pair')
+            raise RuntimeError(f'Tier-1 stock measurements failed on {target.name}')
         preliminary_stock = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'stage1_ok': True,
                              'gpu_results': {'tier1': stock1}}
         if checkpoint:
@@ -583,11 +590,11 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             if release:
                 finalists = finalists[:4]
         else:
-            finalists = rank_finalists(results, stock1)
+            finalists = rank_finalists(results, stock1, target_profile=target.name)
         if finalists or release or fresh:
             stock2, reference2 = measure_pair(pool, stock, 2)
             if not all(row['parity'] for row in stock2):
-                raise RuntimeError('Tier-2 stock measurements failed on the GPU pair')
+                raise RuntimeError(f'Tier-2 stock measurements failed on {target.name}')
             stock_rate = mean(row['decode_tok_s'] for row in stock2)
             baseline = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
                         'stage1_ok': True, 'decode_tok_s': stock_rate,
@@ -613,7 +620,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         sweep = {
             'engine': 'cdr_fast_build.paired_gpu_sweep',
             'elapsed_s': round(time.monotonic() - started, 3),
-            'wave_id': directory.name, 'resident': resident, 'fast_screen': fast_screen,
+            'wave_id': directory.name, 'target_profile': target.name, 'resident': resident, 'fast_screen': fast_screen,
         }
         if resident:
             sweep.update(stock_sessions=len(references),
@@ -642,25 +649,48 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     return results
 
 
-def rank_finalists(rows, stock, *, tier='tier1'):
+def rank_finalists(rows, stock, *, tier='tier1', target_profile=BLUEZONE):
     from .cc_scorecard import device_pairs, paired_effect
 
     ranked = []
     for row in rows:
         if tier == screening.SCREEN or row['stage1_ok']:
-            delta = paired_effect(device_pairs(stock, row['gpu_results'][tier]))
+            pairs = device_pairs(stock, row['gpu_results'][tier], target_profile=target_profile)
+            delta = paired_effect(pairs, target_profile=target_profile)
             if delta is not None:
                 ranked.append((-delta, row['id'], row))
     slots = screening.SHORTLIST if tier == screening.SCREEN else 4
     return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:slots]]
 
 
-def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None):
+def _bundle_runtime(bundle, cache, mode):
+    from . import bluezone_runtime, lab_build
+
+    # The bundle contains a Git base and a binary diff. Reuse the Lab's verified
+    # mirror, including on cache hits where there may no longer be a source slot.
+    with tempfile.TemporaryDirectory(dir=lab_build._mkdir(cache / 'tmp')) as scratch:
+        files = Path(scratch)
+        source = lab_build._unpack(bundle, files)['source']
+        patch = files / source['patch']['name']
+        bluezone_runtime.precheck_runtime_addition(patch, mode=mode)
+        repo = lab_build._mirror(cache, source, files, {})
+        return bluezone_runtime.runtime_from_patch(
+            repo, source['base_commit'], patch, expected_tree=source['head_tree'], mode=mode,
+        )
+
+
+def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None, *, target_profile=BLUEZONE):
     from .lab_build import RECIPES, assemble
 
+    if mode is not None:
+        screening.validate_runtime_mode(mode)
+    target = lab_profile(target_profile)
+    if mode in ('fresh', 'release') and target.name != BLUEZONE:
+        raise ValueError('Fresh and release qualification require Bluezone')
+    runtime = _bundle_runtime(bundle, cache, mode or 'release')
     recipe = RECIPES['llama-server-cpu']
-    recipe = dict(recipe, machine=('x86_64',), library_roots=[str(cuda)], flags=[
-        *recipe['flags'], '-DGGML_CUDA=ON', '-DCMAKE_CUDA_ARCHITECTURES=89-real',
+    recipe = dict(recipe, machine=target.machine, library_roots=[str(cuda)], flags=[
+        *recipe['flags'], '-DGGML_CUDA=ON', f'-DCMAKE_CUDA_ARCHITECTURES={target.cuda_arch}-real',
         f'-DCMAKE_CUDA_COMPILER={cuda / "bin/nvcc"}',
     ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
     env = dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64'))
@@ -669,26 +699,22 @@ def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None):
     record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False, jobs=jobs, build_env=env)
     if mode in ('fresh', 'managed'):
         from .bluezone_runtime import library_manifest
-        from .fresh_bluezone import RUNTIME_FILE, runtime_launch
-        from .lab_build import _git
 
-        source = cache / 'slots' / record['slot'] / 'src'
-        entry = record['head_tree'] + ':' + RUNTIME_FILE
-        retained = _git(source, 'ls-tree', record['head_tree'], RUNTIME_FILE)
-        if retained:
-            if not retained.startswith('100644 blob ') or int(_git(source, 'cat-file', '-s', entry)) > 4096:
-                raise ValueError('Invalid Bluezone runtime settings file')
-            record['runtime'] = json.loads(_git(source, 'show', entry))
-            runtime_launch(record['runtime'])
+        if runtime is not None:
+            record['runtime'] = runtime
         record['runtime_libraries'] = library_manifest(Path(record['app']) / 'llama-server')
     return record
 
 
 if __name__ == '__main__':
     # Prevent candidate descendants from opening the trusted driver's /proc PID file descriptors.
-    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    if prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
         raise OSError(ctypes.get_errno(), 'Unable to protect the isolated lab driver')
     action, *args = sys.argv[1:]
+    # Reap descendants of the native launcher only inside the disposable PID namespace.
+    if action in ('measure', 'measure-single', 'resident') and prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), 'Unable to supervise the isolated server group')
     if action == 'link-resident':
         from .bluezone_resident import link_driver
         result = link_driver(*map(Path, args))
@@ -697,7 +723,20 @@ if __name__ == '__main__':
         isolated(*map(Path, args[:3]), args[3])
         sys.exit(0)
     elif action == 'build':
-        result = _build(*map(Path, args[:3]), *args[3:])
+        import argparse
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        parser.add_argument('--target-profile', default=BLUEZONE)
+        parser.add_argument('bundle', type=Path)
+        parser.add_argument('cache', type=Path)
+        parser.add_argument('cuda', type=Path)
+        parser.add_argument('mode', nargs='?')
+        parser.add_argument('shared_ccache', nargs='?')
+        parser.add_argument('jobs', nargs='?', type=int)
+        try:
+            result = _build(**vars(parser.parse_args(args)))
+        except ValueError as exc:
+            # Preserve the offending key within the wave's bounded diagnostic.
+            raise SystemExit(str(exc)) from exc
     elif action == 'profile':
         from .gui_kernel_profile import isolated
         result = isolated(*args)
@@ -706,8 +745,8 @@ if __name__ == '__main__':
         if (action, tier) not in {('measure-single', screening.SCREEN), ('measure', screening.REFERENCES),
                                  ('measure', screening.FORMAL_REFERENCES)}:
             tier = int(tier)
-        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2',
-                          tier, *(json.loads(value) for value in runtime), single=action == 'measure-single')
+        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, tier,
+                          *(json.loads(value) for value in runtime), single=action == 'measure-single')
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

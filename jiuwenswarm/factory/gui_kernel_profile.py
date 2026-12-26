@@ -10,12 +10,11 @@ import subprocess
 
 from . import kernel_profile as kp
 
-HOST = '127.0.0.2'
-
 
 def _command(binary, inputs, gpu, runtime=None):
-    from .gui_wave_lab import _server
-    return _server(binary, inputs, gpu, HOST, runtime)
+    # Like the model and engine paths, normalize the ephemeral port for launch_sha256.
+    from .gui_wave_lab import LOOPBACK, _server
+    return _server(binary, inputs, gpu, LOOPBACK, runtime, port=0)
 
 
 def _workload():
@@ -25,7 +24,7 @@ def _workload():
 
 def isolated(binary, model, cuda, raw):
     """Entry point inside lab_python. The host passes only read-only inputs and tool locations."""
-    from .gui_wave_lab import PORT
+    from .gui_wave_lab import isolated_server
     job = json.loads(raw)
     for key, path in job['tools'].items():
         os.environ[f'FACTORY_LAB_{key.upper()}_BIN'] = path
@@ -34,11 +33,10 @@ def isolated(binary, model, cuda, raw):
     context = job['context']
     if kp.file_digest(model) != context['model_sha256']:
         raise ValueError('diagnostic model changed')
-    command, env = _command(Path(binary), dict(model=Path(model), cuda=Path(cuda)), context['gpu_uuid'],
-                            job.get('runtime'))
+    command, env, endpoint = isolated_server(Path(binary), dict(model=Path(model), cuda=Path(cuda)),
+                                            context['gpu_uuid'], job.get('runtime'))
     env['HOME'] = '/tmp'
-    return kp.collect(context, job['tier'], command, env, f'http://{HOST}:{PORT}',
-                      _workload()[1], job['tokens'])
+    return kp.collect(context, job['tier'], command, env, endpoint, _workload()[1], job['tokens'])
 
 
 def _path(directory, *names):

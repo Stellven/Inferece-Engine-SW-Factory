@@ -10,6 +10,11 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from threading import Lock
+import time
+
+from .lab_device import _query
+from .lab_diagnostics import warn
 
 try:
     import fcntl
@@ -20,6 +25,8 @@ except ImportError:
 DEFAULT_LAB_AGENT_STATE = Path('~/.local/state/factory-lab-agent')
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _shared_leases = ContextVar('bluezone_shared_leases', default={})
+_LEASE_ENV = 'FACTORY_LAB_BLUEZONE_LEASE_FD'
+_handoff_lock = Lock()
 
 
 def installed_bluezone_lock_dir() -> str | None:
@@ -44,6 +51,33 @@ class GpuLeaseBusy(RuntimeError):
         super().__init__(f'Bluezone GPU is already reserved ({gpu})')
 
 
+def _inherited_fds(files):
+    """Bind Agent descriptors to the provisioned UUID files, independent of device order."""
+    value = os.environ.get(_LEASE_ENV)
+    if value is None:
+        return {}
+    result = {}
+    for item in value.split(','):
+        gpu, sep, raw = item.partition('=')
+        if not sep:
+            # Existing single-device Agents pass just the descriptor number.
+            gpu, raw = None, item
+        if not re.fullmatch(r'[0-9]{1,10}', raw) or (not sep and ',' in value):
+            raise ValueError('Inherited GPU lease has invalid descriptor syntax')
+        fd = int(raw)
+        if not (2 < fd < 2**31) or fd in result.values() or gpu in result:
+            raise ValueError('Inherited GPU lease has invalid or duplicate descriptors')
+        try:
+            if gpu is None:
+                gpu = next((key for key, opened in files.items() if os.path.sameopenfile(opened, fd)), None)
+            if gpu not in files or not os.get_inheritable(fd) or not os.path.sameopenfile(files[gpu], fd):
+                raise ValueError('Inherited GPU lease does not match the provisioned UUID lock')
+        except OSError as exc:
+            raise ValueError('Inherited GPU lease descriptor is unavailable') from exc
+        result[gpu] = fd
+    return result
+
+
 @contextmanager
 def gpu_locks(gpus, *, lock_dir=None):
     if fcntl is None:
@@ -53,40 +87,40 @@ def gpu_locks(gpus, *, lock_dir=None):
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
     root = Path(root).absolute()
     leased = _shared_leases.get()
-    leases = []
+    devices = sorted(set(gpus))
+    files = {}
     with ExitStack() as stack:
         try:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, directory)
-            for gpu in sorted(set(gpus)):
+            for gpu in devices:
                 if not GPU_UUID.fullmatch(gpu):
                     raise ValueError('GPU locks require NVIDIA GPU UUIDs')
                 if (root, gpu) in leased:
-                    leases.append(leased[root, gpu])
                     continue
                 fd = os.open(f'{gpu}.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError('GPU lock must be a regular file')
-                # A queued Bluezone child inherits the worker's open file description.
-                # Check it against the provisioned UUID file and still require flock.
-                inherited = os.environ.pop('FACTORY_LAB_BLUEZONE_LEASE_FD', None)
-                if inherited is not None:
-                    candidate = int(inherited)
-                    if not (2 < candidate < 2**31 and os.get_inheritable(candidate)
-                            and os.path.sameopenfile(fd, candidate)):
-                        raise ValueError('Inherited GPU lease does not match the provisioned UUID lock')
-                    fd = candidate
-                    os.set_inheritable(fd, False)
-                    stack.callback(os.close, fd)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                leases.append(fd)
+                files[gpu] = fd
+            # Consume the process-wide handoff only after the full nonblocking
+            # acquisition succeeds. A busy sibling must leave it available for retry.
+            with _handoff_lock:
+                inherited = _inherited_fds(files) if files else {}
+                files.update(inherited)
+                for gpu, fd in files.items():
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if inherited:
+                    os.environ.pop(_LEASE_ENV)
+                    for fd in inherited.values():
+                        stack.callback(os.close, fd)
+                        os.set_inheritable(fd, False)
         except BlockingIOError as exc:
             raise GpuLeaseBusy(gpu) from exc
         except OSError as exc:
             raise RuntimeError('Bluezone GPU lock directory or provisioned lock file is unavailable') from exc
         # Inherit the same open file descriptions in supervised native children.
-        yield tuple(leases)
+        yield tuple(files[gpu] if gpu in files else leased[root, gpu] for gpu in devices)
 
 
 @contextmanager
@@ -101,6 +135,45 @@ def share_gpu_locks(gpus, *, lock_dir=None):
             yield leases
         finally:
             _shared_leases.reset(token)
+
+
+def gpu_snapshot(gpu):
+    """Use host PIDs. A server inside bwrap has a different PID namespace."""
+    try:
+        pids = {int(pid) for pid in _query('--query-compute-apps=pid', gpu).splitlines()}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        warn('gpu_processes', exc, gpu=gpu)
+        return None
+    try:
+        memory = _query('--query-gpu=memory.used', gpu)
+        # GB10 can expose process IDs but no discrete VRAM counter.
+        return pids, None if memory in ('N/A', '[N/A]') else int(memory)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        warn('gpu_memory', exc, gpu=gpu)
+        return pids, None
+
+
+def check_gpu_release(gpu, baseline, *, timeout=2, tolerance_mib=64):
+    """Allow delayed driver accounting to settle while we still hold the lease."""
+    if baseline is None:
+        return
+    original, before = baseline
+    deadline = time.monotonic() + timeout
+    while True:
+        current = gpu_snapshot(gpu)
+        if current is None:
+            return
+        pids, used = current
+        remaining = sorted(pids - original)
+        if not remaining and (before is None or used is None or used <= before + tolerance_mib):
+            return
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            # A new PID may belong to another user. Never signal it based on telemetry.
+            warn('gpu_release', 'GPU processes or memory still above baseline', gpu=gpu,
+                 new_pids=remaining, baseline_mib=before, used_mib=used)
+            return
+        time.sleep(min(0.1, delay))
 
 
 def sandbox(*, readonly=(), writable=(), devices=()):

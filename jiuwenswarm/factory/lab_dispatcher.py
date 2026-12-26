@@ -18,6 +18,7 @@ from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, share_gpu_locks
 from .lab_http import RemoteError, RemoteMailbox
 from .lab_mailbox import MailboxError, canonical, manager_url, now
 from .redact import sanitize
+from .targets import BLUEZONE, SPARK, lab_profile
 from .telemetry import home_path
 
 
@@ -70,7 +71,7 @@ class LabJob:
 
     @property
     def bluezone_collection_pending(self):
-        return (self.target_profile == 'bluezone-sm89' and 'bluezone_wave_task' in self.payload
+        return (self.target_profile == BLUEZONE and 'bluezone_wave_task' in self.payload
                 and self.receipt is not None and self.receipt.get('collection_pending') is True)
 
 
@@ -330,7 +331,7 @@ class HeterogeneousLabDispatcher:
             raise ValueError('A Lab job requires an object payload and integer priority')
         if type(required_gpus) is not int or required_gpus < 1:
             raise ValueError('required_gpus must be a positive integer')
-        if target_profile == 'bluezone-sm89' and 'bluezone_wave_task' in payload:
+        if target_profile == BLUEZONE and 'bluezone_wave_task' in payload:
             task = payload['bluezone_wave_task']
             if not isinstance(task, str) or not task.strip():
                 raise ValueError('bluezone_wave_task must be a nonempty string')
@@ -376,7 +377,7 @@ class HeterogeneousLabDispatcher:
         """Retire an exited Cockpit attempt without disturbing another runner or a committed receipt."""
         with ExitStack() as stack, self._db(write=True) as db:
             job = self._get(db, _job_id(task_id))
-            if (job is None or job.target_profile != 'bluezone-sm89'
+            if (job is None or job.target_profile != BLUEZONE
                     or job.payload.get('bluezone_wave_task') != task_id):
                 return
             retire_pending = cancelled and job.state == 'failed' and job.bluezone_collection_pending
@@ -568,16 +569,19 @@ def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None
     FACTORY_SPARK_GPU_ID names the admission slot. The Manager assigns the devices.
     FACTORY_LAB_DISPATCH_DB overrides the shared queue in the Factory home.
     """
+    bluezone, spark = lab_profile(BLUEZONE), lab_profile(SPARK)
+    count = bluezone.expected_gpu_count
     lock_dir = os.environ.get('FACTORY_GPU_LOCK_DIR')
     configured = os.environ.get('FACTORY_BLUEZONE_GPU_IDS')
     if configured is not None:
         bluezone_ids = tuple(gpu.strip() for gpu in configured.split(','))
-        if len(set(bluezone_ids)) != 2 or len(bluezone_ids) != 2 or not all(map(GPU_UUID.fullmatch, bluezone_ids)):
+        if (len(set(bluezone_ids)) != count or len(bluezone_ids) != count
+                or not all(map(GPU_UUID.fullmatch, bluezone_ids))):
             raise ValueError('FACTORY_BLUEZONE_GPU_IDS must contain two distinct NVIDIA GPU UUIDs')
     else:
         provisioned = tuple(sorted(path.stem for path in Path(lock_dir).glob('GPU-*.lock')
                                    if GPU_UUID.fullmatch(path.stem))) if lock_dir else ()
-        bluezone_ids = provisioned if len(provisioned) == 2 else ('0', '1')
+        bluezone_ids = provisioned if len(provisioned) == count else tuple(map(str, range(count)))
     endpoint = manager_url()
     if endpoint is None:
         configured_mailbox = os.environ.get('FACTORY_LAB_MAILBOX', '')
@@ -587,12 +591,13 @@ def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None
         db_path = os.environ.get('FACTORY_LAB_DISPATCH_DB') or home_path(factory_home) / 'lab-dispatch.sqlite'
     dispatcher = HeterogeneousLabDispatcher(db_path)
     dispatcher.register_target(
-        LabTarget('bluezone-sm89', 'local_bluezone', bluezone_ids, 16376, capabilities={'granite', 'nsys', 'ncu'}),
+        LabTarget(bluezone.name, 'local_bluezone', bluezone_ids, bluezone.vram_mib_per_gpu,
+                  capabilities=bluezone.capabilities),
         BluezoneLocalLabBackend(bluezone_runner, lock_dir=lock_dir),
     )
     dispatcher.register_target(
-        LabTarget('spark-gb10', 'remote_spark', (os.environ.get('FACTORY_SPARK_GPU_ID') or '0',), 131072,
-                  endpoint=endpoint, capabilities={'granite', 'lfm2.5'}),
+        LabTarget(spark.name, 'remote_spark', (os.environ.get('FACTORY_SPARK_GPU_ID') or '0',),
+                  spark.vram_mib_per_gpu, endpoint=endpoint, capabilities=spark.capabilities),
         SparkRemoteLabBackend(endpoint, factory_home=factory_home, mailbox=spark_mailbox),
     )
     return dispatcher

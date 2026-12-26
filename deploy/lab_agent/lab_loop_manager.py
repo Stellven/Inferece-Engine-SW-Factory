@@ -40,6 +40,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -56,6 +57,7 @@ from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
+from jiuwenswarm.factory.lab_diagnostics import warn as _warn
 from jiuwenswarm.factory.lab_discord import DiscordReportNotifier, DiscordWebhookConfig
 from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
@@ -757,25 +759,28 @@ class MeasurementIndex:
 
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
         report_aid = f"{request_id}:report.json"
+        context = dict(task_id=task_id, request_id=request_id)
         try:
             rep_art = store.read_artifact(task_id, report_aid)
             envelope = json.loads((self.factory_home / rep_art["location"]).read_bytes().decode("utf-8"))
-        except Exception:
-            return 0
-        body = envelope.get("body")
-        if not isinstance(body, dict) or body.get("schema") != "factory.lab-report/1":
+            body = envelope.get("body") if isinstance(envelope, dict) else None
+            if not isinstance(body, dict) or body.get("schema") != "factory.lab-report/1":
+                raise ValueError("Invalid factory.lab-report/1 envelope")
+        except Exception as exc:
+            _warn("index_report", exc, artifact_id=report_aid, **context)
             return 0
 
         report_sha = rep_art["sha256"]
         f_run_id = factory_run_id(str(self.factory_home), task_id)
         pkg_id = body.get("package_id")
-        pkg = {}
+        pkg, contract_doc = {}, {}
         if pkg_id:
             try:
                 pkg = json.loads(store.artifact_bytes(task_id, f"lab-package:{pkg_id}").decode("utf-8"))
-            except Exception:
+                contract_doc = _package_contract_document(pkg)
+            except Exception as exc:
+                _warn("index_package", exc, package_id=pkg_id, **context)
                 pkg = {}
-        contract_doc = _package_contract_document(pkg)
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
         protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
@@ -801,24 +806,26 @@ class MeasurementIndex:
         measurement_record = {}
         with sqlite3.connect(self.factory_home / "factory.sqlite") as fdb:
             frows = fdb.execute(
-                "SELECT artifact_id, sha256, size, media_type, location FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
+                "SELECT artifact_id, sha256, size, media_type FROM artifacts WHERE task_id=? AND artifact_id LIKE ?",
                 (task_id, f"{request_id}:file:%"),
             ).fetchall()
-        for aid, sha, sz, mtype, loc in frows:
+        for aid, sha, sz, mtype in frows:
             fname = aid.split(":")[-1]
             supporting_files.append({"name": fname, "artifact_id": aid, "sha256": sha, "size": sz, "media_type": mtype})
-            if fname in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json"):
-                try:
-                    telemetry = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                except Exception:
-                    telemetry = {}
-            elif fname == "measurement-record.json":
-                try:
-                    rec_doc = json.loads((self.factory_home / loc).read_bytes().decode("utf-8"))
-                    if isinstance(rec_doc, dict) and rec_doc.get("schema") == "factory.lab-measurement-record/1":
-                        measurement_record = rec_doc
-                except Exception:
-                    measurement_record = {}
+            if fname not in ("spark-telemetry.json", "lab-telemetry.json", "telemetry.json", "measurement-record.json"):
+                continue
+            try:
+                document = json.loads(store.artifact_bytes(task_id, aid).decode("utf-8"))
+                if not isinstance(document, dict):
+                    raise ValueError("Expected a JSON object")
+                if fname == "measurement-record.json":
+                    if document.get("schema") != "factory.lab-measurement-record/1":
+                        raise ValueError("Invalid measurement record schema")
+                    measurement_record = document
+                else:
+                    telemetry = document
+            except Exception as exc:
+                _warn("index_attachment", exc, artifact_id=aid, **context)
 
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
@@ -1137,17 +1144,26 @@ class NSparkLabManager:
             self.retry_intents = data.get("retry_intents", {})
 
     def _save_state(self):
-        tmp = self.state_file.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as output:
-            json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
-                       "req_custody": self.req_custody, "profile_waves": self.profile_waves,
-                       "profile_bindings": self.profile_bindings,
-                       "delivery_views": self.delivery_views, "retries": self.retries,
-                       "retry_intents": self.retry_intents}, output)
-            output.flush()
-            os.fsync(output.fileno())
-        tmp.replace(self.state_file)
-        _fsync_dir(self.state_file.parent)
+        # Serialize publication as well as capture so an older snapshot cannot win a race.
+        with self._lock:
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.state_file.parent,
+                                                 prefix=".state-", suffix=".tmp", delete=False) as output:
+                    tmp = Path(output.name)
+                    json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
+                               "req_custody": self.req_custody, "profile_waves": self.profile_waves,
+                               "profile_bindings": self.profile_bindings,
+                               "delivery_views": self.delivery_views, "retries": self.retries,
+                               "retry_intents": self.retry_intents}, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(tmp, self.state_file)
+                tmp = None
+                _fsync_dir(self.state_file.parent)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
 
     def _bind_request_custody(
         self,
@@ -1224,7 +1240,8 @@ class NSparkLabManager:
                 if self.dispatcher:
                     mb.timeout_s, mb.retries = 3, 1
                 remote_ids = mb.requests()
-            except Exception:
+            except Exception as exc:
+                _warn("reconcile_requests", exc, target_id=tid)
                 continue
             for rid in remote_ids:
                 # A preflight can leave a package on a worker that never received
@@ -1234,14 +1251,16 @@ class NSparkLabManager:
                 try:
                     pkg = mb.package(rid)
                     thread = mb.thread(rid)
-                except Exception:
+                except Exception as exc:
+                    _warn("reconcile_request", exc, target_id=tid, request_id=rid)
                     continue
                 is_pub = request_published(thread)
                 with self._lock:
                     was_missing = rid not in self.req_to_target or rid not in self.req_custody
                 try:
                     self._bind_request_custody(rid, tid, pkg, published=is_pub)
-                except DeliveryConflictError:
+                except DeliveryConflictError as exc:
+                    _warn("reconcile_custody", exc, target_id=tid, request_id=rid)
                     continue
                 if was_missing:
                     recovered_requests.append(rid)
@@ -1684,8 +1703,8 @@ class NSparkLabManager:
                     mailbox = self._mailbox(tid, "factory")
                     mailbox.timeout_s, mailbox.retries = 3.0, 1
                     rows = mailbox.delivery_queue()
-            except (OSError, ValueError, MailboxError, NotImplementedError):
-                pass
+            except (OSError, ValueError, MailboxError, NotImplementedError) as exc:
+                _warn("delivery_queue", exc, target_id=tid)
             return previous, rows
 
         # Run the health and receipt reads in parallel to fit the Cockpit deadline.
@@ -1842,8 +1861,7 @@ class NSparkLabManager:
         return normalized
 
     def list_experiments(self, *, include_completed: bool = False, include_deliveries: bool = False) -> dict:
-        with self._lock:
-            all_runs = [self.run(run_id) for run_id in self.runs]
+        all_runs = self.list_runs()
         active_runs = sorted(
             [r for r in all_runs if r and r.get("state") not in TERMINAL],
             key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
@@ -1949,20 +1967,23 @@ class NSparkLabManager:
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
 
-    def run(self, run_id):
-        with self._lock:
-            record = self.runs.get(run_id)
-            snapshot = {k: v for k, v in record.items() if not k.startswith("_")} if record else None
-            trusted = record and record.get("_notification_authorized")
-        if snapshot and trusted and snapshot.get("request_id"):
+    def _public_run(self, record):
+        snapshot = {k: v for k, v in record.items() if not k.startswith("_")}
+        if record.get("_notification_authorized") and snapshot.get("request_id"):
             notification = self.discord_outbox.status(snapshot["task_id"], snapshot["request_id"])
             if notification:
                 snapshot["discord_notification"] = notification
         return snapshot
 
+    def run(self, run_id):
+        with self._lock:
+            record = dict(self.runs.get(run_id, {}))
+        return self._public_run(record) if record else None
+
     def list_runs(self):
         with self._lock:
-            return [self.run(run_id) for run_id in self.runs]
+            records = [dict(record) for record in self.runs.values()]
+        return [self._public_run(record) for record in records]
 
     def _update_run(self, run_id, **values):
         with self._changed:
@@ -2021,11 +2042,13 @@ class NSparkLabManager:
                     raise ValueError("The experiment key already names different inputs")
                 if wait:
                     self._changed.wait_for(lambda: self.runs[run_id]["state"] in TERMINAL, timeout=timeout_s)
-                return self.run(run_id)
-            task_id = payload.get("task_id") or f"labloop-{run_id[7:]}"
-            contract_id = payload.get("contract_id") or task_id
-            if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
-                raise ValueError("The experiment task or contract id is already in use")
+            else:
+                task_id = payload.get("task_id") or f"labloop-{run_id[7:]}"
+                contract_id = payload.get("contract_id") or task_id
+                if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
+                    raise ValueError("The experiment task or contract id is already in use")
+        if existing:
+            return self.run(run_id)
 
         lab_loop_hint = dict(payload.get("lab_loop_ext") or {})
         for key in ("model_id", "model_ref", "simulate_failure"):
@@ -2098,7 +2121,7 @@ class NSparkLabManager:
                 self._changed.notify_all()
             if wait:
                 self._changed.wait_for(lambda: self.runs[run_id]["state"] in TERMINAL, timeout=timeout_s)
-            return self.run(run_id)
+        return self.run(run_id)
 
     def _prepare(self, record, store, mgr):
         payload = record["_instructions"]
@@ -2321,9 +2344,10 @@ class NSparkLabManager:
                     diagnosis = self.request_diagnosis(request_id=request_id, run_id=record["factory_run_id"],
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
                 except (ValueError, MailboxError, OSError) as exc:
-                    print(f"{run_id}: diagnosis unavailable: {exc}", file=sys.stderr)
+                    _warn("request_diagnosis", exc, run_id=run_id, request_id=request_id, target_id=target_id)
             if discord_receipt.get("status") == "failed":
-                print(f"{run_id}: discord registration failed: {discord_receipt.get('error')}", file=sys.stderr)
+                _warn("register_notification", discord_receipt.get("error") or "Registration failed", run_id=run_id,
+                      request_id=request_id, target_id=target_id)
             self._update_run(run_id, state="reported", outcome=body.get("outcome"), summary=summary,
                              report_valid=valid, report_sha256=report_sha, problems=collected["problems"],
                              results=body.get("results", []), checks=body.get("checks", []),
@@ -2342,16 +2366,20 @@ class NSparkLabManager:
                 if self._stop.is_set():
                     return
                 run_id = record["run_id"]
+                operation = "publish_experiment" if publish else "collect_experiment"
                 try:
                     if publish:
                         self._publish_experiment(record)
                     else:
                         self._collect_experiment(record)
                 except (QueueFull, RemoteError, OSError, sqlite3.Error) as exc:
-                    if record.get("error") != str(exc):
-                        self._update_run(run_id, error=str(exc))
+                    previous = record.get("error")
+                    error = _warn(operation, exc, previous=previous, run_id=run_id, request_id=record.get("request_id"))
+                    if previous != error:
+                        self._update_run(run_id, error=error)
                 except (ValueError, FactoryError, MailboxError) as exc:
-                    self._update_run(run_id, state="failed", summary=str(exc))
+                    error = _warn(operation, exc, run_id=run_id, request_id=record.get("request_id"))
+                    self._update_run(run_id, state="failed", summary=error)
             self._stop.wait(1)
 
     def _collect_forwarded_reports(self):
@@ -2406,9 +2434,13 @@ class NSparkLabManager:
                 # The Actor may still be committing its receipt after HTTP publication.
                 continue
             except Exception as exc:
-                with self._lock:
-                    self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
-                    self._save_state()
+                previous = row.get("forwarded_collection_error")
+                error = _warn("collect_forwarded_report", exc, previous=previous, request_id=rid,
+                              task_id=task_id, target_id=target_id)
+                if previous != error:
+                    with self._lock:
+                        self.req_custody[rid]["forwarded_collection_error"] = error
+                        self._save_state()
 
     def track_profile(self, rid, state):
         with self._lock:
@@ -2463,10 +2495,14 @@ class NSparkLabManager:
                     self.track_profile(rid, thread["state"])
             except Exception as exc:
                 # No score changes or notifications. Reconciliation can retry transport failures.
+                error = _warn("collect_profile", exc, previous=row.get("profile_error"),
+                              request_id=rid, target_id=row["target_id"])
                 with self._lock:
-                    if self.req_custody[rid].get("profile_error") != type(exc).__name__:
-                        self.req_custody[rid]["profile_error"] = type(exc).__name__
-                        if isinstance(exc, (KeyError, ValueError, TypeError)):
+                    if self.req_custody[rid].get("profile_error") != error:
+                        self.req_custody[rid]["profile_error"] = error
+                        # RemoteError derives from ValueError even for transient HTTP failures.
+                        retryable = isinstance(exc, RemoteError) and exc.retryable
+                        if isinstance(exc, (KeyError, ValueError, TypeError)) and not retryable:
                             self.req_custody[rid]["profile_pending"] = False
                         self._save_state()
 
@@ -2481,7 +2517,7 @@ class NSparkLabManager:
             try:
                 self.screenings.tick()
             except (OSError, ValueError, RuntimeError) as exc:
-                print(f"Lab screening reconciliation failed: {exc}", file=sys.stderr)
+                _warn("reconcile_screenings", exc)
             self._stop.wait(1.0)
 
     def start(self):
@@ -2497,8 +2533,8 @@ class NSparkLabManager:
         self.discord_outbox.start()
         try:
             self.reconcile_gateway_state()
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn("reconcile_gateway_state", exc)
         if self.dispatcher:
             threading.Thread(target=self.dispatcher.run, name="lab-device-dispatch", daemon=True).start()
         for publish in (True, False):
@@ -2521,12 +2557,12 @@ class NSparkLabManager:
             mb = self._mailbox(tid, "factory")
             try:
                 package = mb.package(request_id)
-            except Exception:
-                package = None
+            except Exception as exc:
+                _warn("inspect_package", exc, request_id=request_id, target_id=tid)
             try:
                 thread = mb.thread(request_id)
-            except Exception:
-                thread = None
+            except Exception as exc:
+                _warn("inspect_thread", exc, request_id=request_id, target_id=tid)
             conn, base = self._upstream_connection(tid)
             try:
                 tok = self._target_token(tid, "factory")
@@ -2536,8 +2572,8 @@ class NSparkLabManager:
                 raw = resp.read()
                 if resp.status == 200 and raw:
                     readiness = json.loads(raw.decode("utf-8"))
-            except Exception:
-                readiness = None
+            except Exception as exc:
+                _warn("inspect_readiness", exc, request_id=request_id, target_id=tid)
             finally:
                 conn.close()
         delivery_rec = self.deliveries.get(request_id)
@@ -3329,7 +3365,8 @@ class NSparkLabManager:
                 diagnostics.append(self.profile_wave(wave))
             except Exception as exc:
                 # A failed optional diagnostic cannot invalidate the committed parent receipt.
-                diagnostics.append({"state": "unavailable", "reason": type(exc).__name__})
+                reason = _warn("profile_wave", exc, request_id=request_id, task_id=task_id)
+                diagnostics.append({"state": "unavailable", "reason": reason})
         return {
             **({"profiling": diagnostics} if waves else {}),
             "request_id": request_id,

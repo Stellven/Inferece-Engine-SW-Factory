@@ -46,6 +46,8 @@ import uuid
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from jiuwenswarm.factory.lab_build import process_group, run_process_group  # noqa: E402
+
 
 NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_MODEL", "LLAMA_ARG_SHARD", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO",
@@ -882,44 +884,21 @@ def _run_nsys_profile_diagnostic(
         *extra,
     ]
     probe_n_predict = max(1, min(int(n_predict), 256))
-    log_fp = nsys_log.open("w", encoding="utf-8")
     proc = None
-    killed = False
-    termination_requested = False
     probe_error: str | None = None
     sample: dict | None = None
     try:
-        proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, env=env)
-        deadline = time.monotonic() + 180.0
-        ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"nsys-profiled llama-server exited early with code {proc.returncode}")
-            try:
-                status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
-                if status == 200 and body.get("status") == "ok":
-                    ready = True
-                    break
-            except Exception:
-                time.sleep(0.5)
-        if not ready:
-            raise RuntimeError("nsys-profiled llama-server did not become healthy within 180s")
-        sample = _run_completion_request(port, prompt, probe_n_predict, stream=stream, timeout=120.0)
+        with nsys_log.open("wb") as log, process_group(
+            cmd, stdout=log, stderr=subprocess.STDOUT, env=env, grace=30,
+        ) as proc:
+            def check_alive():
+                if proc.poll() is not None:
+                    raise RuntimeError(f"nsys-profiled llama-server exited early with code {proc.returncode}")
+
+            await_server(port, check_alive)
+            sample = _run_completion_request(port, prompt, probe_n_predict, stream=stream, timeout=120.0)
     except Exception as exc:
         probe_error = str(exc)
-    finally:
-        try:
-            if proc is not None and proc.poll() is None:
-                termination_requested = True
-                proc.terminate()
-                try:
-                    proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    killed = True
-                    proc.kill()
-                    proc.wait(timeout=5)
-        finally:
-            log_fp.close()
 
     capture_exts = {".nsys-rep", ".qdrep", ".sqlite"}
     capture_files = [
@@ -927,9 +906,9 @@ def _run_nsys_profile_diagnostic(
         if p.is_file() and p.stat().st_size > 0
     ]
     expected_exit_codes = {0}
-    if termination_requested:
+    if proc is not None and proc.termination_requested:
         expected_exit_codes.update({-signal.SIGTERM, 128 + signal.SIGTERM})
-    if probe_error is None and not killed and proc is not None and proc.returncode not in expected_exit_codes:
+    if probe_error is None and proc is not None and not proc.killed and proc.returncode not in expected_exit_codes:
         probe_error = f"nsys profiler exited with unexpected code {proc.returncode}"
     if probe_error is not None:
         return {
@@ -941,7 +920,7 @@ def _run_nsys_profile_diagnostic(
             "params": {"n_predict": probe_n_predict, "stream": bool(stream)},
             "metrics": {},
         }
-    if killed:
+    if proc.killed:
         return {
             "id": "nsys_profile",
             "status": "failed",
@@ -1451,10 +1430,9 @@ def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
 
     engine = release_doc["engine"]
     config_digest = engine["config"]["digest"]
-    inspect = subprocess.run(
+    inspect = run_process_group(
         ["docker", "image", "inspect", config_digest, "--format", "{{.Id}}"],
-        capture_output=True,
-        text=True,
+        text=True, timeout=30,
     )
     if inspect.returncode == 0 and inspect.stdout.strip():
         return inspect.stdout.strip(), "cached_in_docker"
@@ -1710,7 +1688,7 @@ def run_docker_oci_engine(
         limit_flags.extend(["--cpus", str(limits["cpus"])])
     safe_req = re.sub(r"[^A-Za-z0-9_.-]", "-", request_id)[:48]
     cname = f"labloop-{safe_req}"
-    subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+    run_process_group(["docker", "rm", "-f", cname], timeout=30)
 
     run_cmd = [
         "docker", "run", "-d",
@@ -1725,7 +1703,7 @@ def run_docker_oci_engine(
         *server_argv,
     ]
     launched = time.monotonic()
-    started = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60)
+    started = run_process_group(run_cmd, text=True, timeout=60)
     if started.returncode != 0:
         log_path.write_text(f"docker run failed:\n{started.stderr}\n{started.stdout}\n", encoding="utf-8")
         raise RuntimeError(f"docker run failed: {started.stderr.strip()[:300]}")
@@ -1733,16 +1711,14 @@ def run_docker_oci_engine(
     container_id = started.stdout.strip()
 
     def read_logs():
-        logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True, timeout=15, check=True)
+        logs = run_process_group(["docker", "logs", cname], text=True, timeout=15, check=True)
         return logs.stdout, logs.stderr
 
     try:
         def check_alive():
-            st = subprocess.run(
+            st = run_process_group(
                 ["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", cname],
-                capture_output=True,
-                text=True,
-                timeout=10,
+                text=True, timeout=10,
             )
             if st.returncode != 0 or not st.stdout.strip().startswith("true"):
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
@@ -1783,13 +1759,13 @@ def run_docker_oci_engine(
             try:
                 if benchmark is not None:
                     # Give native runtimes a chance to emit their final counters.
-                    subprocess.run(["docker", "stop", "--time", "10", cname], capture_output=True, timeout=20, check=True)
+                    run_process_group(["docker", "stop", "--time", "10", cname], timeout=20, check=True)
             finally:
                 stdout, stderr = read_logs()
                 log_path.write_text(stdout + "\n" + stderr, encoding="utf-8")
         finally:
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
-            verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
+            run_process_group(["docker", "rm", "-f", cname], timeout=30)
+            verify = run_process_group(["docker", "inspect", cname], timeout=10)
             if verify.returncode == 0:
                 raise RuntimeError(f"Container teardown verification failed for {cname}")
 
@@ -2026,7 +2002,7 @@ def _run_llama_process(argv, port, log_path, env, benchmark, *, cuda=False):
         return (log_path.read_text(encoding="utf-8", errors="replace"),)
 
     with log_path.open("wb") as log:
-        with subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as process:
+        with process_group(argv, stdout=log, stderr=subprocess.STDOUT, env=env, grace=10) as process:
             def check_alive():
                 if process.poll() is not None:
                     raise RuntimeError(f"llama-server exited early with code {process.returncode}")
@@ -2061,13 +2037,6 @@ def _run_llama_process(argv, port, log_path, env, benchmark, *, cuda=False):
                 if sampler:
                     stop.set()
                     sampler.join()
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
 
 
 def _checked_binary(path, expected=None):
@@ -2265,9 +2234,9 @@ def _check_cuda_initialization(gpu):
         if inherited := os.environ.get("LD_LIBRARY_PATH"):
             paths.append(inherited)
         env["LD_LIBRARY_PATH"] = os.pathsep.join(paths)
-    result = subprocess.run(
+    result = run_process_group(
         [sys.executable, "-I", "-c", _CUDA_INITIALIZATION_PROBE, library, str(len(_bluezone_devices(gpu)))],
-        env=env, capture_output=True, text=True, timeout=5,
+        env=env, text=True, timeout=5,
     )
     if result.returncode != 0:
         detail = result.stderr.strip().splitlines()
@@ -2516,7 +2485,7 @@ def main() -> int:
         listing = ["docker", "ps", "-aq", "--filter", f"label=org.jiuwenswarm.lab.run_id={request_id}"]
         containers = subprocess.check_output(listing, text=True, timeout=10).split()
         if containers:
-            subprocess.run(["docker", "rm", "-f", *containers], check=True, timeout=30)
+            run_process_group(["docker", "rm", "-f", *containers], check=True, timeout=30)
         if subprocess.check_output(listing, text=True, timeout=10).strip():
             raise RuntimeError("Spark still has a container for the interrupted request")
         return 0

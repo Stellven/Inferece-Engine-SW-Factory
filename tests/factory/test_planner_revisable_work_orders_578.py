@@ -7,6 +7,7 @@ import copy
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -25,6 +26,7 @@ from jiuwenswarm.factory import (
     scheduler,
     scheduler_direct,
 )
+from jiuwenswarm.factory.lab_submission import SubmissionError
 from jiuwenswarm.factory.store import Store
 
 
@@ -292,7 +294,7 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
     """Acceptance #1, #2, #3, #4:
     1. One bad combination and one good combination still deliver the good engine.
     2. All combinations failing completes the search honestly (`no_qualified_candidate`) without fabricating a winner.
-    3. One source build serves multiple runtime combinations (`unique_bundles == 1`, `delivery_count == 2`).
+    3. Two isolated runtime deliveries share the same source artifact.
     4. A single candidate remains distinct from its stock control (stock-identical combo without flags rejected).
     """
     base_commit, good_wt, good_tree, stock_wt, base_tree = _init_repo_with_two_candidates(tmp_path)
@@ -361,23 +363,49 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
                 {'combo_id': 'c-good-rt2', 'source_key': 'src-good', 'env_flags': {'GGML_CUDA_GRAPH_OPT': '1'}, 'launch_flags': {'-fa': 'on', '-ub': '512'}},
             ],
         }
-        res = scheduler_direct._deliver_cdr_manifest(
-            store, 't-578', node, manifest_mixed,
-            lm=lm, loaded_contract=contract, cand_arms=['candidate-1', 'candidate-2'],
-            required_baselines={'stock'}, baseline_subject=baseline_subject,
-            shared_stock=False, recipe='source-only',
-        )
-        assert res is not None
-        assert res['delivery_count'] == 2
-        assert res['unique_bundles'] == 1  # Acceptance #3: 1 source build serves both runtime combos!
-        assert res['failed_combinations'] == 1  # Acceptance #1: bad combo isolated, healthy delivered!
-        assert res['search_outcome']['outcome'] == 'completed'
-        assert res['search_outcome']['qualified_winners'] == 2
-        pkg = json.loads(store.artifact_bytes('t-578', f"lab-package:{res['package_id']}"))
-        assert set(pkg['lab_task']['arms']) == {'stock', 'candidate-1', 'candidate-2'}
-        assert pkg['lab_task']['arms']['candidate-1']['subject'] == pkg['lab_task']['arms']['candidate-2']['subject']
-        assert pkg['lab_task']['arms']['candidate-1']['args'] != pkg['lab_task']['arms']['candidate-2']['args']
-        assert pkg['lab_task']['arms']['candidate-1']['subject'] != pkg['lab_task']['arms']['stock']['subject']
+        # The planner can group the source once, but a native Lab request cannot
+        # execute stock and two candidates together. Reject it before publication.
+        with patch.object(lm, 'source_bundle', wraps=lm.source_bundle) as bundle:
+            with pytest.raises(SubmissionError) as rejected:
+                scheduler_direct._deliver_cdr_manifest(
+                    store, 't-578', node, manifest_mixed,
+                    lm=lm, loaded_contract=contract, cand_arms=['candidate-1', 'candidate-2'],
+                    required_baselines={'stock'}, baseline_subject=baseline_subject,
+                    shared_stock=False, recipe='source-only',
+                )
+            assert rejected.value.code == 'invalid_arm_count'
+            bundle.assert_called_once()
+        assert not lm.mailbox.requests()
+
+        # Exercise the two supported single-candidate deliveries explicitly.
+        # Automatic fan-out of a multi-row manifest belongs to #582.
+        bad, first, second = manifest_mixed['deliveries']
+        packages, launch_args = [], []
+        for arm, rows in [('candidate-1', [bad, first]), ('candidate-2', [second])]:
+            res = scheduler_direct._deliver_cdr_manifest(
+                store, 't-578', node, dict(manifest_mixed, deliveries=rows),
+                lm=lm, loaded_contract=contract, cand_arms=[arm],
+                required_baselines={'stock'}, baseline_subject=baseline_subject,
+                shared_stock=True, recipe='source-only',
+            )
+            assert res['delivery_count'] == res['unique_bundles'] == 1
+            assert res['failed_combinations'] == len(rows) - 1
+            assert res['search_outcome']['outcome'] == 'completed'
+            assert res['search_outcome']['qualified_winners'] == 1
+            pkg = lm.mailbox.package(res['request_id'])
+            assert pkg['package_id'] == res['package_id']
+            assert set(pkg['lab_task']['arms']) == {arm}
+            candidate = pkg['lab_task']['arms'][arm]
+            assert set(pkg['subjects']) == {candidate['subject']}
+            subject = pkg['subjects'][candidate['subject']]
+            assert subject['identity']['head_tree'] == good_tree
+            assert good_tree != base_tree
+            launch_args.append(candidate['args'])
+            packages.append(pkg)
+        assert len(lm.mailbox.requests()) == 2
+        assert packages[0]['package_id'] != packages[1]['package_id']
+        assert packages[0]['subjects'] == packages[1]['subjects']
+        assert launch_args[0] != launch_args[1]
 
         # Acceptance #4: Stock-identical candidate with no runtime/env flags MUST NOT be delivered as a candidate.
         manifest_stock_only = {

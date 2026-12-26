@@ -30,18 +30,21 @@ image as an OCI layout (platform manifest, config and layer digests) for ``relea
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 
@@ -225,6 +228,120 @@ class BuildError(ValueError):
     pass
 
 
+class _ProcessGroup:
+    """Keep the session leader waitable until the last group signal has been sent."""
+
+    def __init__(self, child):
+        self._child = child
+        self.pid = child.pid
+        self.returncode = None
+        self.termination_requested = self.killed = False
+        self.cancel_deadline = math.inf
+
+    def poll(self):
+        """Read the exit status without reaping the POSIX leader or freeing its PID."""
+        if os.name == 'nt':
+            self.returncode = self._child.poll()
+        elif self._child.returncode is not None:
+            return self._child.returncode
+        else:
+            status = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if status is not None:
+                self.returncode = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+        return self.returncode
+
+    def wait_for_exit(self, timeout):
+        deadline = time.monotonic() + timeout
+        delay = 0.001
+        while self.poll() is None:
+            remaining = min(deadline, self.cancel_deadline) - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return True
+
+    def _stop(self, grace):
+        if self.poll() is None:
+            self.termination_requested = True
+            if os.name == 'nt':
+                self._child.terminate()
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(self.pid, signal.SIGTERM)
+            self.killed = not self.wait_for_exit(grace)
+        # Even a normally exited wrapper may leave workers in its process group.
+        if os.name == 'nt':
+            if self.killed:
+                self._child.kill()
+        elif self._child.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(self.pid, signal.SIGKILL)
+        self.returncode = self._child.wait(timeout=5)
+
+
+@contextmanager
+def process_group(argv, *, stdout, stderr, env=None, pass_fds=(), grace=5, cancel_grace=1):
+    """Yield a server with a non-reaping poll() for a bounded probe, then stop its group."""
+    if not all(math.isfinite(seconds) and seconds >= 0 for seconds in (grace, cancel_grace)):
+        raise ValueError('Invalid process group shutdown grace period')
+    # An outer CommandAdapter timeout sends SIGTERM to this worker. Descendants
+    # in a new session will not receive it. Unwind through cleanup, deferring
+    # cancellation during spawn and teardown so we never lose the child handle.
+    group = None
+    running = cancelled = False
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = True
+        if group is not None:
+            # A profiler may already be in its long, graceful shutdown. Escalate
+            # before the outer command supervisor reaches its own kill deadline.
+            group.cancel_deadline = min(group.cancel_deadline, time.monotonic() + cancel_grace)
+        if running:
+            raise SystemExit(128 + signum)
+
+    handle_term = (os.name != 'nt' and threading.current_thread() is threading.main_thread()
+                   and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+    if handle_term:
+        signal.signal(signal.SIGTERM, cancel)
+    try:
+        child = subprocess.Popen(argv, env=env, pass_fds=pass_fds, stdin=subprocess.DEVNULL,
+                                 stdout=stdout, stderr=stderr, start_new_session=True)
+        group = _ProcessGroup(child)
+        try:
+            running = True
+            if cancelled:
+                cancel(signal.SIGTERM, None)
+            yield group
+        finally:
+            running = False
+            group._stop(grace)
+    finally:
+        if handle_term:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if cancelled:
+            raise SystemExit(128 + signal.SIGTERM)
+
+
+def run_process_group(argv, *, timeout, env=None, pass_fds=(), text=False, check=False, grace=1):
+    """Capture a bounded command. Files avoid pipe deadlocks and inherited writers blocking EOF."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Expected a positive, finite process timeout')
+    mode = 'w+t' if text else 'w+b'
+    with tempfile.TemporaryFile(mode) as out, tempfile.TemporaryFile(mode) as err:
+        with process_group(argv, stdout=out, stderr=err, env=env, pass_fds=pass_fds,
+                           grace=grace, cancel_grace=grace) as group:
+            if not group.wait_for_exit(timeout):
+                raise subprocess.TimeoutExpired(argv, timeout)
+        out.seek(0)
+        err.seek(0)
+        result = subprocess.CompletedProcess(argv, group.returncode, out.read(), err.read())
+    if check:
+        result.check_returncode()
+    return result
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -234,7 +351,11 @@ def sha256_file(path):
 
 
 def _git(repository, *args, env=None, binary=False, check=True):
-    done = subprocess.run(['git', '-C', str(repository), *args], capture_output=True, env=env, stdin=subprocess.DEVNULL)
+    try:
+        done = run_process_group(['git', '-C', str(repository), *args], timeout=30, env=env)
+    except subprocess.TimeoutExpired:
+        # Fetch URLs may contain credentials. Don't expose the command in a receipt.
+        raise BuildError(f'git {args[0]} timed out after 30s') from None
     if check and done.returncode:
         raise BuildError(f'git {" ".join(args[:3])}: {done.stderr.decode(errors="replace").strip()[-300:]}')
     return done.stdout if binary else done.stdout.decode().strip()
@@ -370,8 +491,8 @@ def _mirror(cache, spec, files, seconds):
         mirror.parent.mkdir(parents=True, exist_ok=True)
         _git(mirror.parent, 'init', '-q', '--bare', mirror.name)
     started = time.monotonic()
-    present = subprocess.run(['git', '-C', str(mirror), 'cat-file', '-e', f'{spec["base_commit"]}^{{commit}}'],
-                             capture_output=True).returncode == 0
+    present = run_process_group(['git', '-C', str(mirror), 'cat-file', '-e', f'{spec["base_commit"]}^{{commit}}'],
+                                timeout=30).returncode == 0
     if present:
         pass
     elif spec.get('base_bundle'):
@@ -423,13 +544,19 @@ def _tool_versions(env):
     for tool in ('cmake', 'ninja', 'ccache', 'nvcc', 'gcc'):
         found = shutil.which(tool, path=env.get('PATH'))
         if found:
-            out = subprocess.run([found, '--version'], capture_output=True, text=True, env=env).stdout.strip().splitlines()
+            out = run_process_group([found, '--version'], timeout=30, text=True, env=env).stdout.strip().splitlines()
             versions[tool] = out[-1] if tool == 'nvcc' and out else (out[0] if out else '')
     return versions
 
 
 def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None, *, build_env=None):
     """Build a source bundle on this machine; return a ``factory.lab-build/1`` record."""
+    try:
+        timeout = float(os.environ.get('FACTORY_LAB_BUILD_TIMEOUT_S', '1200'))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        raise BuildError('FACTORY_LAB_BUILD_TIMEOUT_S must be positive and finite') from None
     cache = Path(cache).expanduser()
     recipes = load_recipes() if recipes is None else recipes
     record = dict(schema=BUILD, status='failed', machine=platform.machine(), seconds={})
@@ -511,7 +638,10 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
 
             def run(phase, argv):
                 began = time.monotonic()
-                done = subprocess.run([*nice, *map(str, argv)], capture_output=True, text=True, env=env)
+                try:
+                    done = run_process_group([*nice, *map(str, argv)], timeout=timeout, text=True, env=env)
+                except subprocess.TimeoutExpired as exc:
+                    raise BuildError(f'{phase} timed out after {timeout:g}s') from exc
                 seconds[phase] = round(seconds.get(phase, 0) + time.monotonic() - began, 3)
                 (slot / f'{phase}.log').write_text(done.stdout[-200000:] + done.stderr[-200000:])
                 if done.returncode:
@@ -531,8 +661,8 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
             executables = [build / name for name in recipe.get('executables', [recipe['executable']])]
             executable = executables[0]
             needed = [*executables]
-            ldd = subprocess.run(['ldd', str(executable)], capture_output=True, text=True,
-                                 env=dict(env, LD_LIBRARY_PATH=str(build / 'bin'))).stdout
+            ldd = run_process_group(['ldd', str(executable)], timeout=30, text=True,
+                                    env=dict(env, LD_LIBRARY_PATH=str(build / 'bin'))).stdout
             for line in ldd.splitlines():
                 if '=>' not in line:
                     continue
@@ -639,7 +769,7 @@ def main(argv=None):
         else:
             result = assemble(args.bundle, args.cache, jobs=args.jobs, tag=args.tag, image=not args.no_image,
                               log=lambda line: print(line, file=sys.stderr), oci=args.oci)
-    except (BuildError, OSError) as exc:
+    except (BuildError, OSError, subprocess.TimeoutExpired) as exc:
         print(json.dumps(dict(error=str(exc))), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=1))

@@ -24,8 +24,25 @@ MIB = 1024**2
 IMAGE = re.compile(r"[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}")
 IDENTITY = re.compile(r"[0-9a-f]{64}")
 LABEL = "org.jiuwenswarm.lab"
-DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SCRATCH = ContextVar("spark_docker_scratch", default=None)
+
+
+def _docker_host():
+    endpoint = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"
+    # The GPU lock, bind mounts and ownership checks all refer to this host.
+    if not endpoint.startswith("unix:///"):
+        raise ValueError("Spark DOCKER_HOST requires a local absolute Unix socket (unix:///path)")
+    return endpoint
+
+
+# Keep launch, inventory and cleanup on the same operator-selected daemon.
+DOCKER = ["docker", "--host", _docker_host()]
+
+
+def _tool_path():
+    # Only absolute service paths may precede the defaults. Never search the working directory.
+    paths = [*os.get_exec_path(), *os.defpath.split(os.pathsep), "/usr/local/bin"]
+    return os.pathsep.join(dict.fromkeys(path for path in paths if os.path.isabs(path)))
 
 
 def utc():
@@ -149,7 +166,7 @@ def _command(args, *, timeout=8, data=b"", out=None, err_out=None, limit=MIB, gu
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
-                env={"PATH": os.defpath + ":/usr/local/bin", "LC_ALL": "C"},
+                env={"PATH": _tool_path(), "LC_ALL": "C"},
             ) as proc,
             selectors.DefaultSelector() as sel,
         ):
@@ -369,9 +386,9 @@ class DockerBackend:
         return result
 
     def ownership_inventory(self, *, deadline=None):
-        # An unconfigured fixture can expose its doctor; it is never execution-ready.
-        if not self.conf.get("owner"):
-            return []
+        # An unknown label cannot establish that releasing an orphan's assets is safe.
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", self.conf.get("owner") or ""):
+            raise ValueError("missing stable operator Docker owner ID")
         result = []
         for kind in ("network", "container"):
             args = ["--all"] if kind == "container" else []

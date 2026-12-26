@@ -25,6 +25,22 @@ PROFILE = {"docker": {"owner": "spark", "log_bytes": 4096, "stop_grace_s": 1}}
 
 
 class DockerBoundaryTests(TestCase):
+    def test_operator_socket_and_tool_search_are_local_and_do_not_forward_secrets(self):
+        socket = "unix:///run/user/1000/docker.sock"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(docker._docker_host(), "unix:///var/run/docker.sock")
+            os.environ.update(DOCKER_HOST=socket, PATH="/opt/cuda/bin::./relative", SECRET="private")
+            self.assertEqual(docker._docker_host(), socket)
+            result = docker._command([
+                sys.executable, "-c", "import os; print(os.environ['PATH']); print(os.environ.get('SECRET'))",
+            ])
+            path, secret = result.decode().splitlines()
+            self.assertEqual(path, "/opt/cuda/bin:" + os.defpath + ":/usr/local/bin")
+            self.assertEqual(secret, "None")
+            os.environ["DOCKER_HOST"] = "tcp://remote.invalid:2375"
+            with self.assertRaisesRegex(ValueError, "local"):
+                docker._docker_host()
+
     def _run_case_sequence(
         self, root, failure, *, required=True, artifact_only=False, native=False, diagnostic=False
     ):

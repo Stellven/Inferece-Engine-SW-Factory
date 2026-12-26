@@ -27,7 +27,7 @@ from .factory_bridge import (EXTENSION, dispatch_ids, factory_report, native_mar
 from .journal import _sync_dir, check_name
 from .policy import pinned_image
 from .probe_contract import MODE as PROBE_MODE, local_image_id, probe_architecture
-from .service import Deferred
+from .service import Deferred, admission_catalog
 
 
 def mailbox_at(url, token_file):
@@ -56,6 +56,13 @@ def mailbox_at(url, token_file):
 
 
 def bound_worker(spark, binding):
+    """Bind one operator-authorized mailbox request, including its key and contract.
+
+    For #420, a queue consumer must resolve a separate approved binding for
+    each ready request in receipt order. A queue entry alone grants no authority
+    to reuse another request's credentials, grant or sealed contract. The native
+    supervisor already drains independently submitted attempts from its FIFO.
+    """
     try:
         from jiuwenswarm.factory.lab_agent import LabAgent
         from jiuwenswarm.factory.lab_mailbox import REQUEST_ID
@@ -295,7 +302,7 @@ class SparkMailboxWorker:
             request = prepare_agent_request(
                 package, message, self.contract_bytes, idempotency_key=self.key, policy=policy
             )
-            policy.validate(request, self.spark.backend.catalog(deadline=deadline))
+            policy.validate(request, lambda: admission_catalog(self.spark.backend, deadline))
         if sum(row["size"] for row in descriptors) > self.max_release_bytes:
             raise ValueError("Sealed inputs exceed the operator's release byte ceiling")
         store = self.lab.blob_store()

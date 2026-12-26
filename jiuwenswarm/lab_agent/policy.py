@@ -35,6 +35,12 @@ IMAGE = re.compile(r"(?=[a-z0-9])[a-z0-9._:-]+(?:/[a-z0-9][a-z0-9_.-]*)+@sha256:
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
+class InvalidSubmission(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def pinned_image(value):
     return isinstance(value, str) and IMAGE.fullmatch(value) is not None
 
@@ -90,7 +96,10 @@ class Policy:
         )
 
     def retry_of(self, request):
-        return self.config["grants"][request["authorization"]].get("retry_of")
+        # A retransmission can outlive its grant. New attempts still require exact approval.
+        authorization = request.get("authorization")
+        grant = self.config["grants"].get(authorization) if valid_id(authorization) else None
+        return grant.get("retry_of") if isinstance(grant, dict) else None
 
     def capabilities(self, catalog, *, ready=True, reason=None):
         visible = {}
@@ -166,6 +175,13 @@ class Policy:
     def validate(self, request, catalog, *, now=None):
         from .adapters import validate_case
 
+        # Spark v1 runs one engine with case-specific adapter parameters.
+        arms = request.get("arms") if isinstance(request, dict) else None
+        if not isinstance(arms, list) or len(arms) != 1:
+            raise InvalidSubmission("invalid_arm_count", "One engine arm per attempt supported")
+        arm = arms[0]
+        if "runtime" in request or (isinstance(arm, dict) and "runtime" in arm):
+            raise InvalidSubmission("invalid_runtime_schema", "Spark v1 requires adapter settings in case config")
         exact(
             request,
             "schema request_id attempt_id idempotency_key target policy_id policy_sha256 "
@@ -215,10 +231,9 @@ class Policy:
                 valid_id(grant["retry_of"]) and grant["retry_of"] != request["attempt_id"],
                 "Invalid retry grant",
             )
-        arms = request["arms"]
-        # v1 reserves one GPU and starts one engine per attempt (plus explicitly requested capture).
-        require(isinstance(arms, list) and len(arms) == 1, "One engine arm per attempt supported")
-        arm = arms[0]
+        # Online admission can defer Docker preflight until the grant and envelope are verified.
+        if callable(catalog):
+            catalog = catalog()
         if cfg["docker"].get("mode") == probe_contract.MODE:
             from .docker_probe import FILE_CAP
 
@@ -319,8 +334,10 @@ class Policy:
                 case["scorer_revision"] == (spec["version"] if case["checks"] else None),
                 "Incompatible scorer revision",
             )
-            require(isinstance(case["config"], dict), "Invalid adapter parameters")
-            validate_case(case)
+            try:
+                validate_case(case)
+            except ValueError as exc:
+                raise InvalidSubmission("invalid_runtime_schema", str(exc)) from exc
             if adapter == "llama-benchy":
                 corpus = case["config"]["corpus"]
                 require(sha(corpus), "Invalid benchmark corpus")

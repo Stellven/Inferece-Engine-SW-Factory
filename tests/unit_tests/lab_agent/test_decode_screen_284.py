@@ -97,6 +97,7 @@ def _run_agent(mailbox, request_id, tmp_path, monkeypatch, mode):
     monkeypatch.setattr(release, "_docker_image", lambda ref: {"Id": ref} if ref == engine.CANDIDATE_IMAGE else None)
     cli = SimpleNamespace(run=docker.run, SubprocessError=subprocess.SubprocessError)
     monkeypatch.setattr(adapter, "subprocess", cli)
+    monkeypatch.setattr(adapter, "run_process_group", docker.run)
     monkeypatch.setattr(paired, "subprocess", cli)
 
     def run_adapter(argv, timeout, env):

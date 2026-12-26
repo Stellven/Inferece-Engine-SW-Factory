@@ -10,8 +10,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from deploy.lab_agent.offline_demo import FixtureBackend, setup
+from jiuwenswarm.lab_agent.assets import digest
 from jiuwenswarm.lab_agent.client import Client
 from jiuwenswarm.lab_agent.evidence import manifest_digest
 from jiuwenswarm.lab_agent.receiver import FixtureReceiver
@@ -25,7 +27,7 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.backend = FixtureBackend()
-        self.request, _, self.agent = setup(self.root, self.backend)
+        self.request, self.cfg, self.agent = setup(self.root, self.backend)
         self.attempt = self.request["attempt_id"]
         self.tokens = {role: secrets.token_hex(32) for role in ("reader", "control", "receipt")}
         self.server = ControlServer(0, self.agent, self.tokens)
@@ -39,6 +41,85 @@ class TransportTests(unittest.TestCase):
         self.reader = Client(self.port, self.tokens["reader"])
         self.receipt = Client(self.port, self.tokens["receipt"])
         self.base = "jobs/" + self.attempt
+
+    def submit_error(self, request, status, code):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            headers = {"Authorization": "Bearer " + self.tokens["control"]}
+            conn.request("POST", "/v1/jobs", json.dumps(request), headers)
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, status)
+                self.assertEqual(json.load(response)["code"], code)
+                if status == 503:
+                    self.assertGreater(int(response.getheader("Retry-After")), 0)
+        finally:
+            conn.close()
+
+    def test_invalid_work_never_pins_or_enters_the_queue(self):
+        for arms in ([], self.request["arms"] * 2, self.request["arms"] * 3):
+            self.submit_error(dict(self.request, arms=arms), 400, "invalid_arm_count")
+        self.submit_error(dict(self.request, runtime=[]), 400, "invalid_runtime_schema")
+        case = self.request["cases"][0]
+        case["config"]["max_tokens"] = 0
+        self.cfg["grants"][self.request["authorization"]]["request_sha256"] = digest(self.request)
+        self.submit_error(self.request, 400, "invalid_runtime_schema")
+        self.assertEqual(self.agent.cache.pin_owners(), [])
+        self.assertFalse(self.agent.once())
+        self.assertEqual(self.backend.launches, 0)
+
+    def test_queued_replay_and_conflicts_before_admission(self):
+        initial = self.control.json("jobs", self.request)
+        self.cfg["grants"].clear()
+        self.agent.journal.quarantine("fixture")
+        self.assertEqual(self.control.json("jobs", self.request), initial)
+        changed = dict(self.request, package_sha256="f" * 64)
+        for request in (
+            changed,
+            dict(changed, attempt_id="new", request_id="new"),
+            dict(changed, attempt_id="new", idempotency_key="new"),
+            dict(self.request, authorization="changed"),
+        ):
+            self.submit_error(request, 409, "idempotency_conflict")
+        self.assertEqual(self.agent.cache.pin_owners(), [self.attempt])
+
+    def test_three_distinct_jobs_replay_in_fifo_order_and_launch_once_each(self):
+        requests = []
+        grants = self.cfg["grants"]
+        for i in (3, 1, 2):
+            request = dict(
+                self.request, attempt_id=f"attempt-{i}", request_id=f"request-{i}",
+                idempotency_key=f"key-{i}", package_sha256=digest(i), authorization=f"grant-{i}",
+            )
+            grants[request["authorization"]] = {
+                **grants[self.request["authorization"]], "request_sha256": digest(request),
+            }
+            requests.append(request)
+            queued = self.control.json("jobs", request)
+            self.assertEqual(queued["stage"], "queued")
+            self.assertEqual(self.control.json("jobs", request), queued)
+        for generation, request in enumerate(requests, 1):
+            self.assertTrue(self.agent.once())
+            job = self.control.json("jobs", request)
+            self.assertEqual(job["generation"], generation)
+            self.assertEqual(job["execution_outcome"], "completed")
+        self.assertFalse(self.agent.once())
+        self.assertEqual(self.backend.launches, 3)
+
+    def test_transient_host_is_retryable_and_does_not_own_assets(self):
+        with patch.object(self.server.slots, "acquire", return_value=False):
+            self.submit_error(self.request, 503, "target_busy")
+        self.agent.stopping.set()
+        self.submit_error(self.request, 503, "target_busy")
+        self.agent.stopping.clear()
+        with patch.object(self.backend, "doctor", return_value={"ready": False}):
+            self.submit_error(self.request, 503, "preflight_unready")
+        with patch.object(self.backend, "catalog", side_effect=TimeoutError):
+            self.submit_error(self.request, 503, "preflight_unready")
+        self.agent.journal.quarantine("fixture")
+        self.submit_error(self.request, 503, "target_quarantined")
+        self.assertEqual(self.agent.cache.pin_owners(), [])
+        with self.assertRaises(KeyError):
+            self.agent.journal.get(self.attempt)
 
     def test_authentication_role_separation_and_malformed_requests(self):
         with self.assertRaisesRegex(ValueError, "401"):

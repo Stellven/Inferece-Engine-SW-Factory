@@ -106,7 +106,7 @@ def test_source_only_candidate_build_receipt_drives_gc(control_system, image_id)
         "report['builds'] = {'candidate': dict(head_tree=package['subjects']['candidate']['identity']['head_tree'], "
         f"image_id={image_id!r})}}\n" + marker)
     system['script'].write_text(script)
-    sent = dispatch(system, code, 'source-only-gc')
+    sent = dispatch(system, code, 'source-only-gc', single=True)
     result = execute(system, sent)
     if image_id == 'mutable-image:latest':
         assert result['feedback']['report_validity'] == 'invalid', result
@@ -469,24 +469,37 @@ def test_malformed_raw_builds_report_still_gets_invalid_feedback_and_cleanup(con
     cleanup(system, second)
 
 
-def test_source_only_acceptance_can_promote_an_immutable_version_without_docker(control_system):
+def test_acceptance_requires_a_sealed_release_before_pairing_source_with_baseline(control_system):
     system = control_system
     _, base_signal, _ = code_ready(system, candidate=False)
     baseline = system['control'].code_ready(dict(base_signal, idem_key='native-baseline-source'))
-    seed = dispatch(system, baseline, 'native-baseline')
+    seed = dispatch(system, baseline, 'native-baseline', single=True)
     execute(system, seed)
     cleanup(system, seed)
     system['history'].pin_baseline('native-baseline', seed['version_id'])
-    _, candidate_signal, _ = code_ready(system)
-    candidate = system['control'].code_ready(dict(candidate_signal, idem_key='native-candidate-source'))
-    sent = dispatch(system, candidate, 'native-acceptance', purpose='acceptance_validation',
+    candidate, candidate_signal, _ = code_ready(system)
+    native = system['control'].code_ready(dict(candidate_signal, idem_key='native-candidate-source'))
+    request = loop_request(proposal_id='unsealed', idem_key='unsealed', purpose='acceptance_validation',
+                           baseline_ref='native-baseline', requested_tests=['speed'])
+    pending = system['control'].submit(native['code_id'], request, lineage=lineage(),
+                                       arm_subjects=dict(A='base', B='candidate'),
+                                       subjects={'base': baseline['source']['subject']})
+    assert pending['ack'], pending
+    refused = system['control'].dispatch_next()
+    assert not refused['ack'] and 'invalid_arm_count' in refused['detail']
+    assert system['registry'].snapshot('spark-team-a')['state'] == 'ready'
+    assert system['manager'].mailbox.requests() == [seed['request_id']]
+
+    # The CPU fixture can still exercise paired acceptance using its sealed OCI release.
+    sent = dispatch(system, candidate, 'sealed-acceptance', purpose='acceptance_validation',
                     baseline='native-baseline', subject=baseline['source']['subject'])
     result = execute(system, sent)
     assert result['feedback']['acceptance_verdict'] == 'pass', result
-    assert system['control'].lifecycle.current_image(sent['version_id']) is None
+    version = system['history'].get_version(sent['version_id'])
+    assert system['control'].lifecycle.current_image(sent['version_id']) == version['engine']['image_manifest_digest']
     cleanup(system, sent)
     promoted = system['control'].candidate_lifecycle(dict(version_id=sent['version_id'], action='promote',
-        reason='Verified source-only CPU acceptance', idem_key='promote-native'))
+        reason='Verified sealed CPU acceptance', idem_key='promote-native'))
     assert promoted['ack'], promoted
     assert system['history'].is_pinned_baseline(sent['version_id'])
 
@@ -518,7 +531,7 @@ def test_source_build_image_identity_conflict_rejects_feedback_but_always_tears_
             "report['builds'] = {'candidate': dict(head_tree=package['subjects']['candidate']['identity']['head_tree'], "
             f"image_id={image_id!r})}}\n" + marker)
         system['script'].write_text(script)
-        sent = dispatch(system, code, f'source-image-{index}')
+        sent = dispatch(system, code, f'source-image-{index}', single=True)
         runs.append(sent)
         if index and controller == 'stale-read':
             # Another verifier can commit the first binding after this one reads it.

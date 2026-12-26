@@ -135,6 +135,10 @@ def _server(binary, inputs, gpu, host, runtime=None):
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
                '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(PORT)]
+    if inputs.get('lane_trace'):
+        # llama-server maps GGML_LOG_INFO to TRACE (4). A marker probe uses
+        # identical logging on both arms without changing formal runs.
+        command.extend(('-lv', '4'))
     if runtime:
         args, switches = screening.launch(runtime)
         command.extend(args)
@@ -238,6 +242,13 @@ def _rates(samples):
                 for repeats in samples.values())
 
 
+def _validate_screen(samples):
+    expected = {item['id'] for item in screening.probes(WORKLOADS)}
+    if samples.keys() != expected or any(
+            len(repeats) != 1 or len(repeats[0]['tokens']) != screening.WINDOW for repeats in samples.values()):
+        raise ValueError('Incomplete Bluezone screen windows')
+
+
 def _parity(samples, control):
     return all(_signature(sample) == _signature(control[workload][0])
                for workload, repeats in samples.items() for sample in repeats)
@@ -267,8 +278,10 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
     monitor = Thread(target=sample_memory)
     monitor.start()
     try:
-        args = ('measure-single' if single else 'measure', binary, inputs['model'], inputs['cuda'], gpu,
-                tier, json.dumps(runtime or {}))
+        action = 'measure-single' if single else 'measure'
+        if single and tier == screening.SCREEN and inputs.get('lane_trace'):
+            action = 'measure-lane-trace'
+        args = (action, binary, inputs['model'], inputs['cuda'], gpu, tier, json.dumps(runtime or {}))
         if libraries is not None:
             args += (json.dumps(libraries),)
         if resident:
@@ -484,10 +497,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 elif managed_runtime and candidate is not stock and tier != screening.SCREEN:
                     validate_fresh_samples(sample, tier, peak, vram_limit)
                 if tier == screening.SCREEN:
-                    expected = {item['id'] for item in screening.probes(WORKLOADS)}
-                    if (sample.keys() != expected or any(len(repeats) != 1 or
-                            len(repeats[0]['tokens']) != screening.WINDOW for repeats in sample.values())):
-                        raise ValueError('Incomplete Bluezone screen windows')
+                    _validate_screen(sample)
                 rows.append(sample_result(gpu, sample, peak, control[gpu] if control else sample))
                 if sessions and candidate is not stock:
                     rows[-1]['resident'], = trace
@@ -701,12 +711,18 @@ if __name__ == '__main__':
     elif action == 'profile':
         from .gui_kernel_profile import isolated
         result = isolated(*args)
-    elif action in ('measure', 'measure-single'):
+    elif action in ('measure', 'measure-single', 'measure-lane-trace'):
         binary, model, cuda, gpu, tier, *runtime = args
+        paths = dict(model=Path(model), cuda=Path(cuda))
+        if action == 'measure-lane-trace':
+            if tier != screening.SCREEN:
+                raise ValueError('Lane diagnostics require a short screen')
+            paths['lane_trace'] = True
+            action = 'measure-single'
         if (action, tier) not in {('measure-single', screening.SCREEN), ('measure', screening.REFERENCES),
                                  ('measure', screening.FORMAL_REFERENCES)}:
             tier = int(tier)
-        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2',
+        result = _measure(Path(binary), paths, gpu, '127.0.0.2',
                           tier, *(json.loads(value) for value in runtime), single=action == 'measure-single')
     else:
         raise ValueError('Unknown isolated lab operation')

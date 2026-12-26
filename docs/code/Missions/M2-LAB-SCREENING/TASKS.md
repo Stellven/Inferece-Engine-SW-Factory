@@ -4,6 +4,7 @@ This program implements the screening funnel in [issue #226](https://github.com/
 
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
+| [LANE-PROBE](LANE-PROBE/TASK.md) | Bluezone Lab | Compile one integration checkout and return short decode timings to the Actor before delivery (SCREENING-IF-004@r1) | [Checks](LANE-PROBE/tasks.md) |
 | [SCREENING-431](SCREENING-431/TASK.md) | Bluezone Lab | [#431](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/431) paired CDR sweeps and resident measurements for managed waves (SCREENING-IF-003@r4) | [Checks](SCREENING-431/tasks.md) |
 | [RESIDENT-285](RESIDENT-285/TASK.md) | Lab Manager | [#285](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/285) opt-in GB10 resident A/B under the existing GPU job, optional prior #284 screening (RESIDENT-IF-001@r1) | [Checks](RESIDENT-285/tasks.md) |
 | [SCREENING-226](SCREENING-226/TASK.md) | Lab Manager | Stage 1 and 2A screening, held-out Stage 2B, verified pack staging, and pinned Scheduler exclusions (`SCREENING-IF-001@r2`) | [Work and verification](SCREENING-226/tasks.md) |

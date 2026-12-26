@@ -515,7 +515,13 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 seconds[phase] = round(seconds.get(phase, 0) + time.monotonic() - began, 3)
                 (slot / f'{phase}.log').write_text(done.stdout[-200000:] + done.stderr[-200000:])
                 if done.returncode:
-                    raise BuildError(f'{phase} failed ({done.returncode}): {done.stderr.strip()[-600:]}')
+                    # Ninja can put the compiler error on stdout. Makefile stderr
+                    # often ends with only the cascade of failed parent targets.
+                    detail = next((line.strip() for stream in (done.stderr, done.stdout)
+                                   for line in stream.splitlines()
+                                   if re.search(r'(?i)\b(?:fatal error|error(?: #\d+)?|nvcc fatal)\s*:', line)), '')
+                    detail = detail[:600] or (done.stderr.strip() or done.stdout.strip())[-600:]
+                    raise BuildError(f'{phase} failed ({done.returncode}): {detail}')
                 return done.stdout
 
             if not record['warm']:

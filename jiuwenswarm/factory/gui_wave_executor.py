@@ -2702,7 +2702,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     ctrl.store.plan_committed = None
                     batch_deliveries = fresh_evidence.retain_custody(ctrl.store, batch, batch_path)
             else:
-                scheduled = await ctrl.run(task_id)
+                from . import lab_lane_probe
+                probes = lab_lane_probe.serve(home, task_id, directory, inputs, gpus, vram_limit) if managed else nullcontext()
+                with probes:
+                    scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
             active = scheduled.get('active_jobs') or scheduled.get('pending_attempts')
             if (outcome not in {'delivered', 'partial'} or active

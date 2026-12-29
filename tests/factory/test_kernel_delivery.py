@@ -275,6 +275,8 @@ def test_sandbox_rejects_invalid_build_timeout(monkeypatch, invalid):
 
 
 def test_sandbox_enforces_build_timeout_before_wave_deadline(tmp_path, monkeypatch):
+    import os
+    import shutil
     import subprocess
     from jiuwenswarm.factory import bluezone_wave_dispatch, gui_wave_isolation, lab_build
     from test_lab_build import git
@@ -289,6 +291,11 @@ def test_sandbox_enforces_build_timeout_before_wave_deadline(tmp_path, monkeypat
     git(root, 'commit', '-qm', 'fixture')
     bundle = tmp_path / 'source.tar'
     lab_build.make_bundle(root, git(root, 'rev-parse', 'HEAD'), bundle, 'llama-server-cpu', include_base=True)
+    # Hosted runners install CMake outside /usr/bin. Expose just the fixture's
+    # build tool without copying the host environment into the child.
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'cmake').symlink_to(shutil.which('cmake'))
     monkeypatch.setattr(gui_wave_isolation.shutil, 'which', lambda name: name)
     monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '15')
     monkeypatch.setenv('FACTORY_LAB_BUILD_TIMEOUT_S', '1')
@@ -297,6 +304,7 @@ def test_sandbox_enforces_build_timeout_before_wave_deadline(tmp_path, monkeypat
     # Apply only the environment explicitly allowed past bubblewrap's --clearenv.
     start, end = args.index('--clearenv'), args.index('--')
     env = {args[i + 1]: args[i + 2] for i in range(start, end) if args[i] == '--setenv'}
+    env['PATH'] = str(tools) + os.pathsep + env['PATH']
     result = subprocess.run(args[end + 1:], env=env, text=True, capture_output=True,
                             timeout=bluezone_wave_dispatch._wave_timeout())
     assert result.returncode == 2 and 'compile timed out after 1s' in result.stderr, result.stderr

@@ -43,7 +43,8 @@ def test_sqlite_measurement_index_shared_vocab_and_cgroup_pool_exclusion(tmp_pat
         )
     )
     gateway = NSparkLabManager(config)
-    submitted = gateway.submit_experiment(dict(wait=False, idem_key="IDX-1"))
+    submitted = gateway.submit_experiment(dict(wait=False, idem_key="IDX-1",
+                                               lab_loop_ext=dict(campaign_id="crun-aaa", wave_id="wave-1")))
     gateway._publish_experiment(gateway.runs[submitted["run_id"]])
     submitted = gateway.run(submitted["run_id"])
 
@@ -154,6 +155,11 @@ def test_sqlite_measurement_index_shared_vocab_and_cgroup_pool_exclusion(tmp_pat
         assert http_gpu["count"] == 0
         http_reb = _get_json(f"{base}/v1/measurements/rebuild", method="POST")
         assert http_reb["measurements_indexed"] == 4
+        for endpoint in ("runs", "measurements"):
+            url = f"{base}/v1/{endpoint}?campaign_id=crun-aaa&target_id=tpc-spark-001&limit=1"
+            assert _get_json(url + "&wave_id=wave-1")[endpoint][0]["request_id"] == submitted["request_id"]
+            assert _get_json(url + "&wave_id=wave-10")[endpoint] == []
+            assert _get_json(f"{base}/v1/{endpoint}?campaign_id=Muxite")[endpoint] == []
     finally:
         httpd.shutdown()
         httpd.server_close()

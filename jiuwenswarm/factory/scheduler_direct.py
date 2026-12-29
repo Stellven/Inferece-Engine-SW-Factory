@@ -1032,7 +1032,6 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
 _OPT_IN_GETENV_RE = re.compile(
     r'''(?:std::)?getenv\s*\(\s*"([A-Z][A-Z0-9_]{2,96})"\s*\)|os\.(?:getenv|environ\.get)\s*\(\s*['"]([A-Z][A-Z0-9_]{2,96})['"]'''
 )
-_OPT_OUT_OR_DEBUG_TOKENS = ('DISABLE', 'OFF', 'DEBUG', 'VERBOSE', 'TRACE', 'LOG_LEVEL', 'DUMP')
 
 
 def _extract_patch_opt_in_env_flags(raw_patch: bytes) -> dict[str, str]:
@@ -1051,13 +1050,8 @@ def _extract_patch_opt_in_env_flags(raw_patch: bytes) -> dict[str, str]:
             continue
         for match in _OPT_IN_GETENV_RE.finditer(line):
             key = match.group(1) or match.group(2)
-            if not key or not bluezone_screen.SAFE_ENV_KEY_RE.fullmatch(key):
-                continue
-            if bluezone_screen._is_forbidden_env_key(key):
-                continue
-            if any(tok in key for tok in _OPT_OUT_OR_DEBUG_TOKENS):
-                continue
-            found.add(key)
+            if bluezone_screen.is_opt_in_env_key(key):
+                found.add(key)
     return {k: '1' for k in sorted(found)}
 
 

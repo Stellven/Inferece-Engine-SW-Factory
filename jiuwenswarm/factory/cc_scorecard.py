@@ -12,6 +12,7 @@ from statistics import median
 from jiuwenswarm.ccv2.ccv2 import Host, ID
 from .contract import atomic_json
 from .store import Store, encoded
+from .targets import BLUEZONE, lab_profile
 
 FORMAT = 'factory.cc-scorecard/1'
 FILENAME = 'cc-scorecard.json'
@@ -47,11 +48,11 @@ def _validate_receipt(row):
         raise ValueError('Invalid CC wave dispatch evidence')
     control, candidate = row['control_tok_s'], row['candidate_tok_s']
     if 'device_pairs' in row:
-        effect = paired_effect(row['device_pairs'])
-        aggregate = tuple(math.fsum(pair[key] for pair in row['device_pairs']) / 2
-                          for key in ('control', 'candidate'))
-        if effect is None or (control, candidate) != aggregate:
-            raise ValueError('A paired dispatch must match its two device measurements')
+        pairs = row['device_pairs']
+        if (paired_effect(pairs, target_profile=row['target_profile']) is None
+                or (control, candidate) != tuple(math.fsum(pair[key] for pair in pairs) / len(pairs)
+                                                 for key in ('control', 'candidate'))):
+            raise ValueError('A paired dispatch must match its target device measurements')
     if control is None and candidate is None:
         return
     if (row['parity_passed'] is not True or not _number(control, positive=True)
@@ -59,12 +60,13 @@ def _validate_receipt(row):
         raise ValueError('A CC throughput comparison requires finite paired measurements and passing parity')
 
 
-def paired_effect(pairs):
-    if (not isinstance(pairs, (list, tuple)) or len(pairs) != 2
+def paired_effect(pairs, *, target_profile=BLUEZONE):
+    expected_gpu_count = lab_profile(target_profile).expected_gpu_count
+    if (not isinstance(pairs, (list, tuple)) or len(pairs) != expected_gpu_count
             or any(not isinstance(pair, dict) or not isinstance(pair.get('gpu'), str)
                    or not pair['gpu'] or not all(_number(pair.get(key), positive=True)
                                                for key in ('control', 'candidate')) for pair in pairs)
-            or pairs[0]['gpu'] == pairs[1]['gpu']):
+            or len({pair['gpu'] for pair in pairs}) != expected_gpu_count):
         return None
     deltas = [pair['candidate'] - pair['control'] if
               abs(pair['candidate'] / pair['control'] - 1) > MEASUREMENT_TOLERANCE else 0
@@ -72,8 +74,9 @@ def paired_effect(pairs):
     return min(deltas)
 
 
-def device_pairs(control, candidate):
-    if len(control) != 2 or len(candidate) != 2:
+def device_pairs(control, candidate, *, target_profile=BLUEZONE):
+    expected_gpu_count = lab_profile(target_profile).expected_gpu_count
+    if len(control) != expected_gpu_count or len(candidate) != expected_gpu_count:
         return []
     stock = {sample.get('gpu'): sample.get('decode_tok_s') for sample in control if sample.get('parity') is True}
     return [dict(gpu=sample.get('gpu'), control=stock.get(sample.get('gpu')), candidate=sample.get('decode_tok_s'))
@@ -87,7 +90,7 @@ def _score(cc, release, rows, min_trials, repair_failures):
     measured = [row for row in passed if row['control_tok_s'] is not None]
     per_wave = defaultdict(list)
     for row in measured:
-        effect = (paired_effect(row['device_pairs']) if 'device_pairs' in row else
+        effect = (paired_effect(row['device_pairs'], target_profile=row['target_profile']) if 'device_pairs' in row else
                   row['candidate_tok_s'] - row['control_tok_s'])
         per_wave[row['wave_id']].append(effect)
     deltas = sorted(median(samples) for samples in per_wave.values())

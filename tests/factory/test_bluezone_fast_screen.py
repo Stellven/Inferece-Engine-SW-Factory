@@ -359,11 +359,44 @@ def lab_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lab, '_measure_on_gpu', measure)
 
-    def run(candidates, enabled=True, *, reuse=False, devices=None, on_stage=None):
+    def run(candidates, enabled=True, *, reuse=False, devices=None, on_stage=None, target_profile='bluezone-sm89'):
         return lab.benchmark(tmp_path, inputs, devices or gpus, candidates, 100,
-                             fast_screen=enabled, resident=reuse, on_stage=on_stage)
+                             fast_screen=enabled, resident=reuse, on_stage=on_stage, target_profile=target_profile)
 
     return run, contenders, calls
+
+
+@pytest.mark.parametrize('screened,reuse', [(False, False), (True, False), (True, True)])
+def test_spark_compares_stock_and_candidate_on_one_device_through_both_tiers(lab_run, screened, reuse):
+    run, contenders, calls = lab_run
+    candidate = dict(contenders[0], resident=dict(driver_sha256='b' * 64), runtime_libraries={})
+    row, stock = run([candidate], screened, reuse=reuse, devices={'gb10': '0'}, target_profile='spark-gb10')
+    assert {gpu for _, gpu, *_ in calls} == {'gb10'}
+    assert row['parity'] and stock['role'] == 'baseline' and row['speedup_vs_same_quant'] == 399 / 400
+    for stage in ['tier1', 'tier2'] + (['screen'] if screened else []):
+        for result in row, stock:
+            assert [s['gpu'] for s in result['gpu_results'][stage]] == ['gb10']
+    if screened:
+        assert screen.verified_finalist(row, {'gb10'}, target_profile='spark-gb10')
+        assert not screen.verified_finalist(row, {'gb10'})
+        assert not screen.verified_finalist(row, {'other'}, target_profile='spark-gb10')
+    if reuse:
+        assert resident.verified_residency(candidate, row, screened=screened, target_profile='spark-gb10')
+        assert not resident.verified_residency(candidate, row, screened=screened)
+        row['gpu_results']['tier2'][0]['gpu'] = 'other'
+        assert not resident.verified_residency(candidate, row, screened=screened, target_profile='spark-gb10')
+
+
+@pytest.mark.parametrize('target,devices', [
+    ('bluezone-sm89', {'left': '0'}),
+    ('bluezone-sm89', {'left': '0', 'right': '0'}),
+    ('spark-gb10', {'left': '0', 'right': '1'}),
+])
+def test_native_measurement_rejects_wrong_device_set_before_launch(lab_run, target, devices):
+    run, contenders, calls = lab_run
+    with pytest.raises(ValueError, match='distinct'):
+        run(contenders[:1], devices=devices, target_profile=target)
+    assert calls == []
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Bluezone GPU leases require POSIX flock')
@@ -873,7 +906,10 @@ def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp
         return dict(samples={}, receipt=dict(contexts=visit, resets=visit, loads=1, load_ms=7 if visit == 1 else 0))
 
     monkeypatch.setattr(resident, 'lab_command', lambda module, args, **kwargs: args)
-    monkeypatch.setattr(resident.subprocess, 'Popen', start)
+    monkeypatch.setattr(resident, 'start_group', start)
+    monkeypatch.setattr(resident, 'gpu_snapshot', lambda gpu: (set(), 0))
+    releases = []
+    monkeypatch.setattr(resident, 'check_gpu_release', lambda gpu, before: releases.append((gpu, before)))
     monkeypatch.setattr(resident, '_read', read)
     monkeypatch.setattr(resident, '_close', lambda p: stops.append(p) if p else None)
     devices = {'left': '0', 'right': '1'}
@@ -887,6 +923,7 @@ def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp
                 _, trace = job.result()
                 assert (trace['session'], trace['contexts'], trace['resets']) == (session, visit, visit)
     assert sorted(starts) == ['left', 'left', 'right', 'right']
+    assert sorted(releases) == [(gpu, (set(), 0)) for gpu in sorted(starts)]
     assert len({id(p) for p in stops}) == 4
 
 

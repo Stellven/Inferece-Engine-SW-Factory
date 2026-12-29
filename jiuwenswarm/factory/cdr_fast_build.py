@@ -1,7 +1,7 @@
-"""High-throughput build & dual-GPU screened sweep engine for CDR combinatorial waves.
+"""High-throughput builds and GPU screening for CDR combinatorial waves.
 
 Eliminates redundant compilation and full-benchmark timewasters:
-  1. Cross-wave Tree-SHA binary cache (``builds/by-tree/<tree_sha>/llama-server`` -> <0.1s hit).
+  1. Cross-wave binary cache by target and source tree.
   2. ``--target llama-server`` only + optional ``ccache`` CUDA/CXX launcher + shared warm cache.
   3. Parallel unique-C compilation (up to ``max_build_workers=2`` sharing 28 cores).
   4. Dual-GPU concurrent Tier-1 fast screening (32-64 tok greedy + coherence, ~4-6s/combo)
@@ -23,10 +23,16 @@ import urllib.request
 
 from . import cdr_pipeline, variant_matrix
 from .file_lock import exclusive_file_lock
+from .lab_process import run_checked
+from .targets import BLUEZONE, lab_profile
 
 
-def cached_binary_path(cache_root: str | Path, tree_sha: str, binary_name: str = 'llama-server') -> Path:
-    return Path(cache_root) / 'by-tree' / tree_sha / binary_name
+def cached_binary_path(cache_root: str | Path, tree_sha: str, binary_name: str = 'llama-server', *,
+                       target_profile=BLUEZONE) -> Path:
+    # The existing resident Bluezone receipts pin the original by-tree path.
+    name = lab_profile(target_profile).name
+    root = Path(cache_root) if name == BLUEZONE else Path(cache_root) / name
+    return root / 'by-tree' / tree_sha / binary_name
 
 
 def lookup_or_build_binary(
@@ -37,12 +43,19 @@ def lookup_or_build_binary(
     cuda_root: str | Path | None = None,
     jobs: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
+    target_profile: str = BLUEZONE,
+    configure_timeout: float = 300,
+    build_timeout: float = 1800,
 ) -> dict[str, Any]:
-    """Return a compiled ``llama-server`` for ``tree_sha``, reusing the cross-wave cache on hit."""
+    """Reuse a compiled server only for the same target and source tree."""
     import threading
 
     t0 = time.monotonic()
-    cached = cached_binary_path(cache_root, tree_sha)
+    target = lab_profile(target_profile)
+    if any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0
+           for t in (configure_timeout, build_timeout)):
+        raise ValueError('CDR configure and build timeouts must be finite and positive')
+    cached = cached_binary_path(cache_root, tree_sha, target_profile=target.name)
     ready_marker = cached.parent / '.ready'
     if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
         return {
@@ -74,12 +87,12 @@ def lookup_or_build_binary(
                 if built.resolve() != stage_bin.resolve():
                     shutil.copy2(built, stage_bin)
             else:
-                build_dir = wt / 'build-cdr'
+                build_dir = wt / f'build-cdr-{target.name}'
                 cmake_cmd = [
                     'cmake', '-S', str(wt), '-B', str(build_dir),
                     '-DCMAKE_BUILD_TYPE=Release',
                     '-DGGML_CUDA=ON',
-                    '-DCMAKE_CUDA_ARCHITECTURES=89',
+                    f'-DCMAKE_CUDA_ARCHITECTURES={target.cuda_arch}',
                     '-DLLAMA_BUILD_TESTS=OFF',
                     '-DLLAMA_BUILD_EXAMPLES=OFF',
                     '-DLLAMA_BUILD_TOOLS=ON',
@@ -97,10 +110,10 @@ def lookup_or_build_binary(
                     env['CUDAToolkit_ROOT'] = str(cpath)
                     env['PATH'] = f"{cpath / 'bin'}:{env.get('PATH', '')}"
 
-                subprocess.run(cmake_cmd, env=env, check=True)
-                subprocess.run(
+                run_checked(cmake_cmd, env=env, timeout=configure_timeout)
+                run_checked(
                     ['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', str(max(1, int(jobs)))],
-                    env=env, check=True,
+                    env=env, timeout=build_timeout,
                 )
                 built_bin = build_dir / 'bin' / 'llama-server'
                 shutil.copy2(built_bin, stage_bin)
@@ -134,6 +147,7 @@ def build_unique_sources_parallel(
     jobs_per_build: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
     on_result: Callable[[str, dict[str, Any]], None] | None = None,
+    target_profile: str = BLUEZONE,
 ) -> dict[str, Any]:
     """Compile unique trees in parallel, using the binary cache or a caller's packaged builder."""
     t0 = time.monotonic()
@@ -156,6 +170,7 @@ def build_unique_sources_parallel(
                 cuda_root=cuda_root,
                 jobs=jobs_per_build,
                 build_fn=build_fn,
+                target_profile=target_profile,
             )
             return skey, {'ok': True, **info}
         except Exception as exc:
@@ -187,18 +202,16 @@ def _gpu_workers(gpus):
 
 
 @contextmanager
-def paired_gpu_sweep(gpu_ids, *, resident=False):
-    """Measure each admitted launch on both leased devices with a stage barrier.
+def paired_gpu_sweep(gpu_ids, *, resident=False, target_profile=BLUEZONE):
+    """Measure each admitted launch on every leased device with a stage barrier.
 
-    The caller holds the leases. Unlike round-robin exploration, the paired Lab
-    needs two independent stock comparisons for every candidate. Keep each
-    bwrap parent thread alive until its resident child has exited.
+    The caller holds the leases. Compare against stock on each device and keep
+    each bwrap parent thread alive until its resident child has exited.
     """
     from .bluezone_resident import sessions
 
     gpus = tuple(gpu_ids)
-    if len(gpus) != 2 or len(set(gpus)) != 2:
-        raise ValueError('A paired sweep requires two distinct GPUs')
+    lab_profile(target_profile).check_gpus(gpus)
     with _gpu_workers(gpus) as workers, sessions(gpus, resident) as group:
         def dispatch(measure):
             pending = {}
@@ -217,7 +230,8 @@ def run_dual_gpu_screened_sweep(
     combos: Sequence[variant_matrix.VariantCombo],
     *,
     wave_id: str,
-    gpu_ids: Sequence[str] = ('0', '1'),
+    gpu_ids: Sequence[str] | None = None,
+    target_profile: str = BLUEZONE,
     screen_fn: Callable[[str, variant_matrix.VariantCombo, str, int], Mapping[str, Any]],
     certify_fn: Callable[[str, variant_matrix.VariantCombo, str, int], Mapping[str, Any]] | None = None,
     finalist_k: int = 3,
@@ -226,7 +240,12 @@ def run_dual_gpu_screened_sweep(
     base_port: int = 19410,
 ) -> dict[str, Any]:
     """Run Tier-1 fast screening concurrently across ``gpu_ids``, then Tier-2 certify top finalists."""
-    gpus = list(dict.fromkeys(str(g).strip() for g in gpu_ids if str(g).strip())) or ['0']
+    target = lab_profile(target_profile)
+    if gpu_ids is None:
+        gpu_ids = tuple(map(str, range(target.expected_gpu_count)))
+    gpus = [str(g).strip() for g in gpu_ids]
+    if not all(gpus) or len(set(gpus)) != len(gpus) or not 1 <= len(gpus) <= target.expected_gpu_count:
+        raise ValueError(f'Invalid screening devices for {target.name}')
     t_screen0 = time.monotonic()
     results_by_id: dict[str, dict[str, Any]] = {}
     survivors: list[tuple[str, variant_matrix.VariantCombo, dict[str, Any]]] = []

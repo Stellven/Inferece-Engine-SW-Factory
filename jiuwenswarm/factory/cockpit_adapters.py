@@ -2655,8 +2655,7 @@ class FactoryLoopAdapter:
                 )
                 has_screen = (
                     'screen_ok' in cand.data
-                    or screen_status in engineering_report.SCREEN_OUTCOMES
-                    or screen_status == 'tier1_only'
+                    or screen_status in engineering_report.LAB_OUTCOMES
                 )
                 screen_fields: dict[str, Any] = {}
                 if has_screen:

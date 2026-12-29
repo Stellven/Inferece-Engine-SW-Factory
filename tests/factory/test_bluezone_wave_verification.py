@@ -47,8 +47,9 @@ def seed(wave, repo, monkeypatch):
     def measure(engine, files, gpu, device, tier, budget, runtime, libraries):
         rate = 60 if engine == binary else 50
         sample = dict(tokens=[1, 2], text='ok', stop_type='limit', decode_tok_s=rate,
-                      client_decode_tok_s=rate, server_decode_tok_s=rate, ttft_ms=5, itl_p95_ms=2)
-        samples = {w['id']: [sample] * tier for w in gui_wave_lab.WORKLOADS if w['tier'] <= tier}
+                      client_decode_tok_s=rate, server_decode_tok_s=rate, ttft_ms=5, itl_p95_ms=2,
+                      sampling='single_stream', first_event_tokens=1, stream_events=2, decode_seconds=1 / rate)
+        samples = {w['id']: [sample] for w in gui_wave_lab.WORKLOADS if w['tier'] <= tier}
         return samples, 1200, {'@executable': sha256_file(engine)}
 
     monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', measure)
@@ -92,7 +93,7 @@ def test_candidate_without_matching_stock_tier_cannot_be_published(wave, monkeyp
     monkeypatch.setattr(gui_wave_lab, 'benchmark', omit_control)
     with pytest.raises(RuntimeError, match='paired control'):
         verify.bluezone_wave_dispatch.dispatch_wave(*args)
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     assert not (root / 'lab-report.json').exists()
     mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
     rid, = mailbox.requests()
@@ -177,7 +178,7 @@ def test_standard_wave_does_not_publish_stale_tier_provenance(wave, monkeypatch,
     monkeypatch.setattr(gui_wave_lab, 'benchmark', stale_benchmark)
     with pytest.raises(RuntimeError, match='provenance|admitted runtime|tier receipt'):
         verify.bluezone_wave_dispatch.dispatch_wave(*args)
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     _assert_standard_wave_unpublished(root, gpus)
 
 

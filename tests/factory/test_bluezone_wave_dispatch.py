@@ -16,7 +16,7 @@ from jiuwenswarm.factory.bluezone_wave_dispatch import WaveMeasurementError, dis
 from jiuwenswarm.factory.lab_build import sha256_file
 from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
 from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical
-from test_bluezone_fast_screen import stage_samples
+from test_bluezone_fast_screen import resident_visits, stage_samples
 from test_kernel_profile import database, report  # noqa: F401
 from test_lab_device_dispatch import cluster  # noqa: F401
 from test_lab_dispatcher import BLUEZONE, GPU0, GPU1, SPARK, enqueue, lock_dir, spark  # noqa: F401
@@ -91,9 +91,11 @@ def wave(tmp_path, monkeypatch, lock_dir, mismatch_tier, bluezone_q2_model):
         candidate = binary != inputs['stock']
         calls.append((binary.read_bytes(), tier, gpu))
         drift = candidate and tier == mismatch_tier and gpu == GPU1
+        rate = 60 if candidate else 50
         sample = dict(tokens=[4, 2, 0 if drift else 1], text='ok', stop_type='limit',
-                      decode_tok_s=60 if candidate else 50, ttft_ms=10, itl_p95_ms=2)
-        return {w['id']: [sample] * tier for w in gui_wave_lab.WORKLOADS if w['tier'] <= tier}, 12000
+                      decode_tok_s=rate, client_decode_tok_s=rate, server_decode_tok_s=rate, ttft_ms=10, itl_p95_ms=2,
+                      sampling='single_stream', first_event_tokens=1, stream_events=3, decode_seconds=2 / rate)
+        return {w['id']: [sample] for w in gui_wave_lab.WORKLOADS if w['tier'] <= tier}, 12000
 
     monkeypatch.setattr(gui_wave_executor, 'lab_python', build)
     monkeypatch.setattr(gui_wave_lab, '_measure_on_gpu', measure)
@@ -169,7 +171,7 @@ def test_paired_wave_retains_verified_report_and_replays_without_execution(wave,
             assert evidence['runtime'] == {} and evidence['gate_policy'] == 'bit_exact'
     assert calls[0] == 'build'
     assert sorted(calls[1:]) == sorted((arm, tier, gpu) for arm in (b'stock', b'candidate')
-                                       for tier in (1, 2) for gpu in gpus)
+                                       for tier in (1, 2, 2) for gpu in gpus)
     calls.clear()
     assert dispatch_wave(*deepcopy(args)) == (handoff, board, contenders, receipt)
     assert not calls
@@ -210,10 +212,7 @@ def managed_wave(wave, monkeypatch, lock_dir):
         assert device == gpus[gpu] and limit == handoff['vram_limit_mib']
         if binary == inputs['stock']:
             calls.append((gpu, tier, 'stock'))
-            if tier in (1, 2):
-                return stage_samples(tier, 50), 10
-            assert tier in (screen.REFERENCES, screen.FORMAL_REFERENCES)
-            return screen.stock_references(lambda t, _: stage_samples(t, 50), include_screen=tier == screen.REFERENCES), 10
+            return stage_samples(tier, 50), 10
         if resident:
             card, candidate = resident
             runtime = candidate['runtime']
@@ -224,9 +223,7 @@ def managed_wave(wave, monkeypatch, lock_dir):
         calls.append((gpu, tier, batch))
         samples = stage_samples(tier, 70 if batch else 60)
         if resident:
-            card.visit += 1
-            return samples, 10, dict(session=1, driver_sha256=candidate['resident']['driver_sha256'],
-                                     loads=1, contexts=card.visit, resets=card.visit, load_ms=100 if card.visit == 1 else 0)
+            return samples, 10, resident_visits(card, candidate, tier)
         return samples, 10
 
     monkeypatch.setattr(gui_wave_executor, 'lab_python', build)
@@ -254,12 +251,9 @@ def test_managed_queue_shares_build_but_measures_each_distinct_launch_once(manag
     assert [row['id'] for row in gui_wave_executor._ranked(handoff, board)] == [alternate, owner]
     alias = next(row for row in board['results'] if row['id'] == duplicate)
     assert alias['status'] == 'duplicate_runtime' and alias['duplicate_of'] == owner and not alias['gpu_results']
-    stages = (screen.SCREEN, 1, 2) if fast_screen else (1, 2)
-    references = (1, 2)
-    if fast_screen or resident:
-        references = (screen.REFERENCES if fast_screen else screen.FORMAL_REFERENCES,)
+    stages = (screen.SCREEN, 1, 2, 2) if fast_screen else (1, 2, 2)
     expected = ['build', 'link'] if resident else ['build']
-    expected.extend((gpu, reference, 'stock') for gpu in gpus for reference in references)
+    expected.extend((gpu, stage, 'stock') for gpu in gpus for stage in stages)
     expected.extend((gpu, stage, batch) for gpu in gpus for stage in stages for batch in (None, '16'))
     assert Counter(calls) == Counter(expected)
     report = Mailbox(directory / 'wave-lab' / 'mailbox').latest(receipt['request_id'], 'report')['body']
@@ -332,6 +326,26 @@ def test_managed_dispatch_rejects_unmetered_formal_sample(managed_wave, monkeypa
     with pytest.raises(RuntimeError, match='metered'):
         dispatch_wave(*args)
     assert not (args[0] / 'lab-report.json').exists()
+    assert default_dispatcher().status()['active_leases'] == {}
+
+
+def test_known_inactive_wave_skips_probes_and_replays_build_evidence(managed_wave, monkeypatch):
+    args, calls = managed_wave
+    directory, _, _, _, handoff = args
+    handoff['fast_screen'] = True
+    build = gui_wave_executor.lab_python
+    monkeypatch.setattr(gui_wave_executor, 'lab_python',
+                        lambda *a, **kw: dict(build(*a, **kw), substantive_patch_ok=False))
+    for _ in range(2):
+        with pytest.raises(WaveMeasurementError) as failed:
+            dispatch_wave(*deepcopy(args))
+        rows = failed.value.board['results']
+        inactive = [row for row in rows if row.get('status') == 'inactive']
+        assert len(inactive) == 2 and all(not row['gpu_results'] for row in inactive)
+        assert not gui_wave_executor._ranked(handoff, failed.value.board, allow_empty=True)
+    assert calls.count('build') == 1
+    assert [call[2] for call in calls if isinstance(call, tuple)] == ['stock', 'stock']
+    assert not list((directory / 'lab').glob('*-tier*.json'))
     assert default_dispatcher().status()['active_leases'] == {}
 
 
@@ -516,6 +530,7 @@ def test_one_device_parity_failure_cannot_certify_a_winner(wave, mismatch_tier):
     assert gui_wave_executor._ranked(handoff, board, allow_empty=True) == []
     candidate, = [row for row in board['results'] if row['id'] == handoff['deliveries'][0]['combo_id']]
     assert candidate['parity'] is False
+    assert candidate['status'] == 'parity_failed'
     results = candidate['gpu_results'][f'tier{mismatch_tier}']
     assert {row['gpu']: row['parity'] for row in results} == {GPU0: True, GPU1: False}
     assert ((b'candidate', 2, GPU1) in calls) == (mismatch_tier == 2)
@@ -652,7 +667,7 @@ def test_published_agent_report_recovers_without_repeating_measurements(wave, mo
         assert default_dispatcher().status()['active_leases'] == {}
     receipt = dispatch_wave(*args)[-1]
     assert collected == [receipt['manager_report_sha256']] * 2
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     assert default_dispatcher().status()['active_leases'] == {}
 
 
@@ -688,7 +703,7 @@ def test_staged_agent_report_recovers_without_repeating_measurements(wave, monke
     assert receipt['request_id'] == request_id
     assert receipt['report_sha256'] == files[0]['sha256']
     assert receipt['manager_report_sha256'] == hashlib.sha256(canonical(body).encode()).hexdigest()
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     assert default_dispatcher().status()['active_leases'] == {}
 
 
@@ -737,7 +752,7 @@ def test_staged_standard_report_with_legacy_receipt_cannot_publish_on_retry(wave
     with pytest.raises(RuntimeError, match='provenance'):
         dispatch_wave(*deepcopy(args))
     assert attempts == [rid] * 3 and mailbox.latest(rid, 'report') is None
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     assert default_dispatcher().status()['active_leases'] == {}
 
 
@@ -791,7 +806,7 @@ def published_outage(wave, server, monkeypatch, request):
     assert job.receipt['manager_report_sha256'] == hashlib.sha256(canonical(message['body']).encode()).hexdigest()
     assert job.receipt['report_sha256'] == message['files'][0]['sha256'] == sha256_file(args[0] / 'lab-report.json')
     assert dispatcher.status()['active_leases'] == {}
-    assert calls.count('build') == 1 and len(calls) == 9
+    assert calls.count('build') == 1 and len(calls) == 13
     calls.clear()
     return args, calls, mailbox, rid, dispatcher, job
 

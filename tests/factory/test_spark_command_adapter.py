@@ -427,6 +427,15 @@ def admitted_oci_pack(tmp_path, monkeypatch):
     return document, first, second, admit
 
 
+def test_release_blob_store_follows_agent_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_LAB_BLOB_CACHE", raising=False)
+    agent = LabAgent(mailbox=None)
+    assert adapter._release_blob_store().root == agent.blob_store().root
+    monkeypatch.setenv("FACTORY_LAB_BLOB_CACHE", str(tmp_path / "custom"))
+    assert adapter._release_blob_store().root == agent.blob_store().root == tmp_path / "custom"
+
+
 def test_oci_uses_the_first_sealed_model_not_sorted_local_files(admitted_oci_pack, tmp_path):
     document, first, second, _ = admitted_oci_pack
     mounts, _, argv, meta = adapter._resolve_launch_spec(document, tmp_path / "fallback.gguf", 99, 8179)

@@ -549,14 +549,20 @@ def _tool_versions(env):
     return versions
 
 
-def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None, *, build_env=None):
-    """Build a source bundle on this machine; return a ``factory.lab-build/1`` record."""
+def build_timeout_seconds():
+    """Use the same per-phase limit in native builds and isolated GUI workers."""
     try:
         timeout = float(os.environ.get('FACTORY_LAB_BUILD_TIMEOUT_S', '1200'))
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError
     except ValueError:
         raise BuildError('FACTORY_LAB_BUILD_TIMEOUT_S must be positive and finite') from None
+    return timeout
+
+
+def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None, *, build_env=None):
+    """Build a source bundle on this machine; return a ``factory.lab-build/1`` record."""
+    timeout = build_timeout_seconds()
     cache = Path(cache).expanduser()
     recipes = load_recipes() if recipes is None else recipes
     record = dict(schema=BUILD, status='failed', machine=platform.machine(), seconds={})

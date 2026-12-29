@@ -45,7 +45,7 @@ class GpuLeaseBusy(RuntimeError):
 
 
 @contextmanager
-def gpu_locks(gpus, *, lock_dir=None):
+def gpu_locks(gpus, *, lock_dir=None, inherited_fds=None):
     if fcntl is None:
         raise RuntimeError('Bluezone GPU leases require a POSIX lab host')
     root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
@@ -53,12 +53,15 @@ def gpu_locks(gpus, *, lock_dir=None):
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
     root = Path(root).absolute()
     leased = _shared_leases.get()
+    devices = sorted(set(gpus))
+    if inherited_fds is not None and len(inherited_fds) != len(devices):
+        raise ValueError('Expected one inherited GPU lease per device')
     leases = []
     with ExitStack() as stack:
         try:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, directory)
-            for gpu in sorted(set(gpus)):
+            for index, gpu in enumerate(devices):
                 if not GPU_UUID.fullmatch(gpu):
                     raise ValueError('GPU locks require NVIDIA GPU UUIDs')
                 if (root, gpu) in leased:
@@ -68,9 +71,12 @@ def gpu_locks(gpus, *, lock_dir=None):
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError('GPU lock must be a regular file')
-                # A queued Bluezone child inherits the worker's open file description.
-                # Check it against the provisioned UUID file and still require flock.
-                inherited = os.environ.pop('FACTORY_LAB_BLUEZONE_LEASE_FD', None)
+                # The dispatcher passes the whole sorted pair explicitly. Only the
+                # single-device Agent uses the legacy environment handoff.
+                if inherited_fds is None:
+                    inherited = os.environ.pop('FACTORY_LAB_BLUEZONE_LEASE_FD', None)
+                else:
+                    inherited = inherited_fds[index]
                 if inherited is not None:
                     candidate = int(inherited)
                     if not (2 < candidate < 2**31 and os.get_inheritable(candidate)
@@ -90,11 +96,11 @@ def gpu_locks(gpus, *, lock_dir=None):
 
 
 @contextmanager
-def share_gpu_locks(gpus, *, lock_dir=None):
+def share_gpu_locks(gpus, *, lock_dir=None, inherited_fds=None):
     """Allow a synchronous runner to reuse its already-held Bluezone locks."""
     root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
     gpus = sorted(set(gpus))
-    with gpu_locks(gpus, lock_dir=root) as leases:
+    with gpu_locks(gpus, lock_dir=root, inherited_fds=inherited_fds) as leases:
         root = Path(root).absolute()
         token = _shared_leases.set({**_shared_leases.get(), **{(root, gpu): fd for gpu, fd in zip(gpus, leases)}})
         try:
@@ -111,6 +117,9 @@ def sandbox(*, readonly=(), writable=(), devices=()):
             '--cap-drop', 'ALL', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
             '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'HOME', '/tmp',
             '--setenv', 'PYTHONDONTWRITEBYTECODE', '1', '--setenv', 'GIT_ALLOW_PROTOCOL', 'file']
+    if 'FACTORY_LAB_BUILD_TIMEOUT_S' in os.environ:
+        from .lab_build import build_timeout_seconds
+        args.extend(('--setenv', 'FACTORY_LAB_BUILD_TIMEOUT_S', str(build_timeout_seconds())))
     for path in ('/usr', '/bin', '/lib', '/lib64', '/etc/ld.so.cache', '/etc/alternatives'):
         args.extend(('--ro-bind-try', path, path))
     if devices:

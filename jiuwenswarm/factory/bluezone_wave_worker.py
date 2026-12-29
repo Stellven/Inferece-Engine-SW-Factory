@@ -298,7 +298,6 @@ def _profile(directory, inputs, gpus, deliveries, handoff, ranked):
 
 def _main(argv):
     """Private child of dispatch. All host inputs arrive on inherited descriptors."""
-    from contextlib import ExitStack
     import json
     import os
     import signal
@@ -330,12 +329,7 @@ def _main(argv):
         row['bundle'] = Path(row['bundle'])
     if job['seed']:
         job['seed']['binary'] = Path(job['seed']['binary'])
-    with os.fdopen(destination, 'w') as result, ExitStack() as stack:
-        # The existing inherited-FD path checks the provisioned file and flock.
-        # Reuse the same open file descriptions instead of acquiring a new pair.
-        for gpu, fd in zip(sorted(job['gpus']), leases, strict=True):
-            os.environ['FACTORY_LAB_BLUEZONE_LEASE_FD'] = str(fd)
-            stack.enter_context(share_gpu_locks([gpu]))
+    with os.fdopen(destination, 'w') as result, share_gpu_locks(job['gpus'], inherited_fds=leases):
         try:
             if 'ranked' in job:
                 profiles = _profile(job['directory'], job['inputs'], job['gpus'], job['deliveries'],

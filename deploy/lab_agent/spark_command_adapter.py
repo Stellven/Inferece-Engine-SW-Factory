@@ -1424,8 +1424,13 @@ def await_server(port: int, check_alive) -> None:
     raise RuntimeError("llama-server did not become healthy within 180s")
 
 
-def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
+def _release_blob_store():
     from jiuwenswarm.factory.blobstore import BlobStore
+
+    return BlobStore(os.environ.get("FACTORY_LAB_BLOB_CACHE") or "~/.jiuwenswarm-factory/lab-blobs")
+
+
+def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
     from jiuwenswarm.factory.release import load_oci, oci_view
 
     engine = release_doc["engine"]
@@ -1437,8 +1442,7 @@ def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
     if inspect.returncode == 0 and inspect.stdout.strip():
         return inspect.stdout.strip(), "cached_in_docker"
 
-    blob_root = os.environ.get("FACTORY_LAB_BLOB_CACHE") or os.path.expanduser("~/.local/state/lab-loop/blobs")
-    store = BlobStore(blob_root)
+    store = _release_blob_store()
     view_name = "oci-" + config_digest.split(":", 1)[1][:16]
     view = oci_view(store, engine, view_name)
     cfg_sha = config_digest.split(":", 1)[1]
@@ -2053,8 +2057,6 @@ def _checked_binary(path, expected=None):
 
 
 def _native_candidate(document, directory, fallback=None, *, cuda=False, pinned_gpu=False):
-    from jiuwenswarm.factory.blobstore import BlobStore
-
     engine = document.get("engine") or {}
     platform = engine.get("platform") or {}
     if platform and (platform.get("os"), platform.get("architecture")) != ("linux", "amd64"):
@@ -2079,7 +2081,7 @@ def _native_candidate(document, directory, fallback=None, *, cuda=False, pinned_
     # The compiled delivery puts the executable and runtime libraries in one OCI
     # layer. Copy regular siblings into a private directory without extracting a rootfs.
     wanted = PurePosixPath(executable["path"].lstrip("/"))
-    store = BlobStore(os.environ.get("FACTORY_LAB_BLOB_CACHE") or "~/.jiuwenswarm-factory/lab-blobs")
+    store = _release_blob_store()
     for layer in reversed(engine.get("layers") or []):
         sha = layer["digest"].removeprefix("sha256:")
         if not store.verify(sha, layer["size"]):

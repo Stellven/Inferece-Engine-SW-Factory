@@ -80,7 +80,7 @@ def _compiled_pair(package, arms, tests):
     return candidate
 
 
-def _candidate(package, task):
+def _candidate(package, task, *, for_wave):
     arms = task.get('arms')
     if not isinstance(arms, dict) or not arms or not all(isinstance(a, dict) for a in arms.values()):
         raise _arms_error()
@@ -142,16 +142,24 @@ def _candidate(package, task):
     arm = next(iter(arms))
     if any('compare' in test or test.get('arms', [arm]) != [arm] for test in tests):
         raise _arms_error()
+    if native and not for_wave:
+        # Wave requests decode the arm when binding the replay key. Direct
+        # native requests have no such key, so validate the same inputs here.
+        _arm_runtime(arms[arm])
     return arm
 
 
-def _wave_inputs(package, arm):
+def _arm_runtime(arm):
     from .bluezone_screen import arm_runtime
-    subject = package['subjects'][arm['subject']]
     try:
-        runtime = arm_runtime(arm)
+        return arm_runtime(arm)
     except (ValueError, TypeError, AttributeError) as exc:
         raise SubmissionError('invalid_runtime_schema', 'Invalid arm runtime') from exc
+
+
+def _wave_inputs(package, arm):
+    subject = package['subjects'][arm['subject']]
+    runtime = _arm_runtime(arm)
     tree = subject.get('identity', {}).get('head_tree')
     if subject.get('payload', {}).get('head_tree', tree) != tree:
         raise SubmissionError('invalid_candidate_identity', 'Source payload differs from the candidate tree')
@@ -163,7 +171,7 @@ def bind_candidate(package, origin):
     if not isinstance(origin, dict) or set(origin) != {'campaign_id', 'wave_id', 'combo_id'}:
         raise SubmissionError('invalid_candidate_identity', 'Expected only campaign_id, wave_id and combo_id')
     task = package['lab_task']
-    arm = _candidate(package, task)
+    arm = _candidate(package, task, for_wave=True)
     if arm is None:
         raise _arms_error()
     tree, runtime = _wave_inputs(package, task['arms'][arm])
@@ -189,7 +197,7 @@ def validate_submission(package):
                 and not task.get('subjects') and not package.get('contract', {}).get('document')
                 and not (package.get('release', {}).get('document', {}).get('engine') or task.get('tests'))):
             return None  # Non-executable pack staging and historical mailbox metadata.
-        arm = _candidate(package, task)
+        arm = _candidate(package, task, for_wave=wave)
         if not wave:
             return None
         tree, runtime = _wave_inputs(package, task['arms'][arm])

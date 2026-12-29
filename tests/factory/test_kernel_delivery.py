@@ -264,6 +264,64 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, work
         _profile_decode(dict(payload, profile_context=dict(spec['context'], parent_sha256='9'*64)))
 
 
+@pytest.mark.parametrize('invalid', ['0', '-1', 'nan', 'inf', 'bad'])
+def test_sandbox_rejects_invalid_build_timeout(monkeypatch, invalid):
+    from jiuwenswarm.factory import gui_wave_isolation, lab_build
+
+    monkeypatch.setattr(gui_wave_isolation.shutil, 'which', lambda name: name)
+    monkeypatch.setenv('FACTORY_LAB_BUILD_TIMEOUT_S', invalid)
+    with pytest.raises(lab_build.BuildError, match='FACTORY_LAB_BUILD_TIMEOUT_S'):
+        gui_wave_isolation.sandbox()
+
+
+def test_sandbox_enforces_build_timeout_before_wave_deadline(tmp_path, monkeypatch):
+    import subprocess
+    from jiuwenswarm.factory import bluezone_wave_dispatch, gui_wave_isolation, lab_build
+    from test_lab_build import git
+
+    # Exercise an actual bundled build without requiring user namespaces on CI.
+    root = tmp_path / 'engine'
+    git(tmp_path, 'init', '-q', str(root))
+    (root / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.10)\nproject(deadline NONE)\n'
+        'add_custom_target(llama-server COMMAND ${CMAKE_COMMAND} -E sleep 4)\n')
+    git(root, 'add', 'CMakeLists.txt')
+    git(root, 'commit', '-qm', 'fixture')
+    bundle = tmp_path / 'source.tar'
+    lab_build.make_bundle(root, git(root, 'rev-parse', 'HEAD'), bundle, 'llama-server-cpu', include_base=True)
+    monkeypatch.setattr(gui_wave_isolation.shutil, 'which', lambda name: name)
+    monkeypatch.setenv('FACTORY_BLUEZONE_WAVE_TIMEOUT_S', '15')
+    monkeypatch.setenv('FACTORY_LAB_BUILD_TIMEOUT_S', '1')
+    args = gui_wave_isolation.lab_command('jiuwenswarm.factory.lab_build',
+                                          ['assemble', bundle, '--cache', tmp_path / 'cache', '--no-image'])
+    # Apply only the environment explicitly allowed past bubblewrap's --clearenv.
+    start, end = args.index('--clearenv'), args.index('--')
+    env = {args[i + 1]: args[i + 2] for i in range(start, end) if args[i] == '--setenv'}
+    result = subprocess.run(args[end + 1:], env=env, text=True, capture_output=True,
+                            timeout=bluezone_wave_dispatch._wave_timeout())
+    assert result.returncode == 2 and 'compile timed out after 1s' in result.stderr, result.stderr
+
+
+def test_worker_shares_explicit_leases_without_consuming_agent_environment(lock_dir, monkeypatch):
+    import os
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks, share_gpu_locks
+    from test_lab_dispatcher import GPU0, GPU1
+
+    with gpu_locks([GPU0, GPU1]) as held:
+        inherited = tuple(os.dup(fd) for fd in held)
+        for fd in inherited:
+            os.set_inheritable(fd, True)
+        monkeypatch.setenv('FACTORY_LAB_BLUEZONE_LEASE_FD', 'unrelated')
+        for invalid in (inherited[:1], inherited[::-1]):
+            with pytest.raises(ValueError), share_gpu_locks([GPU0, GPU1], inherited_fds=invalid):
+                pytest.fail('missing or swapped leases were accepted')
+        with share_gpu_locks([GPU1, GPU0], inherited_fds=inherited):
+            with gpu_locks([GPU0, GPU1]) as leases:
+                assert leases == inherited
+                assert not any(map(os.get_inheritable, leases))
+        assert os.environ['FACTORY_LAB_BLUEZONE_LEASE_FD'] == 'unrelated'
+
+
 @pytest.mark.parametrize('dispatch_inputs', ['subprocess'], indirect=True)
 @pytest.mark.parametrize('delay', [0, 2.5])
 def test_real_backend_slow_build_deadline(dispatch_inputs, lock_dir, monkeypatch, delay):
@@ -434,6 +492,38 @@ def test_bad_runtime_rejected_before_staging(cluster, runtime):
     status, error = _submit_to_manager(api, 1, dict(_source_candidate(1), runtime=runtime))
     assert status == 400 and error['code'] == 'invalid_runtime_schema'
     assert not manager.dispatcher.inbox.requests()
+
+
+@pytest.mark.parametrize('wave', [False, True], ids=['direct', 'wave'])
+@pytest.mark.parametrize(('args', 'valid'), [(['--batch-size', '0'], False), (['--batch-size'], False),
+                                          (['--batch-size', '16'], True)],
+                         ids=['zero', 'missing', 'valid'])
+def test_native_arm_runtime_checked_before_staging(cluster, wave, args, valid):
+    from jiuwenswarm.factory.lab_submission import candidate_key
+
+    manager, api, workers = cluster
+    pkg = _source_candidate(1)
+    pkg['lab_task']['arms']['candidate']['args'] = args
+    if wave:
+        pkg['runtime'] = {'launch': {'--batch-size': '16'}}
+        tree = pkg['subjects']['patch']['identity']['head_tree']
+        pkg['idempotency_key'] = candidate_key(pkg['origin'], tree, pkg['runtime'])
+    else:
+        pkg['origin'] = {'task_id': 'task-1', 'node_id': 'deliver'}
+        del pkg['runtime'], pkg['idempotency_key']
+
+    status, result = _submit_to_manager(api, 1, pkg)
+    if valid:
+        expected = 200 if wave else 201
+        assert status == expected
+        body = dict(type='request', body={'package_id': pkg['package_id']})
+        assert _submit_to_manager(api, 1, body, publish=True)[0] == expected
+        assert [row['request_id'] for row in manager.dispatcher.queue.pending()] == [rid(1)]
+    else:
+        assert (status, result.get('code')) == (400, 'invalid_runtime_schema')
+        assert not manager.dispatcher.inbox.requests()
+        assert not manager.dispatcher.queue.pending()
+    assert all(not box.requests() for box in workers.values())
 
 
 def test_individual_candidates_are_fifo_and_identity_bound(cluster):

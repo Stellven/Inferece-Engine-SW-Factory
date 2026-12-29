@@ -87,9 +87,57 @@ Fourteen failures or setup errors also occurred on unchanged M2.
 Four additional checks skipped for missing offline data or unconfigured
 live Docker, llama-benchy and infer-check clients.
 
+## Round 3 review checks · 2026-12-29
+
+Linux arm64, Python 3.12, PR head `5556022d6` plus local edits. The focused
+command above passed 309 tests and 37 subtests. The branch’s Factory CI
+selection passed 653 tests. The boundary selection with
+`tests/factory/test_lab_device_heartbeat.py` passed 134 tests. These sets overlap.
+
+- Direct source requests previously staged `--batch-size 0` and a missing
+  value with HTTP 201. The Manager now returns 400 `invalid_runtime_schema`
+  before staging on both direct and wave requests. Size 16 reaches the queue.
+- A four-second CMake target previously ran past a one-second build limit.
+  The child now reports a compile timeout before the 15-second wave limit.
+  The test applies the environment from the real sandbox command. This host
+  denied bubblewrap user namespaces, so it does not exercise namespace setup.
+- The native worker passes both inherited descriptors explicitly. Tests
+  reject missing and swapped descriptors, check reuse of the locked files
+  and preserve the separate single-device Agent environment handoff.
+- The Spark adapter uses the Agent blob cache default for both OCI and native
+  releases. The configured cache still takes precedence.
+
+### Scheduler handoff
+
+On a temporary integration with M2 `6057bf2a3` after #613, Factory CI passed
+763 tests and failed the two cases below. Both recorded `invalid_arm_count`
+at native admission. To reproduce, run the following with the flags above.
+
+```bash
+python -m pytest -o addopts='' -q tests/factory/test_planner_revisable_work_orders_578.py \
+  tests/factory/test_scheduler_delivery_and_runtime_boundary.py
+```
+
+Unchanged M2 passed all 27 cases. With #607, the eight-row single-arm
+fan-out and restart cases pass. Issue #597 assigns `scheduler_direct.py`
+to the Scheduler owner. The following producer changes remain outside this PR.
+
+- `test_deliver_cdr_manifest_keeps_pure_runtime_variants_and_drops_noop_stock`
+  sends an explicit baseline with the source candidate. Keep the stock
+  comparison on the host and preserve the no-op filter.
+- `test_600_multi_arm_idem_key_includes_runtime_flags_without_collision`
+  bundles two candidates per request. Send one candidate per request and
+  preserve distinct replay identities for runtime variants.
+
+The three frontend suites in Factory CI passed 42 tests, Vite built, and
+the offline replay passed four tests. The paid Bluezone gate was skipped.
+In a separate temporary pairing with #602 `567236dee`, 254 tests passed
+after reconciling overlapping descriptor handling in `gui_wave_isolation.py`.
+Recheck the overlap against the revision that lands first.
+
 ## Remaining acceptance
 
-- Verify Scheduler fan-out and origin propagation with #582 and the GUI
+- Verify the remaining Scheduler cases and origin propagation after #582 and the GUI
   integration with #596. Existing Bluezone dispatch remains in place for #420.
 - Run Granite and LFM2.5 on a frozen Bluezone staging revision. Verify one
   request per candidate, FIFO progress, no surviving GPU processes after

@@ -288,6 +288,7 @@ export type SimpleStageKey =
   | 'testing'
   | 'ready'
   | 'failed'
+  | 'paused'
   | 'cancelled'
   | 'awaiting_lifecycle';
 
@@ -324,6 +325,18 @@ export function deriveSimpleProgressState(
   const bp = campaign.batch_progress;
   const lastAttempt = campaign.wave_attempts?.[campaign.wave_attempts.length - 1];
   const lastStage = String(lastAttempt?.stage || '').toLowerCase();
+
+  if (status === 'paused') {
+    return {
+      stage: 'paused',
+      activeStepIndex: 1,
+      headline: 'Optimization paused',
+      detail: 'Review the paused task in Software Factory → Intent before continuing this campaign.',
+      isRunning: false,
+      errorMessage: null,
+      remediationHint: null,
+    };
+  }
 
   if (status === 'completed') {
     return {

@@ -791,11 +791,24 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
   via `POST /v1/experiments` with a Factory bearer token, `diagnostic_tests`
   (and optional `diagnostic_params`) without modifying Factory's standard
   contracts. This also satisfies PR #124's authenticated admission requirement.
-- `GET /v1/measurements` queries cross-run measurements by `metric`,
+- `GET /v1/requests`, `/v1/runs` and `/v1/measurements` accept `campaign_id`,
+  `wave_id`, `task_id`, `target_profile`, `target_id` and a positive `limit`
+  (maximum 1000). All supplied selectors must match exactly before the limit
+  applies. Omit selectors for all visible history. Omit the limit for all
+  requests and runs, or the latest 100 measurements. Missing campaign or wave
+  evidence cannot match that selector. Blank or duplicate selectors return 400.
+- With selectors, request entries contain `request_id` and the known values
+  of the five scope fields. Runs include the same public scope information.
+  Cockpit can check membership before reading details, even with opaque IDs.
+  Unfiltered and limit-only request reads retain the original mailbox entries.
+- Pass the same selectors to Factory's `GET /v1/queue` to scope the
+  `deliveries` displayed alongside the requests. The scheduler still reports
+  real pending jobs, queue depths and leases for the selected devices.
+- `GET /v1/measurements` also queries cross-run measurements by `metric`,
   `measurement_status` (`measured`/`simulated`/`missing`), `timing_source`,
   `boundary`, `aggregation`, `hardware` (or alias `physical_device_id`),
-  `target_id`, `model`, `memory_pool`, `release_digest`, `task_id`, `run_id`,
-  and `limit`, returning each row's `report_sha256` and `report_pointer`.
+  `model`, `memory_pool`, `release_digest` and `run_id`, returning each row's
+  `report_sha256` and `report_pointer`.
   The indexed `hardware` column uses the stable physical-device ID from the
   report attachment (e.g., `gn100-730a/spark-gb10`), while the Lab routing name
   (e.g., `tpc-spark-001`) stays in `target_id`.

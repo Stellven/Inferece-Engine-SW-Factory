@@ -4,6 +4,7 @@ This program implements the screening funnel in [issue #226](https://github.com/
 
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
+| [LAB-HISTORY-598](LAB-HISTORY-598/TASK.md) | Lab | [#598](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/598) scope Lab history before Cockpit fetches details. The Cockpit owner forwards selectors. | [Checks](LAB-HISTORY-598/tasks.md) |
 | [ACTIVATION-588](ACTIVATION-588/TASK.md) | Lab | [#588](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/588) phases 1–3. Verify activation and cold decode, integrate the lane probe and isolate failures. | [Checks](ACTIVATION-588/tasks.md) |
 | [LANE-PROBE](LANE-PROBE/TASK.md) | Bluezone Lab | Compile one integration checkout and return short decode timings to the Actor before delivery (SCREENING-IF-004@r1) | [Checks](LANE-PROBE/tasks.md) |
 | [RUNTIME-596](RUNTIME-596/TASK.md) | Lab | [#596](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/596) phases 1–3 on M2 `d7b89baf2`. Validate runtime settings before compilation, bind measurements to hardware and protect leases, processes and Manager state. | [Checks](RUNTIME-596/tasks.md) |

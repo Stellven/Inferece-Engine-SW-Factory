@@ -591,8 +591,17 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
         wanted = PROFILES.get(profile) if profile else None
         requires = engine.get('requires') or {}
         mode = requires.get('execution_mode')
-        if mode is not None and (mode != 'native_x86_64' or native_binary is None):
-            problems.append('engine/requires/execution_mode: this release needs a native x86-64 worker')
+        if mode is not None:
+            expected_mode = (
+                'native_x86_64' if (wanted or {}).get('architecture', 'amd64') == 'amd64'
+                else f"native_{wanted['architecture']}"
+            )
+            if mode not in {'native_x86_64', 'native_arm64'} or native_binary is None:
+                problems.append(f'engine/requires/execution_mode: this release needs a {mode} worker')
+            elif wanted and mode != expected_mode:
+                problems.append(
+                    f'engine/requires/execution_mode: {mode} cannot run on {profile} ({expected_mode})'
+                )
         if 'native_cuda_series' in requires:
             from .lab_compiled_abi import BLUEZONE_NATIVE_CUDA_SERIES
             if (mode != 'native_x86_64' or profile != 'bluezone-sm89'

@@ -635,14 +635,19 @@ class WaveExecutor:
                 launch['cwd'] = ROOT
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             campaign_id = campaign['campaign_id']
-            with tempfile.TemporaryFile() as log:
+            log_path = directory / 'worker.log'
+            if log_path.is_symlink():
+                raise ValueError('Parked wave files must belong to this wave')
+            env.setdefault('PYTHONUNBUFFERED', '1')
+            log_mode = 'a' if log_path.exists() and directory.exists() else 'w'
+            with log_path.open(log_mode, encoding='utf-8', buffering=1) as log_file:
                 with self._process_lock:
                     if self._closed:
                         raise RuntimeError('Cockpit is shutting down')
                     self._cancelled_campaigns.discard(campaign_id)
                     child = subprocess.Popen(
                         [*command, str(request), str(outcome)], env=env, **self._popen_session_kwargs(),
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **launch,
                     )
                     self._processes[campaign_id] = (child, directory, identity.get('attempt_id'))
                     self._write_worker_pid(
@@ -652,6 +657,41 @@ class WaveExecutor:
                         wave=wave,
                         attempt_id=identity.get('attempt_id'),
                     )
+
+                log_lock = threading.Lock()
+
+                def _stream_worker_log() -> None:
+                    import codecs
+                    pipe = child.stdout
+                    if pipe is None:
+                        return
+                    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                    fd = pipe.fileno()
+                    try:
+                        while True:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            text = decoder.decode(chunk, final=False)
+                            if text:
+                                with log_lock:
+                                    log_file.write(sanitize(text))
+                                    log_file.flush()
+                        tail = decoder.decode(b'', final=True)
+                        if tail:
+                            with log_lock:
+                                log_file.write(sanitize(tail))
+                                log_file.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
+                pump = threading.Thread(target=_stream_worker_log, name=f'wave-log-{wave}', daemon=True)
+                pump.start()
                 timed_out = False
                 try:
                     code = child.wait(timeout=timeout)
@@ -661,6 +701,7 @@ class WaveExecutor:
                     code = child.wait()
                 finally:
                     self._terminate(child)
+                    pump.join(timeout=2.0)
                     self._clear_worker_pid(directory)
                     with self._process_lock:
                         tracked = self._processes.get(campaign_id)
@@ -674,12 +715,9 @@ class WaveExecutor:
                                                    cancelled=timed_out or self._closed or child.returncode < 0)
                         except (OSError, sqlite3.Error, ValueError) as exc:
                             # Preserve the worker's own diagnostic even when storage is unavailable.
-                            log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
-                    log.seek(0, os.SEEK_END)
-                    log.seek(max(0, log.tell() - 65536))
-                    (directory / 'worker.log').write_text(
-                        sanitize(log.read().decode(errors='replace')), encoding='utf-8',
-                    )
+                            with log_lock:
+                                log_file.write(sanitize(f'\nLab queue cleanup failed ({type(exc).__name__})\n'))
+                                log_file.flush()
             if (request.is_symlink() or not os.path.samestat(os.fstat(owner.fileno()), request.stat())
                     or request.read_bytes() != original):
                 raise attempts.WaveAttemptError(attempts.diagnostic('superseded', 'worker'), 'superseded')

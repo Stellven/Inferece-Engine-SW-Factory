@@ -421,6 +421,13 @@ def test_deliver_cdr_manifest_keeps_pure_runtime_variants_and_drops_noop_stock(t
         assert res is not None
         assert res['delivery_count'] == 2  # Dropped no-op, kept both pure-runtime variants!
         assert len(mb.requests()) == 2
+        from jiuwenswarm.factory.lab_source_models import native_source_subject
+        for rid in res['request_ids']:
+            pkg = mb.package(rid)
+            assert native_source_subject(pkg) == 'candidate'
+            assert list(pkg['lab_task']['arms']) == ['candidate']
+            assert list(pkg['subjects']) == ['candidate']
+            assert pkg['contract']['document']['correctness']['reference']['arm'] == 'stock'
         envs_and_args = [
             (mb.package(rid)['lab_task']['arms']['candidate'].get('env'),
              mb.package(rid)['lab_task']['arms']['candidate'].get('args'))
@@ -448,6 +455,18 @@ def test_deliver_cdr_manifest_keeps_pure_runtime_variants_and_drops_noop_stock(t
         assert mb2.requests() == []
     finally:
         store2.close()
+
+    # Implicit stock must never silently substitute a different pinned tree.
+    mismatch = dict(baseline_subject, identity=dict(baseline_subject['identity'], head_tree='f' * 40))
+    store3, mb3, lm3, node3 = _setup_cdr_delivery_env(
+        tmp_path / 'wrong-stock', monkeypatch, contract=contract, manifest=manifest_mixed,
+        constraints={'delivery': {'attempt_budget': 8}}, source_extra={'baseline_subject': mismatch},
+    )
+    try:
+        assert scheduler_direct.try_direct_source_deliver(store3, 't-cdr-deliver', node3, manager=lm3) is None
+        assert mb3.requests() == []
+    finally:
+        store3.close()
 
 
 # ---------------------------------------------------------------------------
@@ -481,13 +500,25 @@ def test_600_multi_arm_idem_key_includes_runtime_flags_without_collision(tmp_pat
         },
     )
     try:
-        # 2 candidate arms with 4 rows on the SAME source tree -> 2 multi-arm chunks differing ONLY in runtime flags!
+        # Contract slots repeat, but a native request must carry exactly one candidate.
         res = scheduler_direct.try_direct_source_deliver(store, 't-cdr-deliver', node, manager=lm)
         assert res is not None
         assert res['delivery_count'] == 4
-        assert len(res['request_ids']) == 2
-        assert len(set(res['request_ids'])) == 2  # Distinct idem_keys -> zero run_id collision!
-        assert len(mb.requests()) == 2
+        assert res['unique_bundles'] == 1
+        assert res['expected_count'] == len(set(res['expected_idem_keys'])) == 4
+        assert len(res['request_ids']) == len(set(res['request_ids'])) == len(mb.requests()) == 4
+        from jiuwenswarm.factory.lab_source_models import native_source_subject
+        packages = [mb.package(rid) for rid in res['request_ids']]
+        assert [native_source_subject(pkg) for pkg in packages] == ['candidate'] * 4
+        assert [list(pkg['lab_task']['arms']) for pkg in packages] == [['candidate-1'], ['candidate-2']] * 2
+        for pkg in packages:
+            assert all(test['arms'] == list(pkg['lab_task']['arms']) for test in pkg['lab_task']['tests'])
+        arms = [next(iter(pkg['lab_task']['arms'].values())) for pkg in packages]
+        assert [arm.get('env') for arm in arms] == [{'GGML_CUDA_GRAPH_OPT': '1'}, None] * 2
+        assert [arm.get('args') for arm in arms] == [
+            None, ['--flash-attn', 'on'], ['--flash-attn', 'on'],
+            ['--flash-attn', 'on', '--ubatch-size', '512'],
+        ]
     finally:
         store.close()
 

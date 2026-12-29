@@ -660,6 +660,24 @@ def _validate_bluezone_runtime_json(raw: bytes) -> None:
     bluezone_screen.launch(normalized)
 
 
+def _native_source_delivery(contract):
+    # Direct source delivery supplies no OCI release. IFBench alone uses
+    # its own sealed plan instead of lab_source_models.native_source_subject.
+    plan = (contract.get('extensions') or {}).get('factory.ifbench')
+    return not (isinstance(plan, dict) and (plan.get('bundle') or plan.get('config')))
+
+
+def _check_native_stock(contract, required, subject, checkout, base):
+    """Do not replace a pinned parent or a different source with implicit stock."""
+    from .lab_build import _git
+    stock = {arm['id'] for arm in contract['arms'] if arm.get('role') == 'baseline'}
+    identity = subject.get('identity') or {}
+    if (not required.issubset(stock) or subject.get('kind') not in {'stock', 'source'}
+            or identity.get('base_commit', base) != base
+            or identity.get('head_tree') != _git(checkout, 'rev-parse', base + '^{tree}')):
+        raise ValueError('Native source delivery requires the pinned baseline to match host stock')
+
+
 def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract, cand_arms, required_baselines,
                           baseline_subject, shared_stock, recipe):
     """Seal and send Lab custody package(s) for a composed CDR matrix wave with compile-once bundle dedup."""
@@ -735,6 +753,7 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
     if not selected_rows:
         return None
 
+    native = _native_source_delivery(loaded_contract)
     bundles_by_key = {}
 
     def _bundle_for(skey):
@@ -750,22 +769,29 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
                 include_base=True,
                 worktree=True,
             )
+            if native and required_baselines and not shared_stock:
+                _check_native_stock(loaded_contract, required_baselines, baseline_subject,
+                                    src['worktree_dir'], src['base_commit'])
         return bundles_by_key[skey]
 
-    chunk_size = len(cand_arms)
-    chunks = [selected_rows[i:i + chunk_size] for i in range(0, len(selected_rows), chunk_size)]
+    # A contract may name several candidate slots. Native Lab executes one
+    # per request with implicit host stock. Keep the original slot ordering,
+    # including across budget-sized waves, and reuse the sealed source.
+    chunk_size = 1 if native else len(cand_arms)
     purpose = node.get('objective') or node.get('title') or 'CDR matrix source delivery'
 
     prepared = []
     seen_idem_keys = set()
     delivered_rows = 0
-    for chunk in chunks:
+    for start in range(0, len(selected_rows), chunk_size):
+        chunk = selected_rows[start:start + chunk_size]
         subjects = {}
         chunk_subj_by_key = {}
         arm_subjects = {}
         arm_runtimes = {}
         canonical_rows = []
-        for arm_id, row in zip(cand_arms, chunk):
+        for offset, row in enumerate(chunk):
+            arm_id = cand_arms[(start + offset) % len(cand_arms)]
             skey = row['source_key']
             bundle = _bundle_for(skey)
             if skey not in chunk_subj_by_key:
@@ -779,7 +805,7 @@ def _deliver_cdr_manifest(host, task_id, node, manifest, *, lm, loaded_contract,
                 arm_runtimes[arm_id] = rt
             canonical_rows.append(_cdr_row_identity(arm_id, subj_name, sources[skey]['tree'], row))
 
-        if required_baselines and not shared_stock:
+        if required_baselines and not shared_stock and not native:
             subjects['baseline'] = baseline_subject
             arm_subjects[next(iter(required_baselines))] = 'baseline'
 
@@ -990,8 +1016,12 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
                     reference_identity.get(key) == candidate_identity[key]
                     for key in ('head_tree', 'artifact_id') if key in candidate_identity)):
                 return None
-            subjects['baseline'] = baseline_subject
-            arm_subjects[next(iter(required_baselines))] = 'baseline'
+            if _native_source_delivery(loaded_contract):
+                _check_native_stock(loaded_contract, required_baselines, baseline_subject,
+                                    receipt['checkout'], receipt['base_commit'])
+            else:
+                subjects['baseline'] = baseline_subject
+                arm_subjects[next(iter(required_baselines))] = 'baseline'
         stage = 'draft_lab_task'
         draft = lm.draft_task(
             task_id,

@@ -5,27 +5,45 @@ change:
   kind: cuda_decode_source
   touches:
     - ggml/src/ggml-cuda/ggml-cuda.cu
-    - ggml/src/ggml-cuda/mmvq.cu
-    - ggml/src/ggml-cuda/mmvf.cu
-    - ggml/src/ggml-cuda/quantize.cu
+    - ggml/src/ggml-cuda/graph.cuh
     - ggml/src/ggml-cuda/norm.cu
-    - ggml/src/ggml-cuda/granite-moe-fuse.cu
+    - ggml/src/ggml-cuda/norm.cuh
+    - ggml/src/ggml-cuda/quantize.cu
+    - ggml/src/ggml-cuda/quantize.cuh
+    - ggml/src/ggml-cuda/unary.cu
+    - ggml/src/ggml-cuda/unary.cuh
+    - ggml/src/ggml-cuda/binbcast.cu
+    - ggml/src/ggml-cuda/binbcast.cuh
+    - ggml/src/ggml-cuda/rope.cu
+    - ggml/src/ggml-cuda/rope.cuh
+    - ggml/src/ggml-cuda/mmvf.cu
+    - ggml/src/ggml-cuda/mmvf.cuh
+    - ggml/src/ggml-cuda/mmid.cu
+    - ggml/src/ggml-cuda/mmid.cuh
+    - ggml/src/ggml-cuda/topk-moe.cu
+    - ggml/src/ggml-cuda/topk-moe.cuh
+    - ggml/src/ggml-cuda/moe-weighted-reduction.cu
+    - ggml/src/ggml-cuda/moe-weighted-reduction.cuh
     - src/llama-context.cpp
-    - common/speculative.cpp
-    - tools/server/server-context.cpp
-    - factory-bluezone-runtime.json
+    - src/llama-context.h
+    - src/llama-graph.cpp
+    - src/llama-graph.h
 configuration:
   env:
-    LLAMA_BLUEZONE_CUDA_DECODE: '1'
-  source: Author one independent CUDA decode hypothesis in the task-owned checkout using the pinned parent and measured profile.
+    LLAMA_CUDA_DECODE_OPT: '1'
+  source: >-
+    Optimize the CUDA decode execution path, lightweight operator fusion, CUDA graph
+    capture eligibility, and decode buffer reuse on DGX Spark (spark-gb10: single-GPU
+    NVIDIA GB10 SM121, 121 GiB unified memory, 273 GB/s bandwidth) in the owned llama.cpp
+    (9048bad8d) checkout using METHOD.md and SOURCE-MAP.md. No artificial line-count limit.
 engagement_checks:
-  - 'INFO after first eligible activation of the candidate path: bluezone_cuda_decode: active'
+  - 'INFO after first eligible activation of the candidate path: cuda_decode_optimizer: active'
 correctness_obligations:
-  - Preserve the stock Q4_K_M checkpoint, f16 key and value caches, greedy sampling and all rejected-token rollback semantics.
-  - Preserve the incumbent dispatch for unsupported shapes, normal prefill, and when the gate is disabled.
-  - Require matched Tier-2 greedy outputs on both devices before declaring correctness or performance.
+  - Preserve stock decode behavior, prefill behavior, and unsupported shapes when LLAMA_CUDA_DECODE_OPT is disabled.
+  - Never modify test, benchmark, scoring, or quality-gate files; keep edits strictly inside the verified llama.cpp decode source whitelist.
+  - Must compile cleanly for SM121 and pass held-out lab_quality non-inferiority verification (368+ paired GSM8K accuracy cases with 95% Newcombe CI and perplexity ratio gate) on single-GPU DGX Spark.
 rollback:
-  source: Set LLAMA_BLUEZONE_CUDA_DECODE=0 or remove the proposed source delta.
+  source: Set LLAMA_CUDA_DECODE_OPT=0 or revert the candidate source delta in the owned checkout.
 acceptance:
   type: performance
 modifies_region: [C_cuda_decode]

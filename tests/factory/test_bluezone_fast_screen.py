@@ -42,7 +42,7 @@ def test_one_stream_includes_ids_content_and_native_timings(monkeypatch):
     events[-1]['timings'].update(draft_n=7, draft_n_accepted=3)
     requests = _stream(monkeypatch, events)
     monkeypatch.setattr(lab, '_fetch', lambda *a, **k: pytest.fail('duplicate completion'))
-    row = lab._completion('http://localhost', lab.WORKLOADS[0], single=True)
+    row = lab._completion('http://localhost', lab.WORKLOADS[0])
     assert len(requests) == 1 and requests[0]['stream'] and requests[0]['return_tokens']
     assert not requests[0]['cache_prompt']
     assert lab._signature(row) == ([1, 4], 'XY', 'limit')
@@ -55,17 +55,12 @@ def test_one_stream_includes_ids_content_and_native_timings(monkeypatch):
         screen.draft_counts(dict(draft_n=2, draft_n_accepted=3))
 
 
-def test_only_the_screen_warmup_uses_32_tokens(monkeypatch):
-    calls = []
-
-    def respond(endpoint, payload, timeout):
-        calls.append(payload['n_predict'])
-        return dict(content='ok', tokens=[3], stop=True, stop_type='eos', timings={'predicted_per_second': 1})
-
-    monkeypatch.setattr(lab, '_fetch', respond)
-    for single in (True, False):
-        lab._completion('http://localhost', lab.WORKLOADS[0], warmup=True, single=single)
-    assert calls == [32, 16]
+def test_explicit_experiment_warmup_uses_an_unrelated_prompt(monkeypatch):
+    requests = _stream(monkeypatch, _events())
+    lab._completion('http://localhost', lab.WORKLOADS[0], warmup=True)
+    warm, = requests
+    assert warm['n_predict'] == 16
+    assert warm['prompt'] not in {workload['prompt'] for workload in lab.WORKLOADS}
 
 
 @pytest.mark.parametrize('change', ['truncated', 'missing_stop', 'negative', 'missing_id', 'wrong_count'])
@@ -84,23 +79,23 @@ def test_malformed_stream_never_earns_a_retry_as_a_valid_sample(monkeypatch, cha
     _stream(monkeypatch, events)
     monkeypatch.setattr(lab, '_fetch', lambda *a, **k: pytest.fail('masked invalid evidence'))
     with pytest.raises(ValueError):
-        lab._completion('http://localhost', lab.WORKLOADS[0], single=True)
+        lab._completion('http://localhost', lab.WORKLOADS[0])
 
 
-def test_incomplete_timing_uses_checked_legacy_pair(monkeypatch):
+@pytest.mark.parametrize('missing', ['timings', 'predicted_per_second', 'tokens_predicted'])
+def test_incomplete_timing_fails_without_a_second_request(monkeypatch, missing):
     events = _events()
-    del events[-1]['timings']
+    final = events[-1]
+    del (final['timings'] if missing == 'predicted_per_second' else final)[missing]
     requests = _stream(monkeypatch, events)
-    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
-        content='XY', tokens=[1, 4], stop=True, stop_type='limit', timings={'predicted_per_second': 9}))
-    result = lab._completion('http://localhost', lab.WORKLOADS[0], single=True)
-    assert result['sampling'] == 'legacy_fallback' and len(requests) == 2
-    assert result['tokens'] == [1, 4]
+    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: pytest.fail('non-stream retry'))
+    with pytest.raises(ValueError, match='timing'):
+        lab._completion('http://localhost', lab.WORKLOADS[0])
+    assert len(requests) == 1
 
 
-@pytest.mark.parametrize('path', ['screen', 'paired', 'fallback'])
 @pytest.mark.parametrize('widths', [(1,) * 32, (4,) * 8, (3, 7, 2, 20)])
-def test_token_rate_uses_verified_tokens_after_first_arrival(monkeypatch, path, widths):
+def test_token_rate_uses_verified_tokens_after_first_arrival(monkeypatch, widths):
     ids = list(range(32))
     events, ticks, count = [], [0.0], 0
     for width in widths:
@@ -109,14 +104,12 @@ def test_token_rate_uses_verified_tokens_after_first_arrival(monkeypatch, path, 
         ticks.append(count / 100)
     ticks.append(ticks[-1])
     events.append(dict(stop=True, stop_type='limit', tokens_predicted=32,
-                       timings={} if path == 'fallback' else dict(predicted_n=32, predicted_per_second=150)))
+                       timings=dict(predicted_n=32, predicted_per_second=150)))
     requests = _stream(monkeypatch, events)
-    clock = iter(ticks * 2)
+    clock = iter(ticks)
     monkeypatch.setattr(screen, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
-    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
-        content='x' * 32, tokens=ids, stop=True, stop_type='limit', timings={'predicted_per_second': 150}))
-    row = lab._completion('http://localhost', lab.WORKLOADS[0], single=path != 'paired', record_drafts=True)
-    assert len(requests) == (2 if path == 'fallback' else 1)
+    row = lab._completion('http://localhost', lab.WORKLOADS[0])
+    assert len(requests) == 1
     assert row['decode_tok_s'] == pytest.approx(100)
     assert row['server_decode_tok_s'] == 150
     assert row['stream_events'] == len(widths) and row['first_event_tokens'] == widths[0]
@@ -124,35 +117,32 @@ def test_token_rate_uses_verified_tokens_after_first_arrival(monkeypatch, path, 
     assert row['ttft_ms'] == pytest.approx(10 * widths[0])
 
 
-@pytest.mark.parametrize('single', [False, True])
-def test_one_chunk_or_zero_elapsed_has_no_timing_verdict(monkeypatch, single):
-    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
-        content='XY', tokens=[1, 4], stop=True, stop_type='limit', timings={'predicted_per_second': 9}))
+def test_one_chunk_or_zero_elapsed_has_no_timing_verdict(monkeypatch):
     monkeypatch.setattr(screen, 'time', SimpleNamespace(monotonic=lambda: 1.0))
     for events in (_events(), [dict(content='XY', tokens=[1, 4]), _events()[-1]]):
-        _stream(monkeypatch, events)
+        requests = _stream(monkeypatch, events)
         with pytest.raises(ValueError, match='arrivals'):
-            lab._completion('http://localhost', lab.WORKLOADS[0], single=single)
+            lab._completion('http://localhost', lab.WORKLOADS[0])
+        assert len(requests) == 1
 
 
-def test_paired_stream_must_match_token_ids_even_when_text_matches(monkeypatch):
-    _stream(monkeypatch, _events())
-    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
-        content='XY', tokens=[1, 9], stop=True, stop_type='limit', timings={'predicted_per_second': 9}))
-    with pytest.raises(ValueError, match='differs'):
-        lab._completion('http://localhost', lab.WORKLOADS[0])
+@pytest.mark.parametrize('change', [dict(tokens=[1, 9]), dict(text='XZ'), dict(stop_type='eos')])
+def test_both_repeats_must_match_the_stock_signature(change):
+    first = dict(tokens=[1, 4], text='XY', stop_type='limit')
+    assert not lab._parity({'a': [first, dict(first, **change)]}, {'a': [first]})
 
 
-def test_shared_stock_has_three_independently_measured_references():
-    calls = []
-
-    def stage(tier, single):
-        calls.append((tier, single))
-        return {'marker': tier}
-
-    refs = screen.stock_references(stage)
-    assert calls == [('screen', True), (1, False), (2, False)]
-    assert [refs[str(k)]['samples']['marker'] for k in ('screen', 1, 2)] == ['screen', 1, 2]
+def test_stock_and_finalists_interleave_cold_rounds_on_each_gpu(lab_run):
+    run, contenders, calls = lab_run
+    results = run(contenders[:2], False)
+    for device in ('left', 'right'):
+        order = [(i, tier) for i, gpu, tier, *_ in calls if gpu == device]
+        assert order == [(0, 1), (1, 1), (2, 1)] + [(0, 2), (1, 2), (2, 2)] * 2
+    for row in results:
+        for sample in row['gpu_results']['tier2']:
+            assert len(sample['workload_stats']) == 4
+            assert all(stats == dict(repeats_ok=2, mean=sample['decode_tok_s'], stdev=0)
+                       for stats in sample['workload_stats'].values())
 
 
 @pytest.mark.parametrize('arm', [
@@ -247,7 +237,7 @@ def test_only_unique_effective_launches_can_take_finalist_slots(lab_run):
                             stage1_ok=None, parity=None, gpu_results={})]
     assert rows[1]['arm'] == 'arm1'
     run(unique)
-    assert {call[0] for call in calls if call[2] == 2} == {1, 3, 4, 5}
+    assert {call[0] for call in calls if call[2] == 2} == {0, 1, 3, 4, 5}
     assert not any(call[0] == 2 for call in calls)
     assert screen.delivery_key(rows[0]) != screen.delivery_key(dict(rows[1], gate_policy='quality_non_inferiority'))
     assert screen.delivery_key(rows[0]) != screen.delivery_key(dict(rows[1], source=dict(source, head_tree='3' * 40)))
@@ -300,7 +290,7 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
 
 
 def stage_samples(tier, speed, *, token=0, short_window=False):
-    """Fixture observations with the same workload IDs and repeat counts as the native runner."""
+    """One native round on one GPU."""
     short = tier == screen.SCREEN
     data = {}
     for w in screen.probes(lab.WORKLOADS) if short else lab.WORKLOADS:
@@ -308,10 +298,21 @@ def stage_samples(tier, speed, *, token=0, short_window=False):
             continue
         count = 16 if short and short_window else w['n_predict']
         sample = dict(tokens=[token] * count, text='identical', stop_type='limit', decode_tok_s=speed,
-                      server_decode_tok_s=speed, client_decode_tok_s=speed,
+                      server_decode_tok_s=speed, client_decode_tok_s=speed, sampling='single_stream',
+                      first_event_tokens=1, stream_events=count, decode_seconds=(count - 1) / speed,
                       itl_p95_ms=1, ttft_ms=2)
-        data[w['id']] = [sample] * (1 if short else tier)
+        data[w['id']] = [sample]
     return data
+
+
+def resident_visits(card, candidate, tier):
+    visits = []
+    for workload in lab._workloads(tier):
+        card.visit += 1
+        visits.append(dict(workload_id=workload['id'], session=1, loads=1, contexts=card.visit,
+                           resets=card.visit, load_ms=100 if card.visit == 1 else 0,
+                           driver_sha256=candidate['resident']['driver_sha256']))
+    return visits
 
 
 @pytest.fixture
@@ -340,17 +341,10 @@ def lab_run(tmp_path, monkeypatch):
             inputs['server_log'].write_text(f'candidate {i} active on {gpu}\n')
         if i == 30 and gpu == 'left':
             raise RuntimeError('missing GPU')
-        if tier in (screen.REFERENCES, screen.FORMAL_REFERENCES):
-            assert i == 0 and not single and not runtime
-            return screen.stock_references(lambda t, s: sample_stage(i, gpu, t),
-                                           include_screen=tier == screen.REFERENCES), 10
         if resident:
-            _, candidate = resident
+            card, candidate = resident
             assert candidate['id'] == f'id{i}'
-            visit = sum(1 for c in calls if c[:2] == (i, gpu))
-            return sample_stage(i, gpu, tier), 10, dict(
-                session=i, driver_sha256=candidate['resident']['driver_sha256'], loads=1,
-                contexts=visit, resets=visit, load_ms=100 if visit == 1 else 0)
+            return sample_stage(i, gpu, tier), 10, resident_visits(card, candidate, tier)
         return sample_stage(i, gpu, tier), 10
 
     def sample_stage(i, gpu, tier):
@@ -458,8 +452,8 @@ def test_32_combos_separate_screens_from_formal_results(tmp_path, lab_run):
     results = run(contenders)
     rows = {r['id']: r for r in results}
     assert len(rows) == 33
-    assert len([c for c in calls if c[2] == 'screen' and c[3]]) == 64
-    assert [c[2] for c in calls if not c[0]] == [screen.REFERENCES] * 2
+    assert len([c for c in calls if c[0] and c[2] == 'screen' and c[3]]) == 64
+    assert [c[2] for c in calls if not c[0]] == [screen.SCREEN] * 2 + [1] * 2 + [2] * 4
     assert not any(c[3] for c in calls if c[2] in (1, 2))
     assert all(c[4] == contenders[c[0] - 1]['runtime'] for c in calls if c[0])
     assert rows['id32']['status'] == 'quality_pending' and rows['id32']['parity'] is None
@@ -503,6 +497,33 @@ def test_32_combos_separate_screens_from_formal_results(tmp_path, lab_run):
     matrix = {row['combo_id']: row for row in report['matrix']}
     assert matrix['id1']['status'] == 'screened_out' and matrix['id1']['parity'] is None
     assert matrix['id21']['actual_tok_s'] == 379
+
+
+@pytest.mark.parametrize('substantive,runtime', [
+    (False, {'launch': {'-fa': 'on'}}),
+    (None, {'activation_markers': ['just a marker']}),
+])
+def test_inactive_sources_cannot_fill_the_shortlist(tmp_path, lab_run, substantive, runtime):
+    from jiuwenswarm.factory import bluezone_wave_dispatch as dispatch
+
+    run, contenders, calls = lab_run
+    # All eight higher IDs would outscore id1 in the short probe. id1 changes only runtime.
+    good = dict(contenders[0], substantive_patch_ok=None)
+    inactive = [dict(c, substantive_patch_ok=substantive, runtime=runtime)
+                for c in contenders[1:screen.SHORTLIST + 1]]
+    rows = {row['id']: row for row in run([*inactive, good])}
+    summary = executor.read_object(tmp_path / 'lab/screening.json')
+    assert summary['selected'] == [good['id']]
+    assert rows[good['id']]['status'] == 'certified'
+    assert {c[0] for c in calls} == {0, 1}
+    for candidate in inactive:
+        row = rows[candidate['id']]
+        assert row['status'] == 'inactive' and row['substantive_patch_ok'] is False
+        assert row['screen_ok'] is row['stage1_ok'] is row['parity'] is None
+        assert row['gpu_results'] == {}
+    stock = next(row for row in rows.values() if row.get('role') == 'baseline')
+    rows.pop(stock['id'])
+    dispatch._check_screening(summary, rows, stock)
 
 
 def test_all_screened_out_cannot_create_a_winner(lab_run):
@@ -602,6 +623,7 @@ def test_diagnostic_wave_charges_formal_failure_once(tmp_path, lab_run, monkeypa
     left, right = stages[f'tier{failed_tier}']
     assert ('error' in left) == (failure != 'mismatch')
     assert left['parity'] is False and right['parity'] is True
+    assert result['status'] == ('parity_failed' if failure == 'mismatch' else 'validation_failed')
     # Distinct per-device costs catch both dropped stages and double charges.
     seconds = {'screen': (5, 7), 'tier1': (13, 17), 'tier2': (23, 37)}
     for stage, samples in stages.items():
@@ -620,19 +642,19 @@ def test_diagnostic_wave_charges_formal_failure_once(tmp_path, lab_run, monkeypa
     assert 'device_pairs' not in receipt
 
 
-def test_disagreeing_stock_controls_abort_before_any_candidate(lab_run, monkeypatch):
-    run, contenders, calls = lab_run
-    controls = screen.stock_references
+def test_disagreeing_stock_controls_abort_before_ranking(lab_run, monkeypatch):
+    run, contenders, _ = lab_run
+    measure = lab._measure_on_gpu
 
-    def damaged(measure, **kwargs):
-        values = controls(measure, **kwargs)
-        values['1']['samples']['code_gen'][0]['tokens'][0] = 123
-        return values
+    def damaged(exe, inputs, gpu, device, tier, *args, **kwargs):
+        result = measure(exe, inputs, gpu, device, tier, *args, **kwargs)
+        if exe == inputs['stock'] and tier == 2:
+            result[0]['code_gen'][0]['tokens'][0] = 123
+        return result
 
-    monkeypatch.setattr(screen, 'stock_references', damaged)
+    monkeypatch.setattr(lab, '_measure_on_gpu', damaged)
     with pytest.raises(RuntimeError, match='differ across stages'):
         run(contenders)
-    assert all(not call[0] for call in calls)
 
 
 def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monkeypatch):
@@ -705,7 +727,7 @@ import json, sys
 for visit, line in enumerate(sys.stdin, 1):
     print('visit', visit, file=sys.stderr, flush=True)
     receipt = dict(loads=1, contexts=visit, resets=visit, load_ms=1 if visit == 1 else 0)
-    print(json.dumps(dict(samples={}, receipt=receipt)), flush=True)
+    print(json.dumps(dict(samples={json.loads(line)['workload_id']: [{}]}, receipt=receipt)), flush=True)
 """
     monkeypatch.setattr(resident, 'verify_libraries', lambda *args: None)
     monkeypatch.setattr(resident, 'lab_command', lambda *args, **kwargs: [sys.executable, '-c', worker])
@@ -714,8 +736,11 @@ for visit, line in enumerate(sys.stdin, 1):
             log = tmp_path / f'tier{tier}.log'
             inputs = dict(model=tmp_path / 'model', cuda=tmp_path, server_log=log)
             pool.cards['left'].measure(candidate, inputs, 'left', '0', tier)
-            assert log.read_text() == f'visit {tier}\n'
-        existing = tmp_path / 'tier1.log'
+            visits = (1, 2) if tier == 1 else (3, 4, 5, 6)
+            assert log.read_text() == ''.join(f'visit {n}\n' for n in visits)
+        with pytest.raises(FileExistsError):
+            pool.cards['left'].measure(candidate, inputs, 'left', '0', 1)
+        existing = tmp_path / 'failed.log'
         monkeypatch.setattr(resident, '_read', lambda *args: (_ for _ in ()).throw(RuntimeError('read failed')))
         with pytest.raises(RuntimeError, match='read failed'):
             pool.cards['left'].measure(candidate, dict(model=tmp_path / 'model', cuda=tmp_path, server_log=existing),
@@ -748,26 +773,31 @@ def test_resident_rejects_invalid_context_or_reload(damage):
         resident.validate_visit({**receipt, **damage}, 2)
 
 
-def test_resident_winner_needs_six_separate_visits_and_the_admitted_launcher(lab_run):
+@pytest.mark.parametrize('damage', ['missing', 'launcher', 'reuse', 'order', 'speculation'])
+def test_resident_winner_needs_a_verified_context_for_every_prompt(lab_run, damage):
     run, contenders, _ = lab_run
-    row = run(contenders[:1])[0]
-    driver = 'b' * 64
-    delivery = dict(combo_id=row['id'], resident=dict(driver_sha256=driver))
+    candidate = dict(contenders[0], resident=dict(driver_sha256='b' * 64), runtime_libraries={})
+    row = run([candidate], reuse=True)[0]
+    delivery = dict(combo_id=row['id'], resident=candidate['resident'])
     handoff = dict(fast_screen=True, resident=True, gpu_ids=['left', 'right'], vram_limit_mib=100,
                    deliveries=[delivery])
 
     def ranked():
         return executor._ranked(handoff, dict(results=[row]), allow_empty=True)
 
-    assert not ranked()
-    for i, tier in enumerate(('screen', 'tier1', 'tier2'), 1):
-        for sample in row['gpu_results'][tier]:
-            sample['resident'] = dict(session=1, driver_sha256=driver, loads=1, contexts=i, resets=i,
-                                      load_ms=600 if i == 1 else 0)
     assert ranked() == [row]
-    sample['resident']['driver_sha256'] = 'f' * 64
-    assert not ranked()
-    sample['resident'].update(driver_sha256=driver, contexts=2, resets=2)
+    visits = row['gpu_results']['tier2'][1]['resident_visits']
+    assert len(visits) == 8
+    if damage == 'missing':
+        visits.pop(1)
+    elif damage == 'launcher':
+        visits[1]['driver_sha256'] = 'f' * 64
+    elif damage == 'reuse':
+        visits[4] = visits[0]
+    elif damage == 'order':
+        visits[1], visits[2] = visits[2], visits[1]
+    else:
+        delivery['runtime'] = dict(speculation=dict(mode='ngram-mod', lookup=4, batch=8))
     assert not ranked()
 
 
@@ -779,9 +809,9 @@ def test_resident_full_tier1_is_independent_from_screening(lab_run, screened, tm
     results = run(candidates, screened, reuse=True)
     rows = {r['id']: r for r in results}
     assert (tmp_path / 'lab/screening.json').exists() == screened
-    assert [c[2] for c in calls if not c[0]] == [screen.REFERENCES if screened else screen.FORMAL_REFERENCES] * 2
-    assert sum(c[2] == 1 for c in calls) == (16 if screened else 24)
-    assert sum(c[2] == 2 for c in calls) == 8
+    assert [c[2] for c in calls if not c[0]] == ([screen.SCREEN] * 2 if screened else []) + [1] * 2 + [2] * 4
+    assert sum(c[2] == 1 for c in calls if c[0]) == (16 if screened else 24)
+    assert sum(c[2] == 2 for c in calls if c[0]) == 16
     assert rows['id32']['status'] == 'quality_pending'
     assert rows['id12']['status'] == 'tier1_only' and rows['id12']['parity'] is None
     for name in ('id12', 'id32'):
@@ -826,11 +856,166 @@ def test_filename_alone_cannot_pin_a_lab_quant(tmp_path):
         lab.staged_quant(model)
 
 
+@pytest.mark.parametrize('screened,reuse', [(False, False), (True, False), (False, True), (True, True)])
+def test_formal_activation_rejects_inactive_and_logging_only_siblings(lab_run, screened, reuse):
+    run, contenders, _ = lab_run
+    arms = [dict(c, substantive_patch_ok=True, resident=dict(driver_sha256='b' * 64),
+                 runtime_libraries={}) for c in contenders[:4]]
+    for arm, marker in zip(arms, ['missing', 'candidate 2 active', 'candidate', 'candidate 4 active']):
+        arm['runtime']['activation_markers'] = [marker]
+    arms[3]['substantive_patch_ok'] = False
+    rows = run(arms, screened, reuse=reuse)
+    candidates = {r['id']: r for r in rows if r.get('role') != 'baseline'}
+    assert candidates['id1']['activation_markers_ok'] is False
+    assert candidates['id3']['activation_markers_ok'] is False  # Also found on stock.
+    assert candidates['id4']['substantive_patch_ok'] is False
+    for name in ('id1', 'id3', 'id4'):
+        row = candidates[name]
+        assert row['status'] == 'inactive' and 'tier2' not in row['gpu_results']
+        if name == 'id4' and screened:
+            assert row['stage1_ok'] is None and row['gpu_results'] == {}
+        else:
+            assert row['stage1_ok'] is True and all(item['parity'] for item in row['gpu_results']['tier1'])
+    good = candidates['id2']
+    assert good['activation_markers_ok'] is True and good['parity'] is True
+    assert good['activation_markers'] == ['candidate 2 active']
+    assert 'tier2' in good['gpu_results']
+    handoff = dict(deliveries=[dict(combo_id=c['id'], runtime=c['runtime']) for c in arms],
+                   gpu_ids=['left', 'right'], vram_limit_mib=100, fast_screen=screened)
+    assert executor._ranked(handoff, dict(results=rows)) == [good]
+    for field in ('activation_markers_ok', 'substantive_patch_ok'):
+        assert not executor._ranked(handoff, dict(results=[dict(good, **{field: False})]), allow_empty=True)
+    damaged = deepcopy(good)
+    del damaged['gpu_results']['tier2'][1]['activation_markers']
+    assert not executor._ranked(handoff, dict(results=[damaged]), allow_empty=True)
+    for markers in ([], ['wrong'], [None], [{}]):
+        changed = dict(good, activation_markers=markers)
+        assert not executor._ranked(handoff, dict(results=[changed]), allow_empty=True)
+
+
+@pytest.mark.parametrize('damage', ['no_stock_log', 'empty_stock_log', 'no_candidate_log', 'tier2_miss',
+                                    'stock_hit', 'only_screen', 'disabled'])
+def test_missing_or_contaminated_per_tier_evidence_never_wins(lab_run, monkeypatch, damage):
+    run, contenders, _ = lab_run
+    candidate = contenders[0]
+    candidate['runtime']['activation_markers'] = ['candidate 1 active', 'flag enabled']
+    original = lab._measure_on_gpu
+
+    def measure(exe, inputs, gpu, device, tier, *args, **kwargs):
+        result = original(exe, inputs, gpu, device, tier, *args, **kwargs)
+        log = inputs['server_log']
+        if exe == candidate['binary']:
+            if gpu == 'left' and damage == 'no_candidate_log':
+                log.unlink()
+            elif damage == 'disabled':
+                log.write_text('candidate 1 active = False\nflag enabled\n')
+            elif not (gpu == 'right' and (damage == 'tier2_miss' and '-round2' in log.name
+                                          or damage == 'only_screen' and tier != screen.SCREEN)):
+                log.write_text(log.read_text() + 'flag enabled\n')
+        elif gpu == 'left':
+            if damage == 'no_stock_log':
+                log.unlink()
+            elif damage == 'empty_stock_log':
+                log.write_text('')
+            elif damage == 'stock_hit':
+                log.write_text('flag enabled\n')
+        return result
+
+    monkeypatch.setattr(lab, '_measure_on_gpu', measure)
+    rows = run([candidate])
+    result = next(r for r in rows if r['id'] == candidate['id'])
+    assert result['status'] == 'inactive' and result['activation_markers_ok'] is False
+    assert ('tier2' in result['gpu_results']) == (damage == 'tier2_miss')
+    assert not executor._ranked(dict(deliveries=[dict(combo_id='id1')]), dict(results=rows), allow_empty=True)
+
+
+def test_inactive_tier2_cannot_win_in_cockpit_or_cdr_even_when_faster(lab_run, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import cdr_pipeline
+    from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
+
+    run, contenders, _ = lab_run
+    original = lab._measure_on_gpu
+    contenders[0]['runtime']['activation_markers'] = ['candidate 1 active']
+
+    def measure(exe, inputs, gpu, device, tier, *args, **kwargs):
+        result = original(exe, inputs, gpu, device, tier, *args, **kwargs)
+        if exe == contenders[0]['binary'] and tier == 2 and gpu == 'right':
+            inputs['server_log'].write_text('inactive')
+        return result
+
+    monkeypatch.setattr(lab, '_measure_on_gpu', measure)
+    rows = run(contenders[:2], False)
+    failed = next(row for row in rows if row['id'] == 'id1')
+    assert failed['parity'] is True and failed['status'] == 'inactive' and 'decode_tok_s' not in failed
+    matrix = [dict(combo_id=c['id'], predicted_tok_s=390) for c in contenders[:2]]
+    report = cdr_pipeline.attach_lab_effectiveness(dict(matrix=matrix), rows)
+    assert report['matrix'][0]['actual_tok_s'] > report['matrix'][1]['actual_tok_s']
+    assert report['effectiveness']['winner_combo_id'] == 'id2'
+    executor.write_json(tmp_path / 'wave-handoff.json', dict(
+        deliveries=[dict(combo_id=c['id'], runtime=c['runtime']) for c in contenders[:2]],
+        target_profile='bluezone-sm89', campaign_id=tmp_path.name, model='Granite'))
+    executor.write_json(tmp_path / 'leaderboard.json', dict(results=rows))
+    adapter = FactoryLoopAdapter(extra_store_dirs=[tmp_path])
+    wave, = adapter._scan_cdr_waves()['waves']
+    candidate = next(row for row in wave['candidates'] if row['id'] == 'id1')
+    assert candidate['screen_status'] == 'inactive' and not candidate['eligible']
+    assert not candidate['is_pareto']
+
+
+def test_fresh_replay_checks_the_actual_candidate_and_stock_logs(lab_run, tmp_path, monkeypatch):
+    from jiuwenswarm.factory import fresh_bluezone_evidence as evidence
+    from jiuwenswarm.factory.release_gate.contract import MODEL
+
+    _, contenders, _ = lab_run
+    inputs = dict(model=tmp_path / 'misleading-Q2_K.gguf', stock=tmp_path / 'llama-server', cuda=tmp_path)
+    pins = {key: lab_build.sha256_file(inputs[key]) for key in ('stock', 'model')}
+    monkeypatch.setitem(MODEL, 'sha256', pins['model'])
+    fresh = dict(stock=dict(executable_sha256=pins['stock'], runtime_libraries={}), cuda_runtime_libraries={})
+    gpus = {'left': '0', 'right': '1'}
+    original = lab._measure_on_gpu
+
+    def measure(exe, *args):
+        return (*original(exe, *args), {'@executable': lab_build.sha256_file(exe)})
+
+    monkeypatch.setattr(lab, '_measure_on_gpu', measure)
+    arms = contenders[:2]
+    for c in arms:
+        c.update(runtime_libraries={}, runtime={'activation_markers': ['candidate 1 active']},
+                 substantive_patch_ok=True)
+    good, inactive, stock = lab.benchmark(tmp_path, inputs, gpus, arms, 100, fresh=fresh)
+    assert inactive['status'] == 'inactive' and 'tier2' not in inactive['gpu_results']
+    assert good['activation_markers_ok'] is True
+    binding = dict(cell=None, delivery=None, runtime={}, runtime_libraries={}, executable_sha256=pins['stock'])
+    control = evidence._measurement(tmp_path, stock, binding, pins, gpus.keys(), 100)
+
+    def replay(row, arm):
+        meta = dict(binding, runtime=arm['runtime'], executable_sha256=arm['executable_sha256'])
+        return evidence._measurement(tmp_path, row, meta, pins, gpus.keys(), 100, control, build=arm)
+
+    assert set(replay(inactive, arms[1])) == {1}
+    assert set(replay(good, arms[0])) == {1, 2}
+    with pytest.raises(ValueError, match='activation'):
+        replay(dict(good, activation_markers_ok=False), arms[0])
+    receipt = tmp_path / 'lab/id1-tier2.json'
+    original_data = executor.read_object(receipt)
+    for change in [dict(sampling='legacy_fallback'), dict(decode_seconds=0.01), dict(first_event_tokens=0)]:
+        damaged = deepcopy(original_data)
+        damaged['samples']['left']['code_gen'][1].update(change)
+        executor.write_json(receipt, damaged)
+        with pytest.raises(ValueError, match='single stream'):
+            replay(good, arms[0])
+    executor.write_json(receipt, original_data)
+    (tmp_path / 'lab/stock-q4-k-m-tier2-right-round2.log').write_text('candidate 1 active\n')
+    with pytest.raises(ValueError, match='samples'):
+        replay(good, arms[0])
+
+
 def test_marker_hits_are_scoped_to_the_candidate_and_gpu(lab_run, tmp_path):
     run, contenders, _ = lab_run
     for row in contenders[:2]:
         row['runtime']['activation_markers'] = ['candidate 1 active', 'on left']
-    run(contenders[:2], False)
+    results = run(contenders[:2], False)
+    assert all(row['status'] == 'inactive' for row in results)
     for i in (1, 2):
         receipt = json.loads((tmp_path / f'lab/id{i}-tier1.json').read_text())
         assert set(receipt['server_logs']) == {'left', 'right'}
@@ -898,12 +1083,15 @@ def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp
 
     def start(args, **kwargs):
         starts.append(args[-1])
-        return SimpleNamespace(stdin=BytesIO(), stdout=BytesIO())
+        stdin = BytesIO()
+        return SimpleNamespace(stdin=stdin, stdout=stdin)
 
     def read(stdout, *args):
-        stdout.write(b'x')
-        visit = stdout.tell()
-        return dict(samples={}, receipt=dict(contexts=visit, resets=visit, loads=1, load_ms=7 if visit == 1 else 0))
+        requests = stdout.getvalue().splitlines()
+        visit = len(requests)
+        name = json.loads(requests[-1])['workload_id']
+        return dict(samples={name: [{}]}, receipt=dict(contexts=visit, resets=visit, loads=1,
+                                                      load_ms=7 if visit == 1 else 0))
 
     monkeypatch.setattr(resident, 'lab_command', lambda module, args, **kwargs: args)
     monkeypatch.setattr(resident, 'start_group', start)
@@ -914,17 +1102,29 @@ def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp
     monkeypatch.setattr(resident, '_close', lambda p: stops.append(p) if p else None)
     devices = {'left': '0', 'right': '1'}
     with cdr_fast_build.paired_gpu_sweep(devices, resident=True) as (dispatch, group):
-        for tier, lookup, batch, session, visit in [(1, 4, 8, 1, 1), (1, 6, 8, 1, 2),
-                                                    (2, 4, 8, 1, 3), (2, 4, 4, 2, 1)]:
-            candidate = dict(arm, runtime=dict(speculation=dict(mode='ngram-mod', lookup=lookup, batch=batch)))
+        for tier, lookup, batch, session, visit in [(1, 4, 8, 1, 2), (1, 6, 8, 1, 4),
+                                                    (2, 4, 8, 1, 8), (2, 4, 4, 2, 4)]:
+            candidate = dict(arm, runtime=dict(launch={'--batch-size': str(lookup)},
+                                               switches={'LLAMA_MAMBA_BLOCK_FUSE': batch == 8}))
             jobs = dispatch(lambda gpu: group.cards[gpu].measure(
                 candidate, dict(model='model', cuda='cuda'), gpu, devices[gpu], tier))
             for job in jobs.values():
-                _, trace = job.result()
+                _, visits = job.result()
+                trace = visits[-1]
                 assert (trace['session'], trace['contexts'], trace['resets']) == (session, visit, visit)
-    assert sorted(starts) == ['left', 'left', 'right', 'right']
+        # Identical speculation settings still require a new process for every cold prompt.
+        candidate = dict(arm, runtime=dict(speculation=dict(mode='ngram-mod', lookup=4, batch=8)))
+        for repeat in range(2):
+            jobs = dispatch(lambda gpu: group.cards[gpu].measure(
+                candidate, dict(model='model', cuda='cuda'), gpu, devices[gpu], 2))
+            for job in jobs.values():
+                _, trace = job.result()
+                start_session = 3 + repeat * 4
+                assert [(v['session'], v['contexts']) for v in trace] == [
+                    (start_session + index, 1) for index in range(4)]
+    assert sorted(starts) == ['left'] * 10 + ['right'] * 10
     assert sorted(releases) == [(gpu, (set(), 0)) for gpu in sorted(starts)]
-    assert len({id(p) for p in stops}) == 4
+    assert len({id(p) for p in stops}) == 20
 
 
 @pytest.mark.parametrize('reuse', [True, False])
@@ -955,7 +1155,7 @@ def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_r
     assert report['leaderboard_sha256'] == lab_build.sha256_file(board_file)
     assert report['kernel_profiles'] == result['kernel_profiles']
     if reuse:
-        assert report['sweep']['stock_sessions'] == 2
+        assert report['sweep']['stock_sessions'] == 20
     else:
         assert 'stock_sessions' not in report['sweep']
     assert report['sweep']['engine'] == 'cdr_fast_build.paired_gpu_sweep'

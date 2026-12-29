@@ -93,6 +93,29 @@ def test_lab_rebuilds_the_exact_tree_and_rebuilds_warm(repo, tmp_path):
     assert run_app(second) == 'stock 2' and second['head_tree'] == second_bundle['head_tree']
 
 
+@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
+def test_first_nvcc_error_survives_build_tool_noise(repo, tmp_path, monkeypatch, stream):
+    root, base = repo
+    bundle = tmp_path / 'failed.tar'
+    make_bundle(root, base, bundle, recipe='hello', include_base=True)
+    # Exercise the actual build runner, including the process-group runner in #607.
+    cmake = tmp_path / 'cmake'
+    cmake.write_text(f'''#!{sys.executable}
+import sys
+if '--build' in sys.argv:
+    print('/private/slots/0abc/src/ggml/kernel.cu(27): error #70: incomplete type', file=sys.{stream})
+    print('failed parent target\\n' * 60, file=sys.{stream})
+    print('make: *** [target] Error 2', file=sys.stderr)
+    sys.exit(2)
+print('cmake fixture')
+''')
+    cmake.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path), prepend=':')
+    with pytest.raises(BuildError) as exc:
+        assemble(bundle, tmp_path / 'cache', image=False)
+    assert lab_build.build_diagnostic(exc.value) == 'compile failed (2): ggml/kernel.cu(27): error #70: incomplete type'
+
+
 def test_a_changed_patch_or_tree_is_refused(repo, tmp_path):
     root, base = repo
     (root / 'util.c').write_text('int util(void){return 3;}\n')

@@ -35,7 +35,67 @@ def precheck_runtime_addition(patch, *, mode):
 
 
 def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
+    """Source custody validates runtime only. Lab owns the activation decision."""
+    return inspect_patch(repo, base, patch, expected_tree=expected_tree, mode=mode)[0]
+
+
+# Mask quoted text and comments before scanning statements. A separator inside
+# a diagnostic string must never turn the rest of the message into source code.
+_CPP_LITERAL = re.compile(
+    r'//[^\n]*|/\*.*?(?:\*/|\Z)|R"(?P<tag>[^\s()\\]{0,16})\(.*?\)(?P=tag)"'
+    r"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.DOTALL,
+)
+_DIAGNOSTIC = re.compile(
+    r'(?:(?:GGML|LLAMA)_LOG_\w+|LOG_(?:INF|DBG|WRN|ERR)|(?:std::)?printf)\s*\('
+    r'|(?:std::)?fprintf\s*\(\s*stderr\b|std::(?:cout|cerr)\s*<<'
+)
+_TRIVIAL = re.compile(
+    r'[\s{}();,]+|(?:(?:static\s+)?(?:const\s+)?bool\s+)?\w+\s*=\s*(?:true|false)\s*;|return\s*;'
+)
+_GUARD = re.compile(r'if\s*\(')
+
+
+def _has_work(added):
+    """Discount logging and its guards, preserving other statements in the same block."""
+    code = _CPP_LITERAL.sub(lambda m: ' ' if m[0].startswith('/') else '""', added)
+    pos = 0
+    while pos < len(code):
+        if match := _TRIVIAL.match(code, pos):
+            pos = match.end()
+        elif match := _GUARD.match(code, pos):
+            # A condition may contain nested calls such as getenv(). Inspect the body.
+            pos, depth = match.end(), 1
+            while depth and pos < len(code):
+                depth += (code[pos] == '(') - (code[pos] == ')')
+                pos += 1
+        elif _DIAGNOSTIC.match(code, pos):
+            end = code.find(';', pos)
+            if end < 0:
+                return False
+            pos = end + 1
+        else:
+            return True
+    return False
+
+
+def substantive_patch(diff):
+    """Inspect contiguous additions in the verified zero-context diff, excluding runtime."""
+    if not diff:
+        return None
+    added = []
+    for line in diff.decode('utf-8', errors='replace').splitlines():
+        if line.startswith('+') and not line.startswith('+++ '):
+            added.append(line[1:])
+        elif added:
+            if _has_work('\n'.join(added)):
+                return True
+            added.clear()
+    return _has_work('\n'.join(added))
+
+
+def inspect_patch(repo, base, patch, *, expected_tree=None, mode='managed'):
     """Read the post-image from the sealed patch, without checking out or running candidate code."""
+    from .bluezone_screen import RUNTIME_FILE
     from .lab_build import _git
 
     # Borrow the base objects without writing to the Actor's checkout or the Lab mirror.
@@ -49,7 +109,13 @@ def runtime_from_patch(repo, base, patch, *, expected_tree=None, mode='managed')
         tree = _git(scratch, 'write-tree')
         if expected_tree is not None and tree != expected_tree:
             raise ValueError('Bluezone runtime source differs from the admitted tree')
-        return _runtime_at_tree(scratch, tree, mode)
+        runtime = _runtime_at_tree(scratch, tree, mode)
+        substantive = None
+        if expected_tree is not None:
+            diff = _git(scratch, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '-U0',
+                        base, tree, '--', f':(exclude){RUNTIME_FILE}', binary=True)
+            substantive = substantive_patch(diff)
+        return runtime, substantive
 
 
 def _runtime_at_tree(scratch, tree, mode):

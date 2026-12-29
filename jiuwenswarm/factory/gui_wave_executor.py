@@ -245,11 +245,11 @@ def _apply_model_pool_bridge_route(env: dict[str, str]) -> None:
         'FACTORY_REVIEW_OPENAI_BASE_URL',
     ):
         env[url_key] = bridge_url
+    # An explicit Actor URL belongs to its private key file. Never send that key to the pool.
     for opt_url_key in (
         'FACTORY_INTENT_OPENAI_BASE_URL',
         'FACTORY_PLANNER_OPENAI_BASE_URL',
         'FACTORY_SCHEDULER_OPENAI_BASE_URL',
-        'FACTORY_ACTOR_OPENAI_BASE_URL',
     ):
         if env.get(opt_url_key):
             env[opt_url_key] = bridge_url
@@ -333,6 +333,8 @@ def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds
 
 
 def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
+    from .agent_runtime import private_actor_route
+
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     # Managed waves use the operator's actor. Only release waves pin the model.
     if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
@@ -360,6 +362,8 @@ def _worker_environment(*, fresh=False, release=False, model_snapshot=None):
                 applied_pool_routing = True
         if applied_pool_routing:
             _apply_model_pool_bridge_route(env)
+    # A queued command may have been admitted before the key was rotated or removed.
+    private_actor_route(environ=env)
     return env
 
 
@@ -568,6 +572,8 @@ class WaveExecutor:
         if configured.lower() in {'off', 'mock', '0'}:
             return None
         if configured and configured.lower() not in {'auto', 'builtin', '1', 'true'}:
+            from .agent_runtime import private_actor_route
+            private_actor_route()
             command = shlex.split(configured)
             if command and shutil.which(command[0]):
                 reviewer_preflight.preflight()

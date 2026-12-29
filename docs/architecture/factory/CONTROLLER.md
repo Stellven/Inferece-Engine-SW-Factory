@@ -39,7 +39,8 @@ Keep the reference repository read-only; clone into the owned workspace.
 
 | Setting | Purpose |
 |---|---|
-| `FACTORY_AGENT_OPENAI_BASE_URL` | OpenAI-compatible model API for scheduler, actor and scheduler-requested replan |
+| `FACTORY_AGENT_OPENAI_BASE_URL` | Shared OpenAI-compatible model API for Scheduler, Planner, CC Factory and the Actor by default |
+| `FACTORY_ACTOR_OPENAI_BASE_URL` and `FACTORY_ACTOR_API_KEY_FILE` | Optional native Actor endpoint and its mounted credential file. The Actor keeps its pinned model. |
 | `FACTORY_SCHEDULER_MODEL` and `FACTORY_ACTOR_MODEL` | Models for the two agents |
 | `FACTORY_PLANNER_MODEL` | Model for scheduler-requested replans |
 | `FACTORY_AGENT_API_KEY` | Model API credential, when required |
@@ -48,6 +49,13 @@ Keep the reference repository read-only; clone into the owned workspace.
 Use HTTPS for remote model APIs. HTTP is supported on loopback for local models and tests.
 The `FACTORY_AGENT_API_KEY_FILE` and `FACTORY_REVIEW_API_KEY_FILE` settings accept
 operator-owned key files and take precedence over their environment values.
+
+To route only native Actor turns, set both Actor variables on the Cockpit host.
+For Studio Compose, mount the key read-only and use its container path. Leave both
+variables unset for shared routing. An incomplete pair, unsafe URL or unreadable
+key blocks managed launch. The worker checks the pair again before dispatch.
+An authentication failure on the private route never triggers a shared request.
+
 Jiuwen owns the sessions and tool calls. The model API supplies replies. The
 scheduler sees the scheduler capsule, and the actor sees the releases and
 capabilities admitted for the dispatch. The actor uses the source workbench for

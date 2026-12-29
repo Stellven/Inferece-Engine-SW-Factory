@@ -21,6 +21,10 @@ jobs:
       - name: Install test dependencies
         # Scheduler imports the existing Capsule canonicalizer and model transport.
         run: python -m pip install pytest pytest-asyncio pyyaml jsonschema websockets ruamel.yaml loguru fastapi==0.141.1 starlette==0.52.1 requests pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
+      - name: Reject invalid Actor settings at admission and queued dispatch
+        run: |
+          PYTHONPATH=. pytest -o addopts="" -q tests/factory/test_actor_route.py \
+            -k 'invalid_private_pair or managed_start_rejects_invalid_actor or fresh_worker_rechecks_key or queued_launch'
       - name: Run Factory tests
         run: |
           PYTHONPATH=. pytest -o addopts="" -q \

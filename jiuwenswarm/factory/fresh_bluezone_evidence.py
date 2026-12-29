@@ -92,16 +92,17 @@ def verify_planned_intent(graph, record, intent_id, digest):
         raise ValueError('Bluezone retained Intent contract differs from the Planner-admitted contract')
 
 
-def _batch_sources(directory, handoff, expected_inputs):
-    from . import run_record, scheduler_handoff
+def retained_batches(directory, expected_inputs, *, paused_index=None):
+    """Verify the same admission, partition and source evidence for recovery and certification."""
+    from . import contract, run_record, scheduler_handoff
     from .gui_wave_executor import _planner_batch_failure, read_object
 
     shape = read_object(directory / 'wave-request.json')['dimension_shape']
-    if shape != handoff['dimension_shape']:
-        raise ValueError('Bluezone handoff changed the admitted shape')
     queue = deque((tuple(cells), None) for cells in fresh.batches(shape))
     paths = {int(match[1]): path for path in directory.glob('batch-*.json')
              if (match := BATCH_FILE.fullmatch(path.name))}
+    if paused_index is not None and (len(paths) != paused_index or not paths):
+        raise ValueError('Only the most recent admitted batch may resume')
     rows, accepted, failures = {}, [], []
     for index in range(1, len(paths) + 1):
         batch = read_object(_inside(directory, paths[index]))
@@ -127,7 +128,8 @@ def _batch_sources(directory, handoff, expected_inputs):
         graph_bytes = graph_path.read_bytes()
         graph = json.loads(graph_bytes)
         binding = {node: list(cell) for node, cell in fresh.bind_cells(graph, cells).items()}
-        if (binding != batch.get('cells') or batch.get('scheduler_outcome') != 'delivered'
+        paused = index == paused_index
+        if (binding != batch.get('cells') or batch.get('scheduler_outcome') != ('paused' if paused else 'delivered')
                 or hashlib.sha256(graph_bytes).hexdigest() != batch.get('graph_sha256')):
             raise ValueError('Bluezone cell mapping differs from its admitted Planner graph')
         intent_contract = _inside(directory, directory / batch['intent_id'] / 'contract.yaml')
@@ -153,17 +155,40 @@ def _batch_sources(directory, handoff, expected_inputs):
                     or admission['run_id'] != scheduler_handoff.compute_run_id(home, task_id)
                     or task['source']['pre_integration_commit'] != expected_inputs['seed']['commit']):
                 raise ValueError('Bluezone batch lacks matching Scheduler admission')
+            if paused_index is not None:
+                handoff = contract.planner_handoff_directory(task, home)
+                if handoff is None:
+                    raise ValueError('Missing Scheduler contract reference')
+                original = _inside(home, handoff / 'contract.json')
+                if lab_build.sha256_file(original) != admission['contract_sha256']:
+                    raise ValueError('Scheduler handoff differs from its original contract receipt')
+                active = contract.load_for_task(dict(task, _base_dir=home), task['contract_id'])
+                if lab_build.sha256_file(_inside(handoff, active.path)) != task['constraints']['contract_sha256']:
+                    raise ValueError('Scheduler contract differs from the operative task pin')
             sources = custody_rows(store, batch, directory)
         if ([{key: row[key] for key in CUSTODY_KEYS} for row in sources] != batch.get('source_custody')
                 or [row['node_id'] for row in sources] != batch.get('admitted')
-                or {row['node_id'] for row in sources} != binding.keys()):
+                or (not paused and {row['node_id'] for row in sources} != binding.keys())):
             raise ValueError('Bluezone batch lacks complete current source custody')
+        if paused:
+            return rows, accepted, failures, queue, batch
         for row in sources:
             if row['id'] in rows:
                 raise ValueError('Bluezone source custody duplicated an original cell')
             rows[row['id']] = (row, measurement_delivery(batch, row))
         accepted.append(batch)
-    if queue or len(rows) != len(fresh.cells_for(shape)) or handoff.get('pipeline') != accepted or handoff.get('batch_failures', []) != failures:
+    if paused_index is not None or queue or len(rows) != len(fresh.cells_for(shape)):
+        raise ValueError('Bluezone batch custody does not cover the original wave')
+    return rows, accepted, failures, queue, None
+
+
+def _batch_sources(directory, handoff, expected_inputs):
+    from .gui_wave_executor import read_object
+
+    if read_object(directory / 'wave-request.json')['dimension_shape'] != handoff['dimension_shape']:
+        raise ValueError('Bluezone handoff changed the admitted shape')
+    rows, accepted, failures, _, _ = retained_batches(directory, expected_inputs)
+    if handoff.get('pipeline') != accepted or handoff.get('batch_failures', []) != failures:
         raise ValueError('Bluezone batch custody does not cover the original wave')
     return rows
 
@@ -220,12 +245,12 @@ def _measurement(directory, row, binding, pins, gpu_ids, budget, control=None):
     return tiers
 
 
-def certify(directory, handoff, board, expected_inputs, result):
+def certify(directory, handoff, board, expected_inputs, result, *, retained=False):
     from .gui_wave_executor import _winner, read_object
     from .gui_wave_lab import KV
 
     try:
-        fresh.verify_matrix(handoff, board, expected_inputs)
+        fresh.verify_matrix(handoff, board, expected_inputs, retained=retained)
         sources = _batch_sources(directory, handoff, expected_inputs)
         inputs = read_object(_inside(directory, directory / 'lab' / 'inputs.json'))
         stock_pin = expected_inputs['stock']

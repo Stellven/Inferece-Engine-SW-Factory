@@ -1734,6 +1734,18 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
     // 5. LabWorkbenchPanel scope toggle fetches /lab/requests?campaign_id=... & ?scope=all with abort cleanup
     const labCalls = [];
     let lastLabSignal = null;
+    let failCampaign = false;
+    const mixedSnapshot = {
+      ...shellSnapshot,
+      loops: {
+        ...shellSnapshot.loops,
+        lab: {
+          ...shellSnapshot.loops.lab,
+          requests: [{ request_id: 'labreq-old-2', state: 'reported' }],
+          queue: { deliveries: [{ request_id: 'labreq-old-2' }, { request_id: 'other-receipt' }] },
+        },
+      },
+    };
     globalThis.fetch = async (url, init) => {
       const s = String(url);
       if (s.includes('/api/factory/cockpit/lab/requests')) {
@@ -1747,14 +1759,17 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
                 { request_id: 'labreq-camp-1', state: 'reported' },
                 { request_id: 'labreq-old-2', state: 'reported' },
               ],
+              queue: { deliveries: [{ request_id: 'camp-receipt' }, { request_id: 'other-receipt' }] },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
+        if (failCampaign) return new Response('Unavailable', { status: 503 });
         return new Response(
           JSON.stringify({
             status: 'live',
             requests: [{ request_id: 'labreq-camp-1', state: 'reported' }],
+            queue: { deliveries: [{ request_id: 'labreq-camp-1' }, { request_id: 'camp-receipt' }] },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -1763,10 +1778,13 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
     };
 
     await withDom('http://localhost:5175/#factory/cockpit?loop=lab', async ({ container, root }) => {
+      const receipts = () => Array.from(
+        container.querySelectorAll('[data-testid="factory-runs-lab-receipt"]'), (row) => row.dataset.variant,
+      );
       await act(async () => {
         root.render(
           React.createElement(LabWorkbenchPanel, {
-            snapshot: shellSnapshot,
+            snapshot: mixedSnapshot,
             subTab: 'split',
             selectedRequestId: null,
             onSelectRequest: () => {},
@@ -1780,6 +1798,7 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
       assert.ok(labCalls[0].endsWith('/api/factory/cockpit/lab/requests?campaign_id=crun-live-608&scope=campaign'));
       assert.match(container.textContent ?? '', /labreq-camp-1/);
       assert.doesNotMatch(container.textContent ?? '', /labreq-old-2/);
+      assert.deepEqual(receipts(), ['camp-receipt']);
 
       const allBtn = container.querySelector('[data-testid="lab-scope-all-btn"]');
       const campBtn = container.querySelector('[data-testid="lab-scope-campaign-btn"]');
@@ -1792,6 +1811,7 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
       assert.equal(labCalls.length, 2);
       assert.ok(labCalls[1].endsWith('/api/factory/cockpit/lab/requests?scope=all'));
       assert.match(container.textContent ?? '', /labreq-old-2/);
+      assert.deepEqual(receipts(), ['camp-receipt', 'other-receipt']);
 
       await act(async () => {
         campBtn.click();
@@ -1799,6 +1819,14 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
       });
       assert.equal(labCalls.length, 3);
       assert.ok(labCalls[2].endsWith('/api/factory/cockpit/lab/requests?campaign_id=crun-live-608&scope=campaign'));
+      assert.deepEqual(receipts(), ['camp-receipt']);
+
+      await act(async () => { allBtn.click(); });
+      failCampaign = true;
+      await act(async () => { campBtn.click(); });
+      assert.match(container.textContent ?? '', /Scope sync error/);
+      assert.doesNotMatch(container.textContent ?? '', /labreq-old-2/);
+      assert.deepEqual(receipts(), []);
     });
 
     // Verify unmount aborts in-flight scoped Lab request
@@ -1809,11 +1837,11 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
         init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
       });
     };
-    await withDom('http://localhost:5175/#factory/cockpit?loop=lab', async ({ root }) => {
+    await withDom('http://localhost:5175/#factory/cockpit?loop=lab', async ({ container, root }) => {
       await act(async () => {
         root.render(
           React.createElement(LabWorkbenchPanel, {
-            snapshot: shellSnapshot,
+            snapshot: mixedSnapshot,
             subTab: 'split',
             selectedRequestId: null,
             onSelectRequest: () => {},
@@ -1825,6 +1853,7 @@ test('Issue #608 UI wiring: top-bar deployment badge, agy Settings card + OAuth 
       });
       assert.ok(pendingAbortSignal);
       assert.equal(pendingAbortSignal.aborted, false);
+      assert.doesNotMatch(container.textContent ?? '', /labreq-old-2|other-receipt/);
     });
     assert.equal(pendingAbortSignal.aborted, true, 'LabWorkbenchPanel must abort in-flight scoped fetch on unmount');
     assert.ok(lastLabSignal !== null);

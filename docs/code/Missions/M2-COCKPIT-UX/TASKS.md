@@ -23,6 +23,7 @@
 | [UX-333](UX-333/TASK.md) | Fresh Bluezone browser launch and deterministic replay | Codex | Yes, consolidated M2 request | UX-328, native Factory, Bluezone Lab | `UX-333/` | [tasks.md](UX-333/tasks.md) |
 | [UX-476](UX-476/TASK.md) | Read RSI findings from a laptop and identify connectivity failures | Saurav | Yes, [#476](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/476) | Bluezone RSI, Windows launcher from #465 | UX-476/ | [tasks.md](UX-476/tasks.md) |
 | [UX-524](UX-524/TASK.md) | Keep generated wave objectives and Intent decisions valid through verification | Codex | Yes, PR #524 follow-up | Wave executor, Intent Compiler, Planner | UX-524/ | [tasks.md](UX-524/tasks.md) |
+| [UX-598](UX-598/TASK.md) | Use one history scope for Lab requests and receipts | PennXue | Yes, #598 readback | #608, #610, #614 | UX-598/ | [tasks.md](UX-598/tasks.md) |
 
 ## Source coverage allocation
 
@@ -43,6 +44,8 @@ Issue #328 assigns worker qualification to UX-328/AC-001, Cockpit remediation to
 Issue #329 assigns lifecycle persistence to UX-329/AC-001, historical evidence to AC-002 and safe operator feedback to AC-003.
 
 Issue #476 assigns the laptop walkthrough to UX-476/AC-001 and disconnected and fresh-root cases to AC-002 and AC-003. Its screenshot requirement covers all three.
+
+Issue #598 assigns the Lab panel's campaign selection to UX-598/AC-001 and its pending and error states to AC-002.
 
 ## Interface index
 

@@ -126,7 +126,7 @@ export function LabWorkbenchPanel({
   const [scopeChoice, setScopeChoice] = useState<'campaign' | 'all' | null>(null);
   const [scopedLabData, setScopedLabData] = useState<{
     key: string;
-    requests: LabRequestSummary[];
+    data: CockpitSnapshot['loops']['lab'];
   } | null>(null);
   const [scopeLoading, setScopeLoading] = useState(false);
   const [scopeError, setScopeError] = useState<string | null>(null);
@@ -148,6 +148,7 @@ export function LabWorkbenchPanel({
     effectiveScope === 'campaign' && activeCampaignId ? `campaign:${activeCampaignId}` : 'all';
 
   useEffect(() => {
+    setDrawerRequestId(null);
     const shouldFetch =
       scopeChoice !== null || (effectiveScope === 'campaign' && Boolean(activeCampaignId));
     if (!shouldFetch) {
@@ -166,12 +167,12 @@ export function LabWorkbenchPanel({
       .getLabRequests(reqOptions)
       .then((data) => {
         if (ctrl.signal.aborted) return;
-        const nextRequests = Array.isArray(data?.requests) ? data.requests : [];
-        setScopedLabData({ key: requestScopeKey, requests: nextRequests });
+        setScopedLabData({ key: requestScopeKey, data });
         setScopeError(null);
       })
       .catch((err) => {
         if (ctrl.signal.aborted) return;
+        setScopedLabData(null);
         setScopeError(err instanceof Error ? err.message : 'Could not load scoped Lab requests.');
       })
       .finally(() => {
@@ -185,18 +186,22 @@ export function LabWorkbenchPanel({
   }, [activeCampaignId, effectiveScope, requestScopeKey, scopeChoice]);
 
   const labLoop = snapshot?.loops.lab;
-  const requests = useMemo(() => {
-    if (scopedLabData && scopedLabData.key === requestScopeKey) {
-      return scopedLabData.requests;
-    }
-    return labLoop?.requests ?? [];
-  }, [labLoop?.requests, requestScopeKey, scopedLabData]);
+  // Only the all-history view can use the unfiltered snapshot. Compare
+  // deliveries with requests from the same response, even during a switch.
+  const history = scopedLabData?.key === requestScopeKey
+    ? scopedLabData.data
+    : effectiveScope === 'all' ? labLoop : undefined;
+  const requests = useMemo(
+    () => Array.isArray(history?.requests) ? history.requests : [],
+    [history?.requests],
+  );
+  const deliveries = history?.queue?.deliveries;
   // Queue receipts can outlive an offline worker. Keep them separate from
   // indexed requests so they never count as verified reports or active jobs.
   const receipts = useMemo(() => {
     const indexed = new Set(requests.map((request) => request.request_id));
     const missing = new Map<string, { target: string; state: string; stale: boolean }>();
-    for (const row of labLoop?.queue?.deliveries ?? []) {
+    for (const row of Array.isArray(deliveries) ? deliveries : []) {
       const id = row.request_id;
       if (typeof id !== 'string' || !id || indexed.has(id)) continue;
       if (missing.has(id) && row.stale === true) continue;
@@ -207,7 +212,7 @@ export function LabWorkbenchPanel({
       });
     }
     return [...missing];
-  }, [labLoop?.queue?.deliveries, requests]);
+  }, [deliveries, requests]);
   const series = useMemo(() => snapshot?.live_benchmark.series ?? [], [snapshot?.live_benchmark.series]);
 
   const pointsByReqId = useMemo(() => {

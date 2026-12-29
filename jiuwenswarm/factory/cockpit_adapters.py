@@ -5916,9 +5916,10 @@ class ContinuousRunController:
             if self._wave_executor is None or self._iteration_runner is not None or self.release_campaigns:
                 raise ValueError('Fresh recovery requires a managed Cockpit')
             root = self._wave_executor.root
-            if set(payload) == {'action', 'campaign_id'} and payload['action'] == 'preview':
-                return fresh_recovery.preview(root, payload['campaign_id'])
-            if set(payload) != {'action', 'confirmation'} or payload['action'] != 'resume':
+            action = payload.get('action')
+            if set(payload) == {'action', 'campaign_id'} and action in ('preview', 'preview_follow_up'):
+                return fresh_recovery.preview(root, payload['campaign_id'], follow_up=action == 'preview_follow_up')
+            if set(payload) != {'action', 'confirmation'} or action not in ('resume', 'resume_follow_up'):
                 raise ValueError('Invalid recovery request')
             confirmation = payload['confirmation']
             if not isinstance(confirmation, dict):
@@ -5932,7 +5933,8 @@ class ContinuousRunController:
             ready = Future()
             try:
                 self._launch_campaign_thread_locked(cid, list(BUILTIN_WORKER), None, recovery=ready)
-                recovery = fresh_recovery.claim(root, confirmation, launch=self._wave_executor.prepare_recovery)
+                recovery = fresh_recovery.claim(root, confirmation, follow_up=action == 'resume_follow_up',
+                                                launch=self._wave_executor.prepare_recovery)
             except BaseException:
                 ready.set_result(None)
                 self._threads.pop(cid, None)

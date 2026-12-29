@@ -80,8 +80,10 @@ def test_default_inventory_is_lazy(tmp_path, lock_dir, monkeypatch):
     status = default_dispatcher(tmp_path / 'jobs.sqlite').status()
     assert status['targets'][BLUEZONE]['gpu_ids'] == [GPU1, GPU0]
     assert status['targets'][BLUEZONE]['vram_mib_per_gpu'] == 16376
+    assert set(status['targets'][BLUEZONE]['capabilities']) == {'granite', 'lfm2.5', 'nsys', 'ncu'}
     assert status['targets'][SPARK]['gpu_ids'] == ['spark-device']
     assert status['targets'][SPARK]['vram_mib_per_gpu'] == 131072
+    assert status['targets'][SPARK]['capabilities'] == ['mimo']
     assert status['queue_depth'] == 0
 
 
@@ -217,7 +219,9 @@ def test_attempt_cleanup_respects_active_locks_and_committed_receipts(tmp_path, 
     assert supervisor.get_job(done.job_id) == done
 
 
-def test_routes_both_profiles_and_collects_spark_after_restart(tmp_path, lock_dir, spark, store, monkeypatch):
+@pytest.mark.parametrize('model,devices', [('granite-4.0-h-tiny', [GPU0]), ('lfm2.5-24b-a2b', [GPU0, GPU1])])
+def test_routes_both_profiles_and_collects_spark_after_restart(tmp_path, lock_dir, spark, store, monkeypatch,
+                                                              model, devices):
     box, agent, payload = spark
     db = tmp_path / 'jobs.sqlite'
     local_calls = []
@@ -235,8 +239,8 @@ def test_routes_both_profiles_and_collects_spark_after_restart(tmp_path, lock_di
     monkeypatch.setattr(lab_dispatcher, 'RemoteMailbox', connect)
     monkeypatch.setenv('FACTORY_LAB_MANAGER_URL', 'https://spark.example')
     dispatcher = default_dispatcher(db, bluezone_runner=local, factory_home=store.home)
-    local_job = enqueue(dispatcher, 'local')
-    remote_job = enqueue(dispatcher, 'remote', profile=SPARK, priority=10, payload=payload)
+    local_job = dispatcher.enqueue('campaign', 'local', BLUEZONE, model, {}, required_gpus=len(devices))
+    remote_job = dispatcher.enqueue('campaign', 'remote', SPARK, 'mimo-v2.6-flash-mopd', payload, priority=10)
     later = enqueue(dispatcher, 'later', profile=SPARK, payload=payload)
 
     running = dispatcher.dispatch_next()
@@ -255,7 +259,7 @@ def test_routes_both_profiles_and_collects_spark_after_restart(tmp_path, lock_di
     box.outage = True
     local_done = reopened.dispatch_next()
     assert local_done.job_id == local_job.job_id
-    assert local_done.receipt == {'runner': 'bluezone', 'devices': [GPU0]}
+    assert local_done.receipt == {'runner': 'bluezone', 'devices': devices}
     assert local_calls == [local_job.job_id]
     assert reopened.get_job(later.job_id).state == 'queued'
     assert reopened.status()['active_leases'] == {SPARK: {'0': remote_job.job_id}}

@@ -50,6 +50,7 @@ import time
 import yaml
 
 from . import lab_compiled_delivery
+from .lab_diagnostics import safe_detail
 from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
                           fold, legacy_request_id_for, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
@@ -1396,8 +1397,19 @@ class LabManager:
                 remote_package = self.mailbox.package(request_id)
                 thread = self.mailbox.thread(request_id)
             except (MailboxError, OSError) as exc:
+                from .lab_http import RemoteError
+
                 known = 'Manager already recorded publication' if existing is not None else 'original mailbox required'
-                raise MailboxError(f'{request_id}: {known}; could not reconcile publication: {exc}') from exc
+                detail = safe_detail(exc)
+                # Both dispatchers inspect the cause to keep the original lease on a transient failure.
+                cause = exc
+                if isinstance(exc, RemoteError):
+                    cause = RemoteError(detail, status=exc.status)
+                    if exc.status is None:
+                        cause.__cause__ = exc.__cause__ or exc.__context__
+                raise MailboxError(
+                    f'{request_id}: {known}; could not reconcile publication: {detail}'
+                ) from cause
             if canonical(remote_package) != canonical(package):
                 raise ScopeDenied('The mailbox copy of the lab package differs from the sealed package')
         lab_task = package['lab_task']

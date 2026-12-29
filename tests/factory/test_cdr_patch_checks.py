@@ -116,12 +116,18 @@ def test_extract_patch_opt_in_env_flags_generalizes_and_filters():
         b'+const char * bad2 = std::getenv("CUDA_VISIBLE_DEVICES");\n'
         b'+const char * bad3 = std::getenv("LLAMA_DISABLE_FAST_PATH");\n'
         b'+const char * bad4 = std::getenv("GGML_DEBUG_TRACE");\n'
+        b'+const char * kv = getenv("LLAMA_KV_OFFLOAD");\n'
+        b'+const char * offset = getenv("GGML_CUDA_OFFSET");\n'
+        b'+const char * off = getenv("LLAMA_FOO_OFF");\n'
+        b'+const char * log = getenv("LLAMA_LOG_LEVEL_OVERRIDE");\n'
         b'+GGML_LOG_INFO("not a getenv call");\n'
     )
     flags = scheduler_direct._extract_patch_opt_in_env_flags(patch)
     assert flags == {
+        'GGML_CUDA_OFFSET': '1',
         'GGML_MAMBA_FUSED_SCAN': '1',
         'LLAMA_BLUEZONE_CUDA_DECODE': '1',
+        'LLAMA_KV_OFFLOAD': '1',
     }
 
 

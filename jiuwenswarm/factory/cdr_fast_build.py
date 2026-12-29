@@ -21,8 +21,21 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
-from . import cdr_pipeline, variant_matrix
+from . import cdr_pipeline, targets, variant_matrix
 from .file_lock import exclusive_file_lock
+
+
+def cuda_architectures_for_target(
+    target_profile: str | None = None,
+    cuda_architectures: str | None = None,
+) -> str:
+    """Resolve CMake ``CMAKE_CUDA_ARCHITECTURES`` from an explicit override or target profile."""
+    if cuda_architectures is not None and str(cuda_architectures).strip():
+        return str(cuda_architectures).strip()
+    profile_name = targets.profile(
+        target_profile or os.environ.get('FACTORY_TARGET_PROFILE') or 'bluezone-sm89'
+    )
+    return str(targets.PROFILES[profile_name].get('sm') or '89')
 
 
 def cached_binary_path(cache_root: str | Path, tree_sha: str, binary_name: str = 'llama-server') -> Path:
@@ -35,6 +48,8 @@ def lookup_or_build_binary(
     *,
     cache_root: str | Path,
     cuda_root: str | Path | None = None,
+    target_profile: str | None = None,
+    cuda_architectures: str | None = None,
     jobs: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
 ) -> dict[str, Any]:
@@ -75,11 +90,12 @@ def lookup_or_build_binary(
                     shutil.copy2(built, stage_bin)
             else:
                 build_dir = wt / 'build-cdr'
+                cuda_arch = cuda_architectures_for_target(target_profile, cuda_architectures)
                 cmake_cmd = [
                     'cmake', '-S', str(wt), '-B', str(build_dir),
                     '-DCMAKE_BUILD_TYPE=Release',
                     '-DGGML_CUDA=ON',
-                    '-DCMAKE_CUDA_ARCHITECTURES=89',
+                    f'-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}',
                     '-DLLAMA_BUILD_TESTS=OFF',
                     '-DLLAMA_BUILD_EXAMPLES=OFF',
                     '-DLLAMA_BUILD_TOOLS=ON',
@@ -130,6 +146,8 @@ def build_unique_sources_parallel(
     *,
     cache_root: str | Path,
     cuda_root: str | Path | None = None,
+    target_profile: str | None = None,
+    cuda_architectures: str | None = None,
     max_workers: int = 2,
     jobs_per_build: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
@@ -154,6 +172,8 @@ def build_unique_sources_parallel(
                 comp.tree,
                 cache_root=cache_root,
                 cuda_root=cuda_root,
+                target_profile=target_profile,
+                cuda_architectures=cuda_architectures,
                 jobs=jobs_per_build,
                 build_fn=build_fn,
             )
@@ -188,23 +208,26 @@ def _gpu_workers(gpus):
 
 @contextmanager
 def paired_gpu_sweep(gpu_ids, *, resident=False):
-    """Measure each admitted launch on both leased devices with a stage barrier.
+    """Measure each admitted launch on 1 (sequential) or 2 (parallel) leased devices.
 
-    The caller holds the leases. Unlike round-robin exploration, the paired Lab
-    needs two independent stock comparisons for every candidate. Keep each
-    bwrap parent thread alive until its resident child has exited.
+    The caller holds the leases. On dual-GPU hosts both leased devices execute
+    concurrently behind a stage barrier; on single-GPU hosts (e.g. ``spark-gb10``)
+    paired measurements execute sequentially on the single leased worker thread.
+    Keep each bwrap parent thread alive until its resident child has exited.
     """
     from .bluezone_resident import sessions
 
     gpus = tuple(gpu_ids)
-    if len(gpus) != 2 or len(set(gpus)) != 2:
-        raise ValueError('A paired sweep requires two distinct GPUs')
+    if len(gpus) not in (1, 2) or len(set(gpus)) != len(gpus):
+        raise ValueError('A paired sweep requires 1 or 2 distinct GPUs')
     with _gpu_workers(gpus) as workers, sessions(gpus, resident) as group:
         def dispatch(measure):
             pending = {}
             try:
                 for gpu in gpus:
                     pending[gpu] = workers[gpu].submit(measure, gpu)
+                    if len(gpus) == 1:
+                        wait(pending.values())
             finally:
                 # Drain the sibling even when submission or one measurement fails.
                 wait(pending.values())

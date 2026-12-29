@@ -1722,7 +1722,8 @@ def _native_paired_fixture(rec):
     if isinstance(contract, str):
         contract = json.loads(contract)
     extension = (contract.get("extensions") or {}).get(PAIRED_VERIFICATION_EXTENSION)
-    if rec["target_profile"] not in ("x86-64-cpu", "bluezone-sm89") or extension is None:
+    from . import targets
+    if rec["target_profile"] not in targets.PROFILES or extension is None:
         return None
     try:
         gate_policy(extension)
@@ -1751,7 +1752,8 @@ def _wave_comparison(rec):
     contract = rec["contract"]["document"]
     arms = contract.get("arms", [])
     stock = comparison.get("baseline") if isinstance(comparison, dict) else None
-    if (rec["target_profile"] != "bluezone-sm89"
+    from . import targets
+    if (rec["target_profile"] not in targets.PROFILES
             or PAIRED_VERIFICATION_EXTENSION in (contract.get("extensions") or {})
             or not isinstance(stock, dict)
             or not isinstance(stock.get("id"), str) or not stock["id"]

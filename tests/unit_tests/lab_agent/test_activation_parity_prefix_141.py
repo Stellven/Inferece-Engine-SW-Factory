@@ -271,7 +271,8 @@ def run(campaign, monkeypatch, mode="pass"):
     monkeypatch.setattr(sys, "argv", [str(adapter.__file__), str(path), str(output)])
     docker = MockDocker(mode)
     try:
-        monkeypatch.setattr(adapter.subprocess, "run", docker.run)
+        monkeypatch.setattr(paired.subprocess, "run", docker.run)
+        monkeypatch.setattr(adapter, "run_process_group", docker.run)
         assert adapter.main() == 0
     finally:
         docker.close()

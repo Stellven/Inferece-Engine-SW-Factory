@@ -1,10 +1,14 @@
 """Source bundles: the factory ships a diff, the lab assembles and builds the exact tree."""
+import ast
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 
@@ -14,7 +18,7 @@ from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_build import BuildError, assemble, make_bundle, read_bundle
 from jiuwenswarm.factory.lab_manager import LabManager, report_problems
 
-from test_lab_manager import lab_task
+from test_lab_manager import lab_task, source_task
 
 
 def test_oci_export_with_classic_docker_store(tmp_path, monkeypatch):
@@ -73,6 +77,113 @@ def repo(tmp_path, monkeypatch):
 
 def run_app(record):
     return subprocess.run([str(Path(record['app']) / 'hello')], capture_output=True, text=True).stdout.strip()
+
+
+def assert_processes_gone(*pids):
+    # The session leader is reaped by our runner. Give init time to reap orphans.
+    deadline = time.monotonic() + 3
+    for pid in pids:
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f'PID {pid} survived process group teardown')
+            time.sleep(0.01)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups and file locks')
+def test_hung_compile_kills_descendants_and_releases_slot(repo, tmp_path, monkeypatch):
+    import fcntl
+
+    root, base = repo
+    bundle = tmp_path / 'source.tar'
+    make_bundle(root, base, bundle, 'hello', include_base=True)
+    cmake = tmp_path / 'cmake'
+    cmake.write_text('''#!/bin/sh
+case "$1" in
+    --version) echo "cmake fixture";;
+    --build)
+        sleep 300 &
+        echo "$$ $!" > "$PID_FILE"
+        wait;;
+esac
+''')
+    cmake.chmod(0o755)
+    pids = tmp_path / 'pids'
+    cache = tmp_path / 'cache'
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('PID_FILE', str(pids))
+    monkeypatch.setenv('FACTORY_LAB_BUILD_TIMEOUT_S', '2')
+    with pytest.raises(BuildError, match='compile timed out after 2s'):
+        assemble(bundle, cache)
+    leader, child = map(int, pids.read_text().split())
+    assert_processes_gone(leader, child)
+    with next((cache / 'slots').glob('*/lock')).open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
+def test_successful_wrapper_is_still_waitable_when_group_is_signalled(monkeypatch):
+    killpg = os.killpg
+    signals = []
+
+    def signal_owned_group(pid, sig):
+        # Raises ChildProcessError if a prior wait/poll already freed the PID.
+        status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        assert status is not None and status.si_status == 0
+        signals.append(sig)
+        killpg(pid, sig)
+
+    monkeypatch.setattr(os, 'killpg', signal_owned_group)
+    command = ['sh', '-c', 'sleep 300 & echo "$$ $!"']
+    result = lab_build.run_process_group(command, timeout=3, text=True, check=True)
+    assert signal.SIGKILL in signals
+    leader, child = map(int, result.stdout.split())
+    assert_processes_gone(leader, child)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
+@pytest.mark.parametrize('during_cleanup', [False, True])
+def test_worker_sigterm_cleans_its_nested_session(tmp_path, during_cleanup):
+    pids = tmp_path / 'pids'
+    if during_cleanup:
+        command = """trap 'kill -TERM "$PPID"; exec sleep 300' TERM; echo "$$" > "$1"; sleep 300"""
+    else:
+        command = 'trap "" TERM; echo "$$" > "$1"; kill -TERM "$PPID"; exec sleep 300'
+    worker = f"""
+import os, sys, time
+from jiuwenswarm.factory.lab_build import process_group
+with process_group(['sh', '-c', {command!r}, 'sh', sys.argv[1]], stdout=None, stderr=None, grace=30):
+    while not {during_cleanup} or not os.path.isfile(sys.argv[1]):
+        time.sleep(0.01)
+"""
+    result = lab_build.run_process_group([sys.executable, '-c', worker, str(pids)], timeout=5, grace=5)
+    assert result.returncode == 128 + signal.SIGTERM
+    assert_processes_gone(int(pids.read_text()))
+
+
+def test_build_and_engine_commands_require_isolated_bounded_processes():
+    from deploy.lab_agent import spark_command_adapter
+
+    for module in (lab_build, spark_command_adapter):
+        tree = ast.parse(Path(module.__file__).read_text())
+        owned = {call for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'process_group'
+                 for call in ast.walk(node) if isinstance(call, ast.Call)}
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = ast.unparse(call.func)
+            keys = {kw.arg: kw.value for kw in call.keywords}
+            where = f'{module.__name__}:{call.lineno}'
+            assert name != 'subprocess.run', f'{where}: use run_process_group'
+            if name == 'subprocess.Popen':
+                assert module is lab_build and call in owned, where
+                assert isinstance(keys.get('start_new_session'), ast.Constant), where
+                assert keys['start_new_session'].value is True, where
+            if name in ('run_process_group', 'subprocess.check_output'):
+                assert 'timeout' in keys and ast.unparse(keys['timeout']) != 'None', where
+            if name == 'process_group':
+                assert 'grace' in keys, where
 
 
 def test_lab_rebuilds_the_exact_tree_and_rebuilds_warm(repo, tmp_path):
@@ -176,9 +287,23 @@ def test_lab_manager_ships_source_and_the_command_lab_builds_it(repo, store, tmp
     manager = LabManager(store, route='mailbox')
     shipped = manager.source_bundle('lt', root, base, 'hello', include_base=True)
     subjects = dict(stock=dict(kind='stock', identity=dict(name='stock llama.cpp')), cache=shipped['subject'])
-    composed = manager.compose('lt', lab_task(subjects))
+    with pytest.raises(ValueError, match='invalid_arm_count'):
+        manager.compose('lt', lab_task(subjects))
+    assert not manager.mailbox.requests()
+    task = source_task(shipped['subject'])
+    origin = dict(campaign_id='campaign', wave_id='wave', combo_id='combo')
+    composed = manager.compose('lt', task, origin=origin)
     assert composed['payloads']['cache']['format'] == 'source-bundle'
-    request = manager.send('lt', composed['package_id'], 'src')['request_id']
+    request = manager.send('lt', composed['package_id'], composed['idempotency_key'])['request_id']
+    assert manager.send('lt', composed['package_id'], composed['idempotency_key'])['request_id'] == request
+    assert len(manager.mailbox.delivery_queue()) == 1
+    package = manager.mailbox.package(request)
+    assert package['origin'] == dict(task_id='lt', **origin)
+    from jiuwenswarm.factory.contract_v2 import schema_errors
+    assert not schema_errors(package, 'lab-package-1.schema.json')
+    assert schema_errors(dict(package, idempotency_key=None), 'lab-package-1.schema.json')
+    for arms in ({}, {'C3': {'subject': 'cache'}, 'other': {'subject': 'cache'}}):
+        assert schema_errors(dict(package, lab_task=dict(package['lab_task'], arms=arms)), 'lab-package-1.schema.json')
     script = tmp_path / 'lab.py'
     script.write_text('''import json, subprocess, sys
 from pathlib import Path
@@ -187,7 +312,7 @@ out = Path(sys.argv[2])
 ran = subprocess.run([payloads["cache"]["build"]["app"] + "/hello"], capture_output=True, text=True).stdout
 (out / "files" / "samples").write_text(ran)
 report = dict(outcome="completed", summary="built from source and ran",
-  results=[dict(test_id="ttft", arm=a, request="p512", metric="client_ttft_ms", unit="ms", samples=[1.0]) for a in ("A", "C3")],
+  results=[dict(test_id="ttft", arm=a, request="p512", metric="client_ttft_ms", unit="ms", samples=[1.0]) for a in ("C3",)],
   checks=[dict(test_id="parity", check="gate_unset_parity", arm="C3", verdict="pass")], limits=["test"])
 (out / "report.json").write_text(json.dumps(report))
 ''')

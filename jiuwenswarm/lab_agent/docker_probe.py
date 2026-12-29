@@ -145,7 +145,7 @@ class DockerProbeBackend(docker.DockerBackend):
             "actual_arch": platform.machine(),
             "gpu_probed": False,
             "adapter_versions": {},
-            "endpoint": "unix:///var/run/docker.sock",
+            "endpoint": docker.DOCKER[-1],
             "service_process_uid": os.getuid(),
         }
         try:

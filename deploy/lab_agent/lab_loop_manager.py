@@ -53,6 +53,7 @@ from jiuwenswarm.factory import release as release_mod
 from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
 from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
+from jiuwenswarm.factory.lab_submission import SubmissionError, conflict, validate_submission
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
@@ -162,6 +163,7 @@ def _package_custody_summary(package: dict) -> dict:
     return {
         "package_id": package.get("package_id"),
         "package_sha256": pkg_sha,
+        "idempotency_key": package.get("idempotency_key"),
         "schema": package.get("schema"),
         "task_id": origin.get("task_id"),
         "node_id": origin.get("node_id"),
@@ -1165,6 +1167,10 @@ class NSparkLabManager:
         summary = _package_custody_summary(package)
         with self._lock:
             existing = self.req_custody.get(request_id)
+            key = summary.get("idempotency_key")
+            if key and any(rid != request_id and entry.get("idempotency_key") == key
+                           for rid, entry in self.req_custody.items()):
+                raise conflict()
             if existing is not None:
                 if existing.get("package_sha256") and existing["package_sha256"] != summary["package_sha256"]:
                     raise DeliveryConflictError(
@@ -1330,7 +1336,7 @@ class NSparkLabManager:
 
         if readiness.get("ready") is False:
             issues = list(readiness.get("issues") or [f"Target {target_id!r} advertised ready=false"])
-            return False, "target_not_ready", issues, 412, {"readiness": readiness}
+            return False, "preflight_unready", issues, 503, {"readiness": readiness}
 
         if self.config.get("require_advertised_readiness") and not readiness.get("advertised"):
             return (
@@ -1346,9 +1352,9 @@ class NSparkLabManager:
             if caps.get("build_cache_ready") is False:
                 return (
                     False,
-                    "build_cache_not_ready",
+                    "preflight_unready",
                     [f"Target {target_id!r} build cache is not ready for recipes {req_recipes}"],
-                    412,
+                    503,
                     {"required_recipes": req_recipes},
                 )
             avail_recipes = caps.get("recipes")
@@ -3745,7 +3751,7 @@ def make_handler(manager: NSparkLabManager):
                         conn.request(method, base + path_and_query, headers=fwd_headers)
 
                 resp = conn.getresponse()
-                if receipt_request_id is not None and resp.status == 201:
+                if receipt_request_id is not None and resp.status in (200, 201):
                     receipt = resp.getheader(DELIVERY_RECEIPT_HEADER)
                     if receipt is not None:
                         manager._remember_publication(target_id, receipt_request_id, receipt)
@@ -3755,7 +3761,7 @@ def make_handler(manager: NSparkLabManager):
                                 manager.req_custody[receipt_request_id]["updated_at"] = utc_now()
                                 manager._save_state()
                 self.send_response(resp.status)
-                for h in ("Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "X-Partial-Size"):
+                for h in ("Content-Type", "Content-Length", "Accept-Ranges", "Content-Range", "X-Partial-Size", "Retry-After"):
                     val = resp.getheader(h)
                     if val is not None:
                         self.send_header(h, val)
@@ -3775,8 +3781,8 @@ def make_handler(manager: NSparkLabManager):
             dispatcher = manager.dispatcher
             if method == "PUT" and what == "package":
                 package = self._json_body()
-                if dispatcher.inbox.package(rid) != package:
-                    raise MailboxError("Request already staged with a different package")
+                if canonical(dispatcher.inbox.package(rid)) != canonical(package):
+                    raise conflict()
                 return self._send(200, dict(created=False))
             tid = manager.resolve_request_target(rid, "factory")
             if tid and method == "GET" and what == "messages":
@@ -3801,8 +3807,15 @@ def make_handler(manager: NSparkLabManager):
                 if kind == "request":
                     if meta["kind"] != "mailbox":
                         return self._error(409, "Use the delivery's original dispatch route")
-                    dispatcher.submit(rid, payload.get("body"), payload.get("files") or [])
-                    return self._send(201, dispatcher.inbox.latest(rid, "request"))
+                    candidate = "idempotency_key" in dispatcher.inbox.package(rid)
+                    try:
+                        dispatcher.submit(rid, payload.get("body"), payload.get("files") or [])
+                    except QueueFull as exc:
+                        if not candidate:
+                            raise
+                        return self._send(503, dict(code="target_busy", error=str(exc)), {"Retry-After": "5"})
+                    status = 200 if candidate else 201
+                    return self._send(status, dispatcher.inbox.latest(rid, "request"))
                 if not tid:
                     if kind == "cancel" and not payload.get("files"):
                         return self._send(201, dispatcher.cancel(rid, payload.get("body")))
@@ -3856,6 +3869,7 @@ def make_handler(manager: NSparkLabManager):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length > 0 else b""
                 pkg = json.loads(raw.decode("utf-8"))
+                key = validate_submission(pkg)
                 if "factory.kernel-profile" in ((pkg.get("lab_task") or {}).get("extensions") or {}):
                     raise ValueError("Use /v1/kernel-profiles with sealed parent evidence")
                 pkg_sha = hashlib.sha256(canonical(pkg).encode("utf-8")).hexdigest()
@@ -3863,6 +3877,8 @@ def make_handler(manager: NSparkLabManager):
                     tid = manager.req_to_target.get(request_id)
                     existing_custody = manager.req_custody.get(request_id)
                     if existing_custody and existing_custody.get("package_sha256") != pkg_sha:
+                        if key or existing_custody.get("idempotency_key"):
+                            raise conflict()
                         raise DeliveryConflictError(
                             f"Request {request_id} already exists with a different sealed package payload",
                             details={
@@ -3897,7 +3913,7 @@ def make_handler(manager: NSparkLabManager):
                             reqs = _extract_package_requirements(pkg)
                             if dispatcher.supports(reqs):
                                 created = dispatcher.stage(request_id, pkg, reqs)
-                                return self._send(201 if created else 200, dict(created=created))
+                                return self._send(201 if created and not key else 200, dict(created=created))
                         tid = manager._select_target_for_package(pkg, check_readiness=True)
                 manager._bind_request_custody(request_id, tid, pkg, published=False)
                 # The package PUT has passed Factory authentication. Persist authority
@@ -4144,12 +4160,17 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 self._send_json(404, {"error": "Not found"})
+            except SubmissionError as exc:
+                self._send(exc.status, dict(error=str(exc), code=exc.code))
             except DeliveryConflictError as exc:
                 self._send_json(exc.http_status, exc.to_dict())
             except StageError as exc:
                 self._send_json(422, {"error": str(exc), "stage": exc.stage, "code": exc.code, "details": exc.details})
             except TargetConfigError as exc:
-                self._send_json(exc.http_status, exc.to_dict())
+                if exc.http_status == 503:
+                    self._send(503, dict(exc.to_dict(), code="preflight_unready"), {"Retry-After": "5"})
+                else:
+                    self._send_json(exc.http_status, exc.to_dict())
             except QueueFull as exc:
                 self._send(429, {"error": str(exc), "code": "queue_full"}, {"Retry-After": "5"})
             except RemoteError as exc:

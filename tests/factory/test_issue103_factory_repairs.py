@@ -38,7 +38,7 @@ from jiuwenswarm.factory.node_check import NodeChecks
 from jiuwenswarm.factory.node_finalize import draft_final
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import _apply_patch, _node, plan_get
-from test_lab_manager import good_report, lab_task
+from test_lab_manager import source_report, source_task
 from test_node_kit_fixtures import RoleReviewer, judge_candidate
 
 CC = 'factory.evidence'
@@ -577,16 +577,15 @@ def test_stateful_delivery_boundary_fakes_lost_ack_transient_error_out_of_order_
         bundle_a = manager.source_bundle('t-deliv', wt_a, base, include_base=True)
         bundle_b = manager.source_bundle('t-deliv', wt_b, base, include_base=True)
 
-        stock_subj = dict(kind='stock', identity=dict(name='stock'))
         pkg_a = manager.compose(
             't-deliv',
-            lab_task(dict(stock=stock_subj, cache=bundle_a['subject'])),
+            source_task(bundle_a['subject']),
             contract_id='star-deepseek-v2',
             node_id='deliver_a',
         )['package_id']
         pkg_b = manager.compose(
             't-deliv',
-            lab_task(dict(stock=stock_subj, cache=bundle_b['subject'])),
+            source_task(bundle_b['subject']),
             contract_id='star-deepseek-v2',
             node_id='deliver_b',
         )['package_id']
@@ -631,13 +630,13 @@ def test_stateful_delivery_boundary_fakes_lost_ack_transient_error_out_of_order_
         lab.accept(req_id_b)
 
         # Out-of-order: branch B reports FIRST (Run 2C compile diagnostic)
-        rep_b_body = good_report()
+        rep_b_body = source_report()
         rep_b_body['outcome'] = 'failed'
         rep_b_body['summary'] = 'native compile rejected in tools/server/server-context.cpp:1084 (LOG_INFV missing verbosity)'
         lab.report(req_id_b, rep_b_body)
 
         # Slow branch A reports SECOND (Run 2B link diagnostic)
-        rep_a_body = good_report()
+        rep_a_body = source_report()
         rep_a_body['outcome'] = 'failed'
         rep_a_body['summary'] = 'native link rejected: undefined reference to llama_moe_cache::copy(..., bool)'
         lab.report(req_id_a, rep_a_body)

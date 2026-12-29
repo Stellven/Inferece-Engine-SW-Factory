@@ -209,16 +209,18 @@ def code_ready(system, candidate=True, **changes):
     return result, signal, release_options
 
 
-def dispatch(system, code, proposal, *, purpose='fast_screening', baseline=None, subject=None, telemetry=True, idem_key=None):
+def dispatch(system, code, proposal, *, purpose='fast_screening', baseline=None, subject=None, telemetry=True, idem_key=None, single=False):
     request = loop_request(proposal_id=proposal, idem_key=idem_key or proposal, purpose=purpose, baseline_ref=baseline,
                            requested_tests=['profile'] if purpose == 'diagnostic_profiling' else ['speed'],
                            requested_telemetry=['expert_tier'] if telemetry else [])
+    arms = dict(B='candidate') if single else dict(A='base', B='candidate')
+    subjects = {} if single else {'base': subject or code['source']['subject']}
     submitted = system['control'].submit(code['code_id'], request, lineage=lineage(),
-        arm_subjects=dict(A='base', B='candidate'), subjects={'base': subject or code['source']['subject']})
+                                         arm_subjects=arms, subjects=subjects)
     assert submitted['ack'], submitted
     # Identical retries do not enqueue a second job or duplicate packaging.
     assert submitted == system['control'].submit(code['code_id'], request, lineage=lineage(),
-        arm_subjects=dict(A='base', B='candidate'), subjects={'base': subject or code['source']['subject']})
+                                                arm_subjects=arms, subjects=subjects)
     dispatched = system['control'].dispatch_next()
     assert dispatched['ack'], dispatched
     assert system['registry'].snapshot('spark-team-a')['state'] == 'admitting_building'

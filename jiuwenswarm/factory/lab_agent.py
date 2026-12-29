@@ -49,12 +49,12 @@ import json
 import os
 from pathlib import Path
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 
+from .lab_build import run_process_group
 from .lab_device import BLUEZONE_LOCK_BUSY, GPU_BUSY, GPU_PROFILES, command_lease, device_heartbeat, dispatch_problem
 from .lab_mailbox import MailboxError, TERMINAL, canonical, default_root, now, open_mailbox, request_published
 
@@ -642,6 +642,7 @@ class CommandAdapter:
     """
     kind = 'command'
     preflight_timeout_s = 10
+    max_step_errors = 3
 
     def __init__(self, command, work_root, timeout_s=None, load_images=False, build_sources=False, build_cache=None,
                  verify_blobs=False, recover_command=None, preflight_command=None):
@@ -650,6 +651,7 @@ class CommandAdapter:
         self.verify_blobs = verify_blobs
         self.recover_command = recover_command
         self.preflight_command = preflight_command
+        self._step_errors = {}
 
     def _preflight_problem(self, package, profile):
         if self.preflight_command is None:
@@ -699,26 +701,18 @@ class CommandAdapter:
     def _recover(self, request_id):
         if self.recover_command:
             argv = [part.replace('{request_id}', request_id) for part in shlex.split(self.recover_command)]
-            subprocess.run(argv, check=True, timeout=60)
+            if not argv:
+                raise ValueError('Lab recovery command is empty')
+            run_process_group(argv, check=True, timeout=60)
 
     @staticmethod
     def _run(argv, limit, env, *, bluezone_fd=None):
-        if os.name == 'nt':
-            return subprocess.run(argv, capture_output=True, text=True, timeout=limit, env=env)
         pass_fds = ()
-        if bluezone_fd is not None:
+        if bluezone_fd is not None and os.name != 'nt':
             env = dict(env, FACTORY_LAB_BLUEZONE_LEASE_FD=str(bluezone_fd))
             pass_fds = (bluezone_fd,)
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                              start_new_session=True, env=env, pass_fds=pass_fds) as process:
-            try:
-                stdout, stderr = process.communicate(timeout=limit)
-                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
-            finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        # A worker handling SIGTERM needs time to tear down its own nested sessions.
+        return run_process_group(argv, timeout=limit, text=True, env=env, pass_fds=pass_fds, grace=5)
 
     @contextmanager
     def target_slot(self, lab):
@@ -750,8 +744,20 @@ class CommandAdapter:
         _atomic_write(work / 'command-state.json', dict(package_id=package['package_id'], phase=phase, **fields))
         _fsync_dir(work)
 
-    def _fail_command(self, agent, request_id, package, work, reason):
-        self._recover(request_id)
+    def _fail_command(self, agent, request_id, package, work, reason, *, cancelling=False):
+        try:
+            self._recover(request_id)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            # Never publish the recovery command line or its private output.
+            detail = type(exc).__name__
+            if isinstance(exc, subprocess.CalledProcessError):
+                detail = f'exit status {exc.returncode}'
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                detail = f'timed out after {exc.timeout} s'
+            reason = f'{reason}. Lab recovery failed ({detail})'
+        else:
+            if cancelling:
+                return agent.cancelled(request_id)
         self._checkpoint(work, package, 'finished', failure=reason)
         return agent.fail(request_id, reason)
 
@@ -810,6 +816,33 @@ class CommandAdapter:
                 raise
             return agent.fail(request_id, 'lab command wrote an invalid report', [str(exc)[:1000]])
 
+    def _exhausted(self, request_id):
+        return self._step_errors.get(request_id, (0, None))[0] >= self.max_step_errors
+
+    def _handle_error(self, agent, request_id, exc, *, selected):
+        """Count local failures and keep a terminal decision pending across mailbox outages."""
+        from .lab_http import RemoteError
+
+        count, error = self._step_errors.get(request_id, (0, None))
+        if count < self.max_step_errors:
+            if isinstance(exc, (ConnectionError, TimeoutError)) or isinstance(exc, RemoteError) and exc.retryable:
+                self._step_errors.pop(request_id, None)
+                return None
+            count, error = count + 1, type(exc).__name__
+            self._step_errors[request_id] = count, error
+            if count < self.max_step_errors:
+                return None
+        # A previous POST may already have committed. If scanning failed before
+        # target matching, only the worker that accepted the request can fail it.
+        current = agent.mailbox.thread(request_id)
+        message = None
+        if (request_published(current) and current['state'] not in TERMINAL and owned(agent, current)
+                and (selected or accepted_by(current) == agent.name)):
+            retire = agent.reject if current['state'] == 'requested' else agent.fail
+            message = retire(request_id, f'Lab worker failed {count} consecutive times ({error})')
+        self._step_errors.pop(request_id, None)
+        return message
+
     def step(self, agent, request_id, package, thread):
         from .blobstore import _fsync_dir
         from .contract_v2 import _atomic_write
@@ -848,7 +881,8 @@ class CommandAdapter:
         progress = [message['body'].get('note') for message in thread['messages'] if message['type'] == 'progress']
         if status == 'cancel_requested':
             if phase == 'executing' or (phase is None and progress):
-                self._recover(request_id)
+                return self._fail_command(agent, request_id, package, work, 'Interrupted during cancellation',
+                                          cancelling=True)
             return agent.cancelled(request_id)
         if phase == 'executing' or (status == 'running' and phase != 'prepared'):
             return self._fail_command(agent, request_id, package, work,
@@ -1001,6 +1035,20 @@ def _serve_once(agent, adapter, log, observe=None):
         else:
             publish_idle = True
 
+    def handle_error(request_id, exc, *, selected=False):
+        if exc is not None:
+            log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+        if command:
+            try:
+                message = adapter._handle_error(agent, request_id, exc, selected=selected)
+            except Exception as post_error:
+                log(f'{now()} {request_id} terminal receipt error {type(post_error).__name__}')
+            else:
+                if message:
+                    log(f'{now()} {request_id} {message["type"]}')
+                    return True
+        return False
+
     candidates = []
     for row in rows:
         if row.get('state') in TERMINAL and not row.get('open_questions'):
@@ -1030,7 +1078,8 @@ def _serve_once(agent, adapter, log, observe=None):
             for question in agent.auto_answer(request_id, thread):
                 log(f'{now()} {request_id} answered {question}')
         except Exception as exc:  # One bad request never stops the lab.
-            log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+            if handle_error(request_id, exc):
+                return True
 
     if candidates:
         _, _, request_id, package, thread = min(candidates, key=lambda row: row[:3])
@@ -1041,15 +1090,20 @@ def _serve_once(agent, adapter, log, observe=None):
                 publish_idle = False
             else:
                 observe()
+        if adapter._exhausted(request_id):
+            return handle_error(request_id, None, selected=True)
         try:
             message = adapter.step(agent, request_id, package, thread)
+            adapter._step_errors.pop(request_id, None)
+        except Exception as exc:
+            if handle_error(request_id, exc, selected=True):
+                return True
+        else:
             if message:
                 if publish_idle and message['type'] == 'accepted':
                     observe(request_id)
                 log(f'{now()} {request_id} {message["type"]}')
                 return True
-        except Exception as exc:
-            log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
     if publish_idle:
         observe(None)
     return False

@@ -13,6 +13,65 @@
     "contract",
     "package_id"
   ],
+  "dependentRequired": {
+    "runtime": ["idempotency_key"],
+    "idempotency_key": ["runtime"]
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {"required": ["idempotency_key"]},
+          {"properties": {"origin": {"anyOf": [
+            {"required": ["campaign_id"]}, {"required": ["wave_id"]}, {"required": ["combo_id"]}
+          ]}}}
+        ]
+      },
+      "then": {
+        "required": ["idempotency_key", "runtime"],
+        "properties": {"origin": {"required": ["campaign_id", "wave_id", "combo_id"]}}
+      }
+    },
+    {
+      "if": {
+        "properties": {"lab_task": {"properties": {"arms": {"minProperties": 2}}}}
+      },
+      "then": {
+        "description": "Native source bundles and Spark plans require one arm. OCI releases may attach source provenance.",
+        "if": {"not": {
+          "required": ["release"],
+          "properties": {"release": {"properties": {"document": {
+            "required": ["engine"], "properties": {"engine": {"type": "object", "required": ["manifest"]}}
+          }}}}
+        }},
+        "then": {"properties": {"subjects": {"additionalProperties": {"properties": {
+          "payload": {"properties": {"format": {"not": {"const": "source-bundle"}}}}
+        }}}}},
+        "properties": {
+          "lab_task": {"properties": {"extensions": {"not": {"required": ["spark.agent-v1"]}}}}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"lab_task": {
+        "required": ["extensions"],
+        "properties": {"extensions": {"required": ["factory.wave-comparison"]}}
+      }}},
+      "then": {"properties": {"lab_task": {
+        "required": ["tests"],
+        "properties": {
+          "arms": {"minProperties": 2},
+          "tests": {"minItems": 1, "items": {
+            "required": ["arms", "compare"],
+            "properties": {
+              "arms": {"minItems": 2, "maxItems": 2, "uniqueItems": true},
+              "compare": {"type": "object", "required": ["base", "candidate"]}
+            }
+          }}
+        }
+      }}}
+    }
+  ],
   "properties": {
     "schema": {
       "const": "factory.lab-package/1",
@@ -30,14 +89,36 @@
           "type": "string",
           "description": "Owning factory task."
         },
+        "campaign_id": {"type": "string", "minLength": 1},
+        "wave_id": {"type": "string", "minLength": 1},
+        "combo_id": {"type": "string", "minLength": 1},
         "node_id": {
           "type": "string",
           "description": "Originating node when supplied."
         }
       }
     },
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "switches": {"type": "object", "additionalProperties": {"type": "boolean"}},
+        "env": {"type": "object", "additionalProperties": {"type": "string"}},
+        "launch": {"type": "object"},
+        "speculation": {"type": "object"},
+        "activation_markers": {"type": "array"}
+      }
+    },
     "lab_task": {
       "type": "object",
+      "required": ["arms"],
+      "properties": {
+        "arms": {"type": "object", "minProperties": 1, "maxProperties": 2}
+      },
       "description": "Lab task conforming to factory.lab-task/1 (lab-task-1.schema.json), with the contract digest pinned by compose. Validate that document separately."
     },
     "subjects": {

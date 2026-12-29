@@ -12,6 +12,7 @@ from jiuwenswarm.factory import release
 from jiuwenswarm.factory.blobstore import _fsync_dir, push
 from jiuwenswarm.factory.lab_device import DEVICE_TTL_S, GPU_PROFILES, memory_headroom, observation_time
 from jiuwenswarm.factory.lab_http import MailboxIO
+from jiuwenswarm.factory.lab_submission import conflict
 from jiuwenswarm.factory.lab_mailbox import (
     Mailbox, MailboxError, TERMINAL, _install, canonical, check_message, request_published,
 )
@@ -130,8 +131,8 @@ class DeviceDispatcher:
         with self.io.post_lock:
             posted = self.inbox.latest(request_id, "request")
             if posted:
-                if posted["body"] != payload["body"] or posted["files"] != payload["files"]:
-                    raise MailboxError("Request already published with a different payload")
+                if canonical([posted["body"], posted["files"]]) != canonical([payload["body"], payload["files"]]):
+                    raise conflict()
             else:
                 check_message("factory", "request", message, self.inbox.thread(request_id))
                 self.inbox._check_post_files(request_id, payload["files"])

@@ -157,6 +157,21 @@ def good_report():
                 limits=['Two repeats in this test.'])
 
 
+def source_task(subject):
+    """Single native candidate. Stock is already on the target."""
+    task = lab_task(dict(cache=subject))
+    task['arms'] = {'C3': {'subject': 'cache'}}
+    task['tests'][1]['arms'] = ['C3']
+    return task
+
+
+def source_report():
+    report = good_report()
+    report['results'] = [result for result in report['results'] if result['arm'] == 'C3']
+    report['summary'] = 'Measured C3 at 512 tokens.'
+    return report
+
+
 def test_same_task_and_idempotency_key_in_distinct_factory_runs(tmp_path, monkeypatch):
     box = Mailbox(tmp_path / 'mailbox')
     task_id, key = 'same-task', 'same-key'

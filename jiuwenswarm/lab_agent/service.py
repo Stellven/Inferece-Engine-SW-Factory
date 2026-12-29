@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .assets import canonical_bytes, digest as payload_digest, instant
+from .journal import Deferred
 from .policy import asset_digests
 from . import probe_contract
 from .evidence import manifest_digest, validate_manifest
@@ -24,8 +25,11 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
-class Deferred(RuntimeError):
-    """The target cannot safely admit or start work right now."""
+def admission_catalog(backend, deadline):
+    """An offline host can make every adapter appear unsupported. Retry before rejecting work."""
+    if not backend.doctor(deadline=deadline)["ready"]:
+        raise Deferred("Host preflight unavailable. Inspect capabilities.")
+    return backend.catalog(deadline=deadline)
 
 
 @contextlib.contextmanager
@@ -93,48 +97,34 @@ class SparkAgent:
 
     def submit(self, request):
         with self._admission:
-            # A retransmission is an identity lookup, even after a grant expires.
-            attempt = request.get("attempt_id")
-            if not isinstance(attempt, str) or not attempt:
-                raise ValueError("Missing attempt ID")
-            try:
-                previous = self.journal.get(attempt)
-            except KeyError:
-                previous = None
+            retry_of = self.policy.retry_of(request)
+            previous = self.journal.replay(request, retry_of=retry_of)
             if previous:
-                if previous["payload_sha256"] != payload_digest(request):
-                    raise ValueError("Conflicting attempt payload")
                 return previous
             if self.stopping.is_set():
-                raise Deferred("Agent is stopping")
+                raise Deferred("Agent is stopping", code="target_busy")
+            if self.journal.readiness()["state"] == "quarantined":
+                raise Deferred("Target is quarantined", code="target_quarantined")
+            attempt = request["attempt_id"]
             # Untrusted requests cannot set longer deadlines than local admission policy.
             admission_end = time.monotonic() + min(10, self.policy.config["limits"]["staging_s"])
-            with self.cache.deadline(admission_end):
-                self.policy.validate(request, self.backend.catalog(deadline=admission_end))
-                if not self.backend.doctor(deadline=admission_end)["ready"]:
-                    raise Deferred("Host preflight unavailable. Inspect capabilities.")
-                if self.journal.readiness()["state"] == "quarantined":
-                    raise Deferred("Target is quarantined")
-                if not self._space(request["budgets"]["evidence_bytes"]):
-                    raise Deferred("Insufficient evidence spool space")
-                # Pin first, so no accepted package can reference an evicted asset.
-                self.cache.pin(attempt, asset_digests(request))
             try:
-                return self.journal.submit(request, retry_of=self.policy.retry_of(request))
+                with self.cache.deadline(admission_end):
+                    self.policy.validate(request, lambda: admission_catalog(self.backend, admission_end))
+                    if not self._space(request["budgets"]["evidence_bytes"]):
+                        raise Deferred("Insufficient evidence spool space")
+                    # Pin first, so no accepted package can reference an evicted asset.
+                    self.cache.pin(attempt, asset_digests(request))
+            except TimeoutError as exc:
+                raise Deferred("Admission preflight timed out") from exc
+            try:
+                return self.journal.submit(request, retry_of=retry_of)
             except Exception:
                 self.cache.release(attempt)
                 raise
 
     def reconcile(self):
         """Called before serving, with exclusive host ownership already established."""
-        for owner in self.cache.pin_owners():
-            try:
-                self.journal.get(owner)
-            except KeyError:
-                self.journal.quarantine(
-                    "Asset pins without matching journal identity; inspect persistent storage"
-                )
-                return
         job = self.journal.active()
         if job:
             try:
@@ -145,12 +135,15 @@ class SparkAgent:
         # Even a restored or empty journal must not supersede leftover host objects.
         try:
             self.verify_spool_inventory()
-            objects = self.backend.ownership_inventory()
+            if self.backend.ownership_inventory() or any(self.scratch.iterdir()):
+                self.journal.quarantine("Unreconciled Docker or scratch objects. Inspect ownership before target reuse.")
+                return
+            # A crash between cache.pin and journal.submit leaves no attempt to recover.
+            for owner in self.cache.pin_owners():
+                if self.journal.audit_orphan_pin(owner):
+                    self.cache.release(owner)
         except (OSError, RuntimeError, ValueError, KeyError):
             self.journal.quarantine("Unable to reconcile retained evidence or runtime inventory at startup")
-        else:
-            if objects or any(self.scratch.iterdir()):
-                self.journal.quarantine("Unreconciled Docker objects. Inspect ownership before target reuse.")
 
     def verify_spool_inventory(self):
         """Compare both directions, including evidence left behind by a stale journal restore."""

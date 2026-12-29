@@ -529,15 +529,20 @@ def test_screening_thresholds_do_not_pool_different_candidate_arms(loop):
         task['arms']['C2'] = dict(subject='candidate')
         for test in task['tests']:
             test['arms'].append('C2')
-    def divergent_results(report):
-        report['results'].append(dict(report['results'][1], arm='C2', samples=[150, 150]))
-        report['checks'].append(dict(report['checks'][0], arm='C2'))
-    def baseline_results(report):
-        report['results'].append(dict(report['results'][1], arm='C2', samples=[25, 26]))
-        report['checks'].append(dict(report['checks'][0], arm='C2'))
-    initial = run(mutate_task=add_candidate, mutate_report=baseline_results)
+    # New multi-candidate admissions fail before execution. Historical measurements
+    # must still retain their per-arm cells when evaluating the frozen threshold.
+    with pytest.raises(ValueError, match='invalid_arm_count'):
+        run(mutate_task=add_candidate)
+    from jiuwenswarm.factory.lab_control.verification import _aggregate, _threshold_failures
+    rows = [dict(test_id='speed', metric='client_ttft_ms', arm=arm, samples=samples)
+            for arm, samples in [('C1', [25, 26]), ('C2', [150, 150])]]
+    cells = _aggregate(rows)
+    assert sorted(cells.values()) == [25.5, 150]
+    assert _threshold_failures(cells, {'client_ttft_ms': {'max': 100}})
+
+    initial = run()
     history.pin_baseline('reference', initial['version_id'])
-    feedback = run(baseline='reference', mutate_task=add_candidate, mutate_report=divergent_results)
+    feedback = run(baseline='reference', mutate_report=lambda report: report['results'][1].update(samples=[150, 150]))
     assert feedback['acceptance_verdict'] == 'fail'
     assert feedback['failure_class'] == 'test_failed'
     assert any('violates frozen threshold' in problem for problem in verifier.last_problems)

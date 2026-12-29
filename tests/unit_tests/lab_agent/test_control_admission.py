@@ -109,6 +109,7 @@ class ControlAdmissionTests(unittest.TestCase):
         catalog[probe_contract.ADAPTER]["available"] = True
         backend, lab = Mock(), Mock()
         backend.catalog.return_value = catalog
+        backend.doctor.return_value = {"ready": True}
         spark = SimpleNamespace(policy=policy, cache=self.cache, backend=backend)
         worker = SparkMailboxWorker(lab, spark, contract_bytes=self.contract_bytes,
                                     idempotency_key=self.idem, max_release_bytes=0)

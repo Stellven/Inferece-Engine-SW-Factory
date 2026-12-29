@@ -18,7 +18,7 @@ from jiuwenswarm.lab_agent import docker_backend
 from jiuwenswarm.lab_agent.assets import AssetCache, digest
 from jiuwenswarm.lab_agent.docker_probe import DockerProbeBackend
 from jiuwenswarm.lab_agent.evidence import Evidence
-from jiuwenswarm.lab_agent.journal import Journal
+from jiuwenswarm.lab_agent.journal import IdempotencyConflict, Journal
 from jiuwenswarm.lab_agent.policy import Policy
 from jiuwenswarm.lab_agent.probe_contract import probe_case
 from jiuwenswarm.lab_agent.service import Deferred, SparkAgent
@@ -154,7 +154,7 @@ class ProbeFailureTests(unittest.TestCase):
 
     def test_docker_unavailable_blocks_submission_and_reuse(self):
         self.mode("unavailable")
-        with self.assertRaises((ValueError, Deferred)):
+        with self.assertRaises(Deferred):
             self.submit()
         self.assertIsNone(self.agent.journal.next_job())
         self.agent.reconcile()
@@ -178,6 +178,9 @@ class ProbeFailureTests(unittest.TestCase):
             (self.paths["spool"] / self.attempt / "manifest.json").is_file()
         )
         self.request["attempt_id"] = "probe-b"
+        with self.assertRaises(IdempotencyConflict):
+            self.submit()
+        self.request.update(request_id="request-b", idempotency_key="key-b")
         with self.assertRaises(Deferred):
             self.submit()
 

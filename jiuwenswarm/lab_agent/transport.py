@@ -13,11 +13,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .evidence import CHUNK, MAX_METADATA, manifest_digest, relative_name, validate_manifest
-from .journal import check_name
-from .service import Deferred
+from .journal import Deferred, IdempotencyConflict, check_name
+from .policy import InvalidSubmission
 
 MAX_BODY = 1024 * 1024
 ROLES = {"control", "reader", "receipt"}
+RETRY_AFTER = "5"
+_BUSY_BODY = b'{"code":"target_busy","error":"All control connections in use"}'
+_BUSY_REPLY = (
+    "HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    f"Content-Length: {len(_BUSY_BODY)}\r\nRetry-After: {RETRY_AFTER}\r\n"
+    "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+).encode("ascii") + _BUSY_BODY
 
 
 def decode(raw):
@@ -55,7 +62,14 @@ class ControlServer(ThreadingHTTPServer):
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
+            # No handler thread is available. Do not read a request on the accept loop.
+            try:
+                request.settimeout(0.1)
+                request.sendall(_BUSY_REPLY)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
             return
         try:
             request.settimeout(10)
@@ -81,6 +95,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if status == 503:
+            self.send_header("Retry-After", RETRY_AFTER)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -95,8 +111,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "File unavailable"})
         except PermissionError:
             self.reply(403, {"error": "Permission denied"})
+        except IdempotencyConflict as exc:
+            self.reply(409, {"code": "idempotency_conflict", "error": str(exc)})
+        except InvalidSubmission as exc:
+            self.reply(400, {"code": exc.code, "error": str(exc)[:256]})
         except Deferred as exc:
-            self.reply(503, {"error": str(exc)})
+            self.reply(503, {"code": exc.code, "error": str(exc)})
         except (ValueError, TypeError, OverflowError, RecursionError) as exc:
             self.reply(400, {"error": str(exc)[:256]})
         except Exception:

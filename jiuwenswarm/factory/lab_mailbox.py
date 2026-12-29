@@ -537,18 +537,31 @@ class Mailbox:
     # ---- writing ----------------------------------------------------------------------
     def open_request(self, request_id, package):
         """Write the package once. Re-opening with the same package is a no-op."""
+        from .lab_submission import conflict, validate_submission
+
         directory = self._dir(request_id)
-        data = (canonical(package) + '\n').encode('utf-8')
+        encoded = canonical(package).encode('utf-8')
+        data = encoded + b'\n'
         target = directory / 'package.json'
-        if target.is_file():
-            if target.read_bytes() != data:
-                raise MailboxError('Lab request id already names a different package')
-            return False
+        if target.is_file() and target.read_bytes() != data:
+            raise conflict()
+        # Reserve every request before the atomic install, including legacy PUTs.
+        # A labreq- ID cannot alias a candidate key (32 hex digits). Committing
+        # first lets only identical retries reach _install after a crash or race.
+        key = validate_submission(package) or request_id
+        digest = hashlib.sha256(encoded).hexdigest()
+        with self._queue_transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS candidate_keys (
+                key TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL)""")
+            db.execute('INSERT OR IGNORE INTO candidate_keys VALUES (?, ?, ?)', (key, request_id, digest))
+            row = db.execute('SELECT key, sha256 FROM candidate_keys WHERE request_id=?', (request_id,)).fetchone()
+            if row is None or tuple(row) != (key, digest):
+                raise conflict()
         try:
             _install(directory, 'package.json', data)
         except FileExistsError:
             if target.read_bytes() != data:
-                raise MailboxError('Lab request id already names a different package') from None
+                raise conflict() from None
             return False
         return True
 
@@ -821,6 +834,15 @@ class Mailbox:
             self._verified.add(key)
         return path
 
+    def _request_replay(self, thread, body, files):
+        if not request_published(thread) or not self.package(thread['request_id']).get('idempotency_key'):
+            return None
+        from .lab_submission import conflict
+        original = next(m for m in thread['messages'] if m['type'] == 'request')
+        if canonical([original['body'], original['files']]) != canonical([body or {}, files]):
+            raise conflict()
+        return original
+
     def post(self, request_id, sender, kind, body=None, files=()):
         """Append one message and return it. Checks the sender, the state and the files first."""
         directory = self._dir(request_id)
@@ -831,7 +853,10 @@ class Mailbox:
                 # Leave recovery intents only for an admissible, fully staged send.
                 if (directory / 'closed-unclaimed').is_file():
                     raise QueueClaimError('Delivery closed before claim')
-                check_message(sender, kind, body, self.thread(request_id))
+                thread = self.thread(request_id)
+                if replay := self._request_replay(thread, body, files):
+                    return replay
+                check_message(sender, kind, body, thread)
                 self._check_post_files(request_id, files)
                 canonical(dict(body=body, files=files)).encode('utf-8')
                 db.execute('''INSERT OR IGNORE INTO publishing(request_id)
@@ -850,6 +875,8 @@ class Mailbox:
                 row = db.execute('SELECT readiness FROM deliveries WHERE request_id = ?', (request_id,)).fetchone()
                 if row is not None and row['readiness'] == 'waiting_prep':
                     raise QueueClaimError('Delivery is waiting for preparation')
+            if publication and (replay := self._request_replay(thread, body, files)):
+                return replay
             check_message(sender, kind, body, thread)
             if kind == 'report' and body and body.keys() & {'request_id', 'package_id', 'lab_task_id'}:
                 check_report_destination(request_id, self.package(request_id), body)

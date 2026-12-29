@@ -499,3 +499,16 @@ def test_register_target_accepts_custom_inventory(tmp_path, lock_dir):
     assert done.assigned_gpus == (GPU1,)
     assert done.receipt == {'profile': target.target_id}
     json.dumps(dispatcher.status())
+
+
+def test_wave_candidate_retry_is_bound_before_lease(tmp_path, lock_dir):
+    dispatcher = default_dispatcher(factory_home=tmp_path)
+    payload = dict(combo_id='choice', head_tree='a' * 40, runtime={'env': {}, 'launch': {}})
+    job = enqueue(dispatcher, 'wave', payload=payload)
+    assert enqueue(dispatcher, 'wave', payload=dict(payload, runtime={'launch': {}, 'env': {}})) == job
+    with pytest.raises(ValueError, match='idempotency_conflict'):
+        enqueue(dispatcher, 'wave', payload=dict(payload, package_id='changed'))
+    with pytest.raises(ValueError, match='invalid_runtime_schema'):
+        enqueue(dispatcher, 'wave', payload=dict(payload, runtime={'unknown': True}))
+    assert dispatcher.status()['active_leases'] == {}
+    assert dispatcher.status()['queue_depth'] == 1

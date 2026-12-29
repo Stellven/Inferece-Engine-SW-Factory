@@ -3,6 +3,7 @@
 2) Consistent physical-device ID across measurement-record.json and SQLite index (keeping routing name in target_id).
 3) Optional diagnostic tests discovery (GET /v1/experiments, GET /v1/diagnostics) and standalone execution via POST /v1/experiments.
 """
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 
@@ -99,14 +101,12 @@ def test_optional_profiler_failures_preserve_completed_baseline_report(tmp_path,
     def broken_launch(*a, **kw):
         raise PermissionError("profiler launch denied")
 
-    class BrokenCleanup:
-        returncode = None
-        def poll(self):
-            return None
-        def terminate(self):
-            raise OSError("profiler cleanup failed")
+    @contextmanager
+    def broken_cleanup(*a, **kw):
+        yield SimpleNamespace(poll=lambda: None, termination_requested=True)
+        raise OSError("profiler cleanup failed")
 
-    monkeypatch.setattr(sca.subprocess, "Popen", broken_launch if failure == "launch" else lambda *a, **kw: BrokenCleanup())
+    monkeypatch.setattr(sca, "process_group", broken_launch if failure == "launch" else broken_cleanup)
     monkeypatch.setattr(sca, "http_json", lambda *a, **kw: (200, {"status": "ok"}))
     monkeypatch.setattr(sca, "_run_completion_request", lambda *a, **kw: {})
     assert sca.main() == 0
@@ -134,20 +134,13 @@ def test_profiler_requires_current_capture_and_expected_exit(tmp_path, monkeypat
         "total_request_duration_ms": 42.0, "client_ttft_ms": 10.0, "server_prompt_eval_ms": 5.0,
     })
 
-    class Profiler:
-        def __init__(self, cmd, **kw):
-            self.returncode = None
-            self.prefix = Path(cmd[cmd.index("-o") + 1])
-        def poll(self):
-            return self.returncode
-        def terminate(self):
-            if capture:
-                self.prefix.with_suffix(".nsys-rep").write_bytes(b"current capture")
-            self.returncode = exit_code
-        def wait(self, timeout):
-            return self.returncode
+    @contextmanager
+    def profiler(cmd, **kw):
+        yield SimpleNamespace(poll=lambda: None, returncode=exit_code, termination_requested=True, killed=False)
+        if capture:
+            Path(cmd[cmd.index("-o") + 1]).with_suffix(".nsys-rep").write_bytes(b"current capture")
 
-    monkeypatch.setattr(sca.subprocess, "Popen", Profiler)
+    monkeypatch.setattr(sca, "process_group", profiler)
     result = sca._run_nsys_profile_diagnostic(
         llama_bin=binary, model_path=model, prompt="hello", n_predict=4, ngl=0, context=128,
         extra=(), env=None, files_dir=tmp_path, stream=True,
@@ -1209,34 +1202,18 @@ def test_p1_6_and_p2_1_nsys_requires_clean_capture_and_honors_budget(tmp_path, m
 
     monkeypatch.setattr(sca, "_run_completion_request", fake_req)
 
+    @contextmanager
+    def profiler(cmd, **kwargs):
+        yield SimpleNamespace(poll=lambda: None, returncode=-9 if killed else 0,
+                              termination_requested=True, killed=killed)
+        if capture:
+            Path(cmd[cmd.index("-o") + 1]).with_suffix(".nsys-rep").write_bytes(b"NSYS-CAPTURE-DATA")
+
     # Case A: nsys exits without writing any .nsys-rep capture (only log exists) -> MUST fail!
-    class FakeProc:
-        def __init__(self, *, timeout_on_wait=False, write_rep=False, rep_path=None):
-            self.returncode = None
-            self._timeout = timeout_on_wait
-            self._write_rep = write_rep
-            self._rep_path = rep_path
-
-        def poll(self):
-            return self.returncode
-
-        def terminate(self):
-            if not self._timeout:
-                if self._write_rep and self._rep_path is not None:
-                    self._rep_path.write_bytes(b"NSYS-CAPTURE-DATA")
-                self.returncode = 0
-
-        def wait(self, timeout=None):
-            if self._timeout and self.returncode is None:
-                raise subprocess.TimeoutExpired("nsys", timeout or 1)
-            return self.returncode
-
-        def kill(self):
-            self.returncode = -9
-
+    killed, capture = False, False
     files_a = tmp_path / "nsys-a"
     files_a.mkdir()
-    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(write_rep=False))
+    monkeypatch.setattr(sca, "process_group", profiler)
     res_no_cap = sca._run_nsys_profile_diagnostic(
         llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=48,
         ngl=99, context=2048, extra=(), env=None, files_dir=files_a, stream=True,
@@ -1247,7 +1224,7 @@ def test_p1_6_and_p2_1_nsys_requires_clean_capture_and_honors_budget(tmp_path, m
     # Case B: nsys hangs on terminate and must be killed -> MUST fail even if partial file exists!
     files_b = tmp_path / "nsys-b"
     files_b.mkdir()
-    monkeypatch.setattr(sca.subprocess, "Popen", lambda *a, **kw: FakeProc(timeout_on_wait=True))
+    killed, capture = True, True
     res_killed = sca._run_nsys_profile_diagnostic(
         llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=16,
         ngl=99, context=2048, extra=(), env=None, files_dir=files_b, stream=True,
@@ -1258,9 +1235,7 @@ def test_p1_6_and_p2_1_nsys_requires_clean_capture_and_honors_budget(tmp_path, m
     # Case C: nsys finalizes cleanly and produces nonempty .nsys-rep -> completed, log excluded from report_files!
     files_c = tmp_path / "nsys-c"
     files_c.mkdir()
-    def capture_proc(cmd, **kwargs):
-        return FakeProc(write_rep=True, rep_path=Path(cmd[cmd.index("-o") + 1]).with_suffix(".nsys-rep"))
-    monkeypatch.setattr(sca.subprocess, "Popen", capture_proc)
+    killed, capture = False, True
     res_ok = sca._run_nsys_profile_diagnostic(
         llama_bin=fake_bin, model_path=fake_model, prompt="hi", n_predict=24,
         ngl=99, context=2048, extra=(), env=None, files_dir=files_c, stream=True,

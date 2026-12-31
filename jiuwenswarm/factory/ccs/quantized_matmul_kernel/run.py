@@ -1,4 +1,5 @@
 """Static verification of a quantized matmul kernel builder diff."""
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -20,19 +21,29 @@ STATS_FIELDS = ('calls', 'vector_path', 'tile_path', 'fallback_path', 'switch_ch
 HOT_PATH = True
 ALLOWED_PATHS = {
     "ggml/src/ggml-cuda/ggml-cuda.cu",
-    "ggml/src/ggml-cuda/mmq-config-blackwell.cuh",
-    "ggml/src/ggml-cuda/mmq.cu",
     "ggml/src/ggml-cuda/mmvq.cu",
     "ggml/src/ggml-cuda/mmvq.cuh",
+    "ggml/src/ggml-cuda/mmq.cu",
+    "ggml/src/ggml-cuda/mmq.cuh",
+    "ggml/src/ggml-cuda/mmq-few.cu",
+    "ggml/src/ggml-cuda/mmq-few.cuh",
+    "ggml/src/ggml-cuda/mmq-config-blackwell.cuh",
+    "ggml/src/ggml-cuda/mmq-load-tiles.cuh",
     "ggml/src/ggml-cuda/qmm-switch.cuh",
 }
+ALLOWED_GLOBS = (
+    "ggml/src/ggml-cuda/template-instances/mmq-instance-*.cu",
+)
 ARM64_CPU_PATHS = {
     "ggml/src/ggml-cpu/arch/arm/quants.c",
     "ggml/src/ggml-cpu/ggml-cpu.c",
 }
 X86_CPU_PATH = "ggml/src/ggml-cpu/arch/x86/quants.c"
-# Paths the component must not edit even when a work order is broad.
-PROTECTED = re.compile(r"^(?:src/|include/|tools/|common/|ggml/include/|ggml/src/(?!ggml-cuda/)|ggml/src/ggml-cuda/(?:vecdotq|convert|common|fattn|mmid|mmvf|mmq-vec-dot|mmq-load-tiles|quantize)[^/]*$)")
+# Paths the component must not edit (tests/evals, core engine outside ggml-cuda, reference dequant/dot helpers).
+PROTECTED = re.compile(
+    r"^(?:tests/|benchmarks/|src/|include/|tools/|common/|ggml/include/|ggml/src/(?!ggml-cuda/)|"
+    r"ggml/src/ggml-cuda/(?:vecdotq|convert|common|fattn|mmid|mmvf|mmq-vec-dot|quantize)[^/]*$)"
+)
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp"}
 SYNTAX_SUFFIXES = {'.cuh', '.h', '.cpp'}
 INCLUDE_DIRS = ("src", "include", "ggml/include", "ggml/src", "common", "tools/server", "vendor")
@@ -291,7 +302,13 @@ def verify(inputs):
 
     record("high_churn_signatures", "info", signature_changes(patch))
     allowed = {"arm64_cpu": ARM64_CPU_PATHS, "x86_64_cpu": {X86_CPU_PATH}}.get(target, ALLOWED_PATHS)
-    forbidden = sorted(paths - allowed)
+    if target == "cuda":
+        forbidden = sorted(
+            p for p in paths
+            if p not in allowed and not any(fnmatchcase(p, pat) for pat in ALLOWED_GLOBS)
+        )
+    else:
+        forbidden = sorted(paths - allowed)
     record("allowed_paths", "fail" if forbidden else "pass", forbidden or sorted(paths))
     if target == "arm64_cpu":
         kernel_path = "ggml/src/ggml-cpu/arch/arm/quants.c"
@@ -357,16 +374,19 @@ def verify(inputs):
 
 DOMAIN_HOOK_PATTERNS = (
     'ggml_cuda_op_mul_mat_vec_q',
+    'ggml_cuda_should_use_mmvq',
+    'get_mmvq_mmid_max_batch',
     'ggml_cuda_mul_mat_id',
-    'ggml_cuda_op_mul_mat_q',
-    'ggml_mul_mat_id',
+    'ggml_cuda_mul_mat_q',
+    'ggml_cuda_should_use_mmq',
+    'ggml_cuda_mul_mat_q_few',
+    'ggml_cuda_should_use_mmq_few',
+    'MMVQ_MAX_BATCH_SIZE',
+    'BLACKWELL_MMA_AVAILABLE',
     'mmvq',
     'mmq',
-    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'get_mmvq_mmid_max_batch',
-    'GGML_TYPE_Q2_K',
-    'vec_dot_iq2_xs_q8_1', 'vec_dot_mxfp4_q8_1',
-    'ggml_vec_dot_iq2_xs_q8_K', 'ggml_vec_dot_mxfp4_q8_0',
-    'ggml_compute_forward_mul_mat_id_one_chunk',
+    'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'GGML_TYPE_Q2_K',
+    'GGML_TYPE_Q4_K', 'GGML_TYPE_Q8_0',
     'sm_121',
     'LLAMA_QMM_SWITCH',
 )

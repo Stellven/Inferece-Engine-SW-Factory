@@ -79,28 +79,113 @@ def _is_granite_identity(*values: str | None) -> bool:
     return False
 
 
-def _profile_payload_identity(data: dict) -> tuple[set[str], bool]:
-    """Return ``(normalized_identity_tokens, has_granite_or_ssm_marker)`` from an op profile JSON."""
-    tokens: set[str] = set()
+_PROFILE_QUANT_SUFFIX_RE = re.compile(
+    r'(?:[-_.](?:qad|iq\d+_[a-z0-9_]+|q\d+_[a-z0-9_]+|q\d+|mxfp\d+|nvfp\d+|fp\d+|bf\d+|f\d+))+$',
+    re.IGNORECASE,
+)
+_PROFILE_SIZE_TOKEN_RE = re.compile(r'(?<![a-z0-9])a?\d+(?:\.\d+)?[bm](?![a-z0-9])')
+_BENIGN_MODEL_VARIANT_SUFFIXES = frozenset({'instruct', 'chat', 'base', 'it', 'hf', 'v1', 'v2'})
+
+
+def _model_base_slug(value: str | None) -> str:
+    raw = str(value or '').strip()
+    if not raw:
+        return ''
+    if '/' in raw or '\\' in raw:
+        tail = raw.replace('\\', '/').rstrip('/').rsplit('/', 1)[-1]
+        if raw.lower().startswith('model/') and raw.count('/') == 1:
+            raw = tail
+        elif tail.lower().endswith('.gguf') or '/' in raw or '\\' in raw:
+            raw = tail
+    if raw.lower().endswith('.gguf'):
+        raw = raw[:-5]
+    slug = _normalize_profile_token(raw)
+    while slug:
+        stripped = _PROFILE_QUANT_SUFFIX_RE.sub('', slug).strip('.-_')
+        if stripped == slug:
+            break
+        slug = stripped
+    return slug
+
+
+def _extract_command_model_arg(command: str) -> str | None:
+    """Extract only the model path passed to ``-m`` / ``--model`` (never scan executable names)."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = command.split()
+    if len(argv) <= 1:
+        return None
+    args = argv[1:]
+    for idx, tok in enumerate(args):
+        if tok in ('-m', '--model') and idx + 1 < len(args):
+            return args[idx + 1]
+        if tok.startswith('--model='):
+            return tok.split('=', 1)[1]
+        if tok.startswith('-m='):
+            return tok.split('=', 1)[1]
+    return None
+
+
+def _model_slugs_compatible(req_slug: str, prof_slug: str) -> bool:
+    r_base = _model_base_slug(req_slug)
+    p_base = _model_base_slug(prof_slug)
+    if not r_base or not p_base:
+        return False
+    if r_base == p_base:
+        return True
+    r_sizes = _PROFILE_SIZE_TOKEN_RE.findall(r_base)
+    p_sizes = _PROFILE_SIZE_TOKEN_RE.findall(p_base)
+    if (r_sizes or p_sizes) and set(r_sizes) != set(p_sizes):
+        return False
+    r_parts = [p for p in re.split(r'[-_]+', r_base) if p]
+    p_parts = [p for p in re.split(r'[-_]+', p_base) if p]
+    shorter, longer = (r_parts, p_parts) if len(r_parts) <= len(p_parts) else (p_parts, r_parts)
+    if len(shorter) >= 2 and longer[:len(shorter)] == shorter:
+        tail = set(longer[len(shorter):])
+        if tail and tail <= _BENIGN_MODEL_VARIANT_SUFFIXES:
+            return True
+    return False
+
+
+def _profile_payload_identity(data: dict) -> tuple[set[str], set[str], bool]:
+    """Return ``(model_slugs, arch_tokens, has_granite_or_ssm_marker)`` from an op profile JSON."""
+    model_slugs: set[str] = set()
+    arch_tokens: set[str] = set()
     granite_marker = False
-    for key in ('model_id', 'model', 'model_name', 'architecture', 'arch'):
+    for key in ('model_id', 'model', 'model_name'):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            slug = _model_base_slug(val)
+            if slug:
+                model_slugs.add(slug)
+            if _is_granite_identity(val):
+                granite_marker = True
+    for key in ('architecture', 'arch'):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             norm = _normalize_profile_token(val)
             if norm:
-                tokens.add(norm)
+                arch_tokens.add(norm)
             if _is_granite_identity(val):
                 granite_marker = True
-    for key in ('command', 'model_path', 'checkpoint', 'notes'):
+    for key in ('model_path', 'checkpoint'):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
-            low = val.lower()
-            if 'granite' in low:
+            slug = _model_base_slug(val)
+            if slug:
+                model_slugs.add(slug)
+            if _is_granite_identity(val):
                 granite_marker = True
-                tokens.add('granite')
-            for fam in ('lfm2.5', 'lfm2', 'qwen2.5', 'qwen2', 'qwen3', 'mimo', 'llama', 'deepseek'):
-                if fam in low:
-                    tokens.add(fam)
+    cmd = data.get('command')
+    if isinstance(cmd, str) and cmd.strip():
+        cmd_model = _extract_command_model_arg(cmd)
+        if cmd_model:
+            slug = _model_base_slug(cmd_model)
+            if slug:
+                model_slugs.add(slug)
+            if _is_granite_identity(cmd_model):
+                granite_marker = True
     top_ops = data.get('top_ops')
     if isinstance(top_ops, list):
         for row in top_ops:
@@ -109,7 +194,7 @@ def _profile_payload_identity(data: dict) -> tuple[set[str], bool]:
                 if 'SSM_SCAN' in op or 'MAMBA' in op:
                     granite_marker = True
                     break
-    return tokens, granite_marker
+    return model_slugs, arch_tokens, granite_marker
 
 
 def _profile_matches_model(
@@ -128,11 +213,11 @@ def _profile_matches_model(
     if not isinstance(data, dict):
         return False, f'CUDA op profile {path.name} is not a JSON object; op profile omitted.'
 
-    req_slug = _normalize_profile_token(model_id)
+    req_slug = _model_base_slug(model_id)
     req_arch = _normalize_profile_token(arch)
     req_quant = _normalize_profile_token(quant)
     req_is_granite = _is_granite_identity(model_id, arch)
-    tokens, has_ssm_or_granite = _profile_payload_identity(data)
+    model_slugs, arch_tokens, has_ssm_or_granite = _profile_payload_identity(data)
 
     # Check quant mismatch only when profile explicitly declares a quant.
     prof_quant = _normalize_profile_token(data.get('quant'))
@@ -142,12 +227,19 @@ def _profile_matches_model(
             f'not {quant!r}; op profile omitted.'
         )
 
-    if tokens or has_ssm_or_granite:
+    if model_slugs or arch_tokens or has_ssm_or_granite:
         if req_is_granite:
-            if has_ssm_or_granite or any('granite' in tok for tok in tokens) or (req_slug and req_slug in tokens):
+            if model_slugs:
+                if any('granite' in slug or (req_slug and _model_slugs_compatible(req_slug, slug)) for slug in model_slugs):
+                    return True, None
+                return False, (
+                    f'Staged CUDA op profile {path.name} belongs to another model ({sorted(model_slugs)}); '
+                    'op profile omitted.'
+                )
+            if has_ssm_or_granite or any('granite' in tok for tok in arch_tokens):
                 return True, None
             return False, (
-                f'Staged CUDA op profile {path.name} belongs to another model ({sorted(tokens)}); '
+                f'Staged CUDA op profile {path.name} belongs to another model ({sorted(arch_tokens)}); '
                 'op profile omitted.'
             )
         if has_ssm_or_granite and 'ssm' not in req_arch and 'mamba' not in req_arch:
@@ -155,9 +247,14 @@ def _profile_matches_model(
                 f'Skipped mismatched Granite/SSM CUDA op profile {path.name} for {model_id or arch or "selected model"}; '
                 'no model-matched op profile staged.'
             )
-        if req_slug and any(req_slug in tok or tok in req_slug for tok in tokens):
-            return True, None
-        if req_arch and any(req_arch == tok for tok in tokens):
+        if model_slugs:
+            if req_slug and any(_model_slugs_compatible(req_slug, slug) for slug in model_slugs):
+                return True, None
+            return False, (
+                f'Skipped mismatched CUDA op profile {path.name} ({sorted(model_slugs)}) '
+                f'for {model_id or arch or "selected model"}; no model-matched op profile staged.'
+            )
+        if req_arch and req_arch in arch_tokens:
             return True, None
         return False, (
             f'Skipped mismatched CUDA op profile {path.name} for {model_id or arch or "selected model"}; '
@@ -185,7 +282,10 @@ def _resolve_op_profile(
     meta = model_meta if isinstance(model_meta, dict) else {}
     model_id = str(meta.get('model_id') or spec.get('model_id') or '').strip()
     arch = str(meta.get('architecture') or meta.get('arch') or '').strip()
-    quant = str(spec.get('weight_quant') or meta.get('quant') or '').strip()
+    raw_spec_quant = str(spec.get('weight_quant') or '').strip()
+    if raw_spec_quant.lower() in {'auto', 'unspecified'}:
+        raw_spec_quant = ''
+    quant = raw_spec_quant or str(meta.get('quant') or '').strip()
     if quant.lower() in {'auto', 'unspecified'}:
         quant = ''
     target = str(spec.get('target_profile') or BLUEZONE).strip() or BLUEZONE
@@ -196,6 +296,7 @@ def _resolve_op_profile(
 
     env_raw = (os.environ.get('FACTORY_BLUEZONE_OP_PROFILE') or '').strip()
     env_path = Path(env_raw).expanduser().resolve() if env_raw else None
+    default_legacy = (Path(root) / 'op_profile_sm89.json').resolve()
 
     search_dirs: list[Path] = []
     if env_path is not None and env_path.is_dir():
@@ -205,8 +306,24 @@ def _resolve_op_profile(
     slug = _normalize_profile_token(model_id)
     q_slug = _normalize_profile_token(quant)
     q_variants = list(dict.fromkeys(v for v in (q_slug, q_slug.replace('-', '_'), q_slug.replace('_', '-')) if v))
+    allow_unlabelled = not slug and not arch
+    last_diag: str | None = None
 
-    # 1. Model(+quant)-scoped files take highest precedence.
+    # 1. Explicit non-legacy FACTORY_BLUEZONE_OP_PROFILE file override takes precedence when compatible.
+    if env_path is not None and env_path.is_file() and env_path != default_legacy:
+        ok, diag = _profile_matches_model(
+            env_path,
+            model_id=model_id,
+            arch=arch,
+            quant=quant,
+            allow_unlabelled_granite_default=allow_unlabelled,
+        )
+        if ok:
+            return env_path, None
+        if diag:
+            last_diag = diag
+
+    # 2. Model(+quant)-scoped files take precedence over legacy op_profile_sm89.json.
     if slug:
         scoped_names: list[str] = []
         for qv in q_variants:
@@ -232,16 +349,13 @@ def _resolve_op_profile(
                         return cand, None
                     return None, diag
 
-    # 2. Explicit env file or legacy root/op_profile_sm89.json — only if compatible with requested model.
+    # 3. Legacy root/op_profile_sm89.json (or env pointing to it) — only if compatible with requested model.
     legacy_candidates: list[Path] = []
-    if env_path is not None and env_path.is_file():
+    if env_path is not None and env_path.is_file() and env_path == default_legacy:
         legacy_candidates.append(env_path)
-    default_legacy = (Path(root) / 'op_profile_sm89.json').resolve()
-    if default_legacy.is_file() and default_legacy not in legacy_candidates:
+    elif default_legacy.is_file():
         legacy_candidates.append(default_legacy)
 
-    allow_unlabelled = not slug and not arch
-    last_diag: str | None = None
     for cand in legacy_candidates:
         ok, diag = _profile_matches_model(
             cand,
@@ -2207,10 +2321,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         feedback=feedback,
         has_cuda_profile=has_cuda_profile,
     )
+    profile_sha256 = hashlib.sha256(profile_bytes).hexdigest() if profile_bytes is not None else None
     if managed:
         request_sha = hashlib.sha256(encoded(dict(
             request=spec,
-            profile_sha256=hashlib.sha256(profile_bytes).hexdigest() if profile_bytes is not None else None,
+            profile_sha256=profile_sha256,
             enrollment=enrollment,
         )).encode()).hexdigest()
     ready = deque()
@@ -2543,7 +2658,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              **({'cell': row['cell']} if measured else {})}
             for row in deliveries
         ],
-        'pipeline': provenance, 'profile_sha256': hashlib.sha256(profile_bytes).hexdigest(),
+        'pipeline': provenance, 'profile_sha256': profile_sha256,
     }
     if 'attempt_id' in spec:
         handoff['attempt_id'] = spec['attempt_id']

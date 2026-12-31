@@ -499,10 +499,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     provenance = validate_verified_graph(graph)
     compiler_version = graph.get('compiler_version', 'builtin')
     if compiler_version != 'builtin':
-        from . import planner_versions
-        if not isinstance(compiler_version, str):
-            raise ValueError('Invalid planner compiler version')
-        planner_versions.pinned(compiler_version)
+        raise ValueError('Invalid planner compiler version')
     contract_doc, source_contract_bytes = _read(plan_dir / 'contract.json')
     _, plan_bytes = _read(plan_dir / 'plan.json')
     task_doc, source_task_bytes = _read(plan_dir / 'task.json')

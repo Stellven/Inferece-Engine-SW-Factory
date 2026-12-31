@@ -72,7 +72,6 @@ def test_live_ir_recorder_and_cross_run_hill_climb_svg(tmp_path):
         node_triads=[{"node_id": "n1_select", "bound_cc": "scheduler.select_cdr_wave", "actor": "Selected 3", "checker": "budget ok", "verifier": "APPROVED", "status": "APPROVED"}],
         code_diffs=[{"candidate_id": "moe_fuse", "bound_cc": "backend.build_moe_block_fuser", "file_summary": "ggml-cuda.cu", "loc_added": 48, "loc_removed": 6, "diff_excerpt": "@@ -10,3 +10,5 @@\n+__global__ void fused_moe_silu() {}\n-old_call();"}],
     )
-    rec.record_rsi_rationale("RSI selected moe_fuse + Q2_K for Run 5.2 carryover.")
     (w1 / "run5-1-leaderboard.json").write_text(json.dumps({"results": [
         {"id": "stock", "quant": "Q4_K_M", "fresh_decode_mean": 295.0, "vram_peak_mib": 4900, "parity_vs_quant_stock": True},
         {"id": "moe_fuse__Q2_K", "quant": "Q2_K", "fresh_decode_mean": 390.0, "vram_peak_mib": 3100, "parity_vs_quant_stock": True, "speedup_vs_same_gpu_stock": 1.32, "ci95_vs_same_gpu_stock": [1.30, 1.34]},

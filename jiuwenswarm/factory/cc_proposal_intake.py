@@ -1,7 +1,6 @@
-"""Author a bounded experimental CC intake from one Scheduler-admitted RSI request."""
+"""Author a bounded experimental CC intake from one Scheduler-admitted request."""
 from . import cc_factory as factory
 from . import cc_factory_program as program
-from . import rsi_cc_requests
 from .store import Store, encoded
 
 
@@ -22,7 +21,7 @@ INSTRUCTION = (
 
 
 def enabled(store, task_id, request):
-    if request.get('kind') != 'new' or not request.get('rsi_proposal_id'):
+    if request.get('kind') != 'new' or not isinstance(request.get('proposal_spec'), dict):
         return False
     task = store.get_task(task_id)
     config = task['constraints'].get('cc_factory') or {}
@@ -61,10 +60,10 @@ def run(store, task_id, request_id, *, runner=factory._jiuwen_turn):
     record = store.read(task_id, request_id)
     request = factory._request(store, task_id, request_id)
     if (record.get('host_run') or {}).get('module') != scheduler_module or not enabled(store, task_id, request):
-        raise ValueError('Proposal intake requires an admitted new RSI request')
-    proposal = rsi_cc_requests.matching_proposal(store, task_id, request['node_id'], request)
-    if not proposal or proposal['proposal_id'] != request['rsi_proposal_id'] or proposal['mode'] != 'new':
-        raise ValueError('Generated intake must be bound to the admitted RSI proposal')
+        raise ValueError('Proposal intake requires an admitted new capsule request')
+    proposal = request.get('proposal_spec')
+    if not isinstance(proposal, dict) or proposal.get('mode') != 'new':
+        raise ValueError('Generated intake must be bound to an admitted new capsule proposal')
     components, seconds = factory._task_controls(store, task_id)
     finding = store.read(task_id, proposal['finding_id'])
     if not isinstance(finding.get('values'), dict):

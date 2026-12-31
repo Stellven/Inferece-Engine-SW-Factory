@@ -203,6 +203,8 @@ def run_cdr_selection(
 
     Returns ``(selected_combos, cdr_filter_report, predicted_heatmap)``.
     """
+    if matrix_prediction is not None:
+        raise ValueError('Legacy offline matrix_prediction is retired')
     variant_matrix.validate_slot_disjointness(slots)
     score_meta_lookup: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
     wrapped_predictor: Callable[[variant_matrix.VariantCombo], float] | None = None
@@ -230,7 +232,6 @@ def run_cdr_selection(
         target_profile=target_profile,
         base_commit=base_commit,
         telemetry_out=telemetry,
-        matrix_prediction=matrix_prediction,
         accept_combo=accept_combo,
     )
 
@@ -251,11 +252,6 @@ def run_cdr_selection(
         'source': 'roofline_calibrated' if default_calibrated else 'uncalibrated_fallback',
     }
 
-    prediction = telemetry.get('prediction')
-    scored = {
-        tuple(sorted(row['choices'].items())): row
-        for row in prediction['boundary']['menu']
-    } if prediction else {}
     unique_source_keys: dict[str, int] = {}
     matrix_rows: list[dict[str, Any]] = []
     for idx, combo in enumerate(selected, 1):
@@ -276,20 +272,8 @@ def run_cdr_selection(
             except Exception:
                 if pred is None:
                     pred = None
-        choice = scored.get(choice_key)
-        learned = prediction['scores'].get(choice['candidate']['id']) if choice and prediction else None
-        if learned is not None:
-            pred = learned['forecast_tok_s']
-            l_cal = bool(learned.get('calibrated', True))
-            meta = {
-                'calibrated': l_cal,
-                'diagnostic_only': bool(learned.get('diagnostic_only', not l_cal)),
-                'source': str(learned.get('source') or 'matrix_prediction'),
-            }
         row_meta = meta if meta is not None else default_meta
         matrix_rows.append({
-            **({'prediction_candidate': choice['candidate'], 'acquisition_score': learned['acquisition'] if learned else None}
-               if choice else {}),
             'combo_id': combo_id,
             'choices': dict(combo.choices),
             'source_key': src_key,
@@ -362,7 +346,6 @@ def run_cdr_selection(
             'rejection_samples': list(telemetry.get('rejection_samples') or ()),
         },
         'matrix': matrix_rows,
-        **({'prediction': prediction} if prediction else {}),
         'effectiveness': {
             'measured_count': 0,
             'spearman_rho': None,

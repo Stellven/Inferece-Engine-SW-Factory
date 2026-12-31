@@ -6,13 +6,8 @@ from jiuwenswarm.production_studio_client import settings
 
 
 def active_version(config):
-    from jiuwenswarm.factory import planner_versions
-    root = Path(config['registry']).resolve()
-    if planner_versions.registry() != root:
-        raise ValueError('Production Studio is not using its configured RSI planner registry')
-    _, version = planner_versions.head(root)
-    planner_versions.source_for(root, version)
-    return version
+    del config
+    return 'builtin'
 
 
 def _in_service():

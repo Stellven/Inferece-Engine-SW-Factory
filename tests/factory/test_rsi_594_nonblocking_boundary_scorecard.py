@@ -1,6 +1,6 @@
 """Regression & boundary tests for Issue #594:
-Non-blocking M2 RSI boundary, single-CC + multi-CC SQLite scorecard attribution,
-non-fatal post-Lab scorecard bookkeeping, and rsi_cc_requests write guard.
+Non-blocking M3 Spark RSI read-only boundary, single-CC + multi-CC SQLite scorecard attribution,
+non-fatal post-Lab scorecard bookkeeping, and ScopedStore write guard.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import (
+    ai_planner,
     cc_scorecard,
     final_binding,
     gui_wave_executor,
@@ -22,13 +23,14 @@ from jiuwenswarm.factory import (
     plan_catalog,
     plan_compile,
     plan_select,
-    planner_versions,
-    rsi_cc_requests,
     scheduler,
     scheduler_direct,
+    scheduler_handoff,
     taskgraph,
 )
-from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory.cockpit_adapters import SparkRsiBridgeAdapter
+from jiuwenswarm.factory.spark_rsi.blackboard import BlackboardProjector
+from jiuwenswarm.factory.store import ScopedStore, Store
 
 TARGET = 'bluezone-sm89'
 
@@ -465,6 +467,7 @@ def test_594_zero_mock_combine_cdr_wave_attribution_stock_runtime_isolation_and_
         certified = cc_scorecard.certified_receipts(store, TARGET, campaign_id=spec['campaign_id'])
         assert len(certified) == 2
 
+    last_scorecard = None
     for iteration in range(2, 5):
         failed_wave = tmp_path / gui_wave_executor.wave_id(spec['campaign_id'], iteration)
         failed_wave.mkdir()
@@ -472,20 +475,25 @@ def test_594_zero_mock_combine_cdr_wave_attribution_stock_runtime_isolation_and_
         cand_id = f'combo-fail-{iteration}'
         lane = dict(id=cand_id, cc_scorecard_owners=owners_both)
         failed_row = dict(id=cand_id, status='build_failed')
-        gui_wave_executor._update_cc_scorecard(
+        last_scorecard = gui_wave_executor._update_cc_scorecard(
             failed_wave, wave_spec, [lane], [failed_row],
             diagnostic=True, board={'results': [failed_row]},
         )
 
+    assert last_scorecard is not None
+    assert {(row['cc'], row['parent_release']) for row in last_scorecard['rsi_nominations']} == {
+        (cc_a, rel_a),
+        (cc_b, rel_b),
+    }
     with Store(home) as store:
-        nom_rows = [
+        finding_rows = [
             json.loads(raw)
             for (raw,) in store._db.execute(
                 'SELECT "values" FROM observations WHERE task_id=? AND kind=?',
-                ('t-cdr', cc_scorecard.NOMINATION),
+                ('t-cdr', 'cc_wave_finding'),
             )
         ]
-        assert {(row['cc'], row['parent_release']) for row in nom_rows} == {(cc_a, rel_a), (cc_b, rel_b)}
+        assert {(row['cc_id'], row['release']) for row in finding_rows} == {(cc_a, rel_a), (cc_b, rel_b)}
 
 
 def test_594_safe_update_cc_scorecard_is_nonfatal_on_conflicting_finding(tmp_path: Path):
@@ -551,99 +559,96 @@ def test_594_safe_update_cc_scorecard_is_nonfatal_on_conflicting_finding(tmp_pat
         assert 'Conflicting CC wave finding' in warnings[0]['reason']
 
 
-def test_594_planner_versions_default_builtin_zero_bwrap_when_unset(monkeypatch):
-    """#594 boundary check: when FACTORY_PLANNER_RELEASES is unset (the live E2E host default),
-    planner_versions.head(None) returns (0, 'builtin') with zero bwrap subprocess invocations,
-    while host_revision() remains intact for isolated RSI trials.
+def test_594_builtin_planner_compiler_zero_bwrap_and_rejects_external_pins(tmp_path: Path, monkeypatch):
+    """#594 boundary check: Planner and Scheduler handoff run strictly through built-in
+    plan_compile ('builtin') with zero bwrap subprocess invocations and reject non-builtin pins.
     """
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
     monkeypatch.delenv('FACTORY_PLANNER_RELEASES', raising=False)
 
     def _forbid_bwrap(cmd, *args, **kwargs):
         if cmd and 'bwrap' in str(cmd[0]):
-            raise AssertionError('bwrap must not be invoked when FACTORY_PLANNER_RELEASES is unset')
+            raise AssertionError('bwrap must not be invoked by built-in planner compiler')
         raise AssertionError(f'Unexpected subprocess call: {cmd}')
 
     monkeypatch.setattr(subprocess, 'run', _forbid_bwrap)
-    assert planner_versions.registry() is None
-    assert planner_versions.head(planner_versions.registry()) == (0, planner_versions.BUILTIN)
-    assert planner_versions.pinned(planner_versions.BUILTIN) is None
-    assert len(planner_versions.host_revision()) == 64
+    assert ai_planner.BUILTIN_COMPILER_VERSION == 'builtin'
+    assert production_studio.active_version({}) == 'builtin'
+
+    with pytest.raises(ValueError, match='retired'):
+        ai_planner.evaluate({}, {}, {}, {}, tmp_path, compiler_source=b'# external compiler')
+
+    from fastapi import HTTPException
+    from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import FactorySchedulerService
+
+    monkeypatch.setattr(production_studio, 'settings', lambda: {'socket': '/tmp/studio.sock'})
+    sched_svc = FactorySchedulerService(tmp_path / 'sched-root', planner_root=tmp_path / 'plan-root')
+    pid = 'plan-20261215T000000Z-abcdef'
+    pdir = tmp_path / 'plan-root' / pid
+    pdir.mkdir(parents=True)
+    (pdir / 'graph.json').write_text(json.dumps({'compiler_version': 'a' * 64}), encoding='utf-8')
+    (pdir / 'plan-record.json').write_text(json.dumps({'compiler_version': 'a' * 64}), encoding='utf-8')
+    with pytest.raises(HTTPException) as exc_http:
+        sched_svc.init_from_payload({'plan_id': pid})
+    assert exc_http.value.status_code == 409
 
 
-def test_594_rsi_cc_requests_cli_refuses_read_only_cockpit_campaigns_and_locked_db(tmp_path: Path, monkeypatch):
-    """#594 boundary check: rsi_cc_requests CLI fails closed on read-only homes (even with
-    --rsi-staging), active Cockpit .campaigns/<crun-id>.json layouts, active E2E DB tasks,
-    and BEGIN EXCLUSIVE-locked SQLite databases.
+def test_594_spark_rsi_blackboard_readonly_boundary_and_scoped_store_guard(tmp_path: Path):
+    """#594 boundary check: SparkRsiBridgeAdapter / BlackboardProjector strictly read factory.sqlite
+    via ?mode=ro without mutating .campaigns or factory.sqlite, degrade cleanly on missing/corrupt DBs,
+    and ScopedStore blocks untrusted rsi_* writes.
     """
-    # 1. Read-only marker refused EVEN when --rsi-staging is passed!
+    # 1. Cold/read-only directory creates zero SQLite files and returns degraded_offline cleanly.
     ro_home = tmp_path / 'ro-home'
     ro_home.mkdir()
     (ro_home / '.read_only').write_text('1', encoding='utf-8')
-    with pytest.raises(SystemExit) as exc_ro:
-        rsi_cc_requests.main([str(ro_home), 't1', 'n1'])
-    assert exc_ro.value.code == 2
-    with pytest.raises(SystemExit) as exc_ro_staging:
-        rsi_cc_requests.main(['--rsi-staging', str(ro_home), 't1', 'n1'])
-    assert exc_ro_staging.value.code == 2
+    st_cold = SparkRsiBridgeAdapter(spark_rsi_home=ro_home).get_status()
+    assert st_cold['status'] == 'degraded_offline'
+    assert not (ro_home / 'factory.sqlite').exists()
 
-    # 1b. FACTORY_HOME_READ_ONLY=1 refused EVEN when --rsi-staging is passed!
-    clean_staging = tmp_path / 'env-ro-staging'
-    clean_staging.mkdir()
-    monkeypatch.setenv('FACTORY_HOME_READ_ONLY', '1')
-    with pytest.raises(ValueError, match='read-only'):
-        rsi_cc_requests._guard_rsi_write_home(clean_staging, task_id='t1', rsi_staging=True)
-    monkeypatch.delenv('FACTORY_HOME_READ_ONLY', raising=False)
-
-    # 2. Active E2E campaign home (crun-* task in factory.sqlite) refused.
-    e2e_home = tmp_path / 'e2e-home'
-    with Store(e2e_home) as store:
-        store.create_task(dict(task_id='crun-live123456', objective='Active E2E campaign'))
-        store.create_task(dict(task_id='t1', objective='Live E2E task'))
-    with pytest.raises(SystemExit) as exc_e2e:
-        rsi_cc_requests.main([str(e2e_home), 't1', 'n1'])
-    assert exc_e2e.value.code == 2
-
-    # 3. Real Cockpit layout: <waves_root>/.campaigns/<crun-id>.json (status=running) with
-    # Factory home at <waves_root>/<crun-id>/factory -> MUST BE REFUSED!
+    # 2. Active Cockpit .campaigns/<crun-id>.json + factory.sqlite is read strictly read-only without mutation.
     waves_root = tmp_path / 'gui-waves'
     crun_id = 'crun-abcdef123456'
     cockpit_home = waves_root / crun_id / 'factory'
-    cockpit_home.mkdir(parents=True)
+    with Store(cockpit_home) as store:
+        store.create_task(dict(task_id=crun_id, objective='Active E2E campaign'))
     campaigns_dir = waves_root / '.campaigns'
     campaigns_dir.mkdir(parents=True)
-    (campaigns_dir / f'{crun_id}.json').write_text(
-        json.dumps({'schema': 'factory.continuous-run/1', 'campaign_id': crun_id, 'status': 'running'}),
-        encoding='utf-8',
-    )
-    with pytest.raises(SystemExit) as exc_cockpit:
-        rsi_cc_requests.main([str(cockpit_home), 't1', 'n1'])
-    assert exc_cockpit.value.code == 2
+    camp_file = campaigns_dir / f'{crun_id}.json'
+    camp_bytes = json.dumps({'schema': 'factory.continuous-run/1', 'campaign_id': crun_id, 'status': 'running'}).encode('utf-8')
+    camp_file.write_bytes(camp_bytes)
+    db_mtime_before = (cockpit_home / 'factory.sqlite').stat().st_mtime_ns
 
-    # 4. BEGIN EXCLUSIVE-locked factory.sqlite MUST fail CLOSED (never return ALLOWED)!
-    locked_home = tmp_path / 'locked-home'
-    with Store(locked_home) as store:
-        store.create_task(dict(task_id='crun-locked123456', objective='Locked E2E DB task'))
-    locker = sqlite3.connect(str(locked_home / 'factory.sqlite'), isolation_level=None)
-    try:
-        locker.execute('PRAGMA journal_mode=DELETE')
-        locker.execute('BEGIN EXCLUSIVE')
-        with pytest.raises(ValueError, match='locked or unreadable'):
-            rsi_cc_requests._guard_rsi_write_home(locked_home, task_id='t1', rsi_staging=False)
-    finally:
-        locker.execute('ROLLBACK')
-        locker.close()
+    snap = BlackboardProjector(cockpit_home).project()
+    assert snap.block2_lineage['nodes'] == []
+    assert camp_file.read_bytes() == camp_bytes
+    assert (cockpit_home / 'factory.sqlite').stat().st_mtime_ns == db_mtime_before
 
-    # 4b. Unreadable/corrupt factory.sqlite MUST also fail CLOSED!
+    # 3. Corrupt factory.sqlite fails gracefully inside BlackboardProjector without crashing Cockpit.
     corrupt_home = tmp_path / 'corrupt-home'
     corrupt_home.mkdir()
     (corrupt_home / 'factory.sqlite').write_bytes(b'not-a-sqlite-database')
-    with pytest.raises(ValueError, match='locked or unreadable'):
-        rsi_cc_requests._guard_rsi_write_home(corrupt_home, task_id='t1', rsi_staging=False)
+    st_corrupt = SparkRsiBridgeAdapter(spark_rsi_home=corrupt_home).get_status()
+    assert st_corrupt['status'] == 'degraded_offline'
 
-    # 5. Explicit --rsi-staging workspace passes when writable & not marked read-only.
-    staging_home = tmp_path / 'rsi-staging-home'
-    staging_home.mkdir()
-    (staging_home / '.e2e_active').write_text('1', encoding='utf-8')
-    rsi_cc_requests._guard_rsi_write_home(staging_home, task_id='t1', rsi_staging=True)
-    (staging_home / '.rsi_staging').write_text('1', encoding='utf-8')
-    rsi_cc_requests._guard_rsi_write_home(staging_home, task_id='t1', rsi_staging=False)
+    # 4. ScopedStore blocks cross-task writes and BlackboardProjector ignores untrusted actor rsi_* observations.
+    from jiuwenswarm.factory.store import ScopeDenied
+
+    scoped_home = tmp_path / 'scoped-home'
+    with Store(scoped_home) as store:
+        store.create_task(dict(task_id='t-scoped', objective='Scoped actor guard'))
+        scoped = ScopedStore(store, 't-scoped', readable=set())
+        with pytest.raises(ScopeDenied):
+            scoped.append_observation('spark_rsi_control', {'kind': 'rsi_broadcast_cmd', 'values': {'cmd_type': 'HARD_STOP'}})
+        with pytest.raises(ScopeDenied, match='reserved for the host'):
+            scoped.append_observation('t-scoped', {'kind': 'rsi_broadcast_cmd', 'values': {'cmd_type': 'HARD_STOP'}})
+        store.append_observation(
+            't-scoped',
+            {
+                'kind': 'rsi_broadcast_cmd',
+                'host_run': {'by': 'actor', 'module': 'untrusted.actor'},
+                'values': {'cmd_seq': 1, 'idem_key': 'spoof-1', 'issuer': 'UI_COCKPIT_RSI_TAB', 'cmd_type': 'HARD_STOP', 'payload': {}},
+            },
+        )
+    assert BlackboardProjector(scoped_home).project().block5_outbox['commands'] == []

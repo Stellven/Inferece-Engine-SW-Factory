@@ -36,9 +36,9 @@ import uuid
 
 from . import cc_request, footage, node_contract, plan_catalog, plan_checks, plan_compile, plan_ir, plan_select, tla_check, tla_graph
 from . import requirements as req
-from . import planner_versions
 
 PLANNER = plan_compile.PLANNER
+BUILTIN_COMPILER_VERSION = 'builtin'
 ROUNDS = 5
 MAX_ROUNDS_CAP = 15
 TIMEOUT_S = 600
@@ -186,17 +186,14 @@ def _missing_capability_problems(ir, selection, catalog):
 
 def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=None):
     """(layer, problems, warnings, verification, compiled) of one Plan IR."""
+    if compiler_source is not None:
+        raise ValueError('External planner compiler versions are retired; use builtin plan_compile')
     try:
-        if compiler_source is None:
-            outputs = plan_compile.compile_plan_with_resolution(ir, selection, task_input, catalog=catalog)
-        else:
-            outputs = planner_versions.isolated_compile(compiler_source, ir, selection, task_input, catalog)
+        outputs = plan_compile.compile_plan_with_resolution(ir, selection, task_input, catalog=catalog)
         document, plan, derivation, cc_resolution = outputs
     except plan_compile.CompileError as exc:
         return 'ir', exc.problems, [], None, None
-    norm_ir = ir
-    if compiler_source is None or 'selected_capsules' not in ir:
-        norm_ir, _, _ = plan_ir.resolve_ir(ir, selection, catalog=catalog)
+    norm_ir, _, _ = plan_ir.resolve_ir(ir, selection, catalog=catalog)
     compiled = dict(
         node_contracts=document,
         plan=plan,
@@ -651,10 +648,11 @@ async def _run_synthesis_rounds(
         else:
             run.update(phase='checking')
             try:
-                compiler = planner_versions.pinned(record.get('compiler_version', planner_versions.BUILTIN))
+                version = record.get('compiler_version', BUILTIN_COMPILER_VERSION)
+                if version != BUILTIN_COMPILER_VERSION:
+                    raise ValueError(f'Unsupported planner compiler version {version!r}; expected {BUILTIN_COMPILER_VERSION!r}')
                 layer, problems, warnings, verification, compiled = await asyncio.to_thread(
-                    evaluate, ir, task_input, selection, catalog, folder / 'tla',
-                    **({'compiler_source': compiler} if compiler is not None else {}))
+                    evaluate, ir, task_input, selection, catalog, folder / 'tla')
             except tla_check.TlaUnavailable as exc:
                 footage.append_event(
                     run.directory,
@@ -814,7 +812,7 @@ def _producer_consumer_versions(task_input: dict, compiler_version: str | None =
         'component': 'planner',
         'planner': PLANNER,
         'plan_ir_schema': plan_ir.FORMAT,
-        'compiler_version': compiler_version or planner_versions.BUILTIN,
+        'compiler_version': compiler_version or BUILTIN_COMPILER_VERSION,
         'target_consumer': 'scheduler',
         'handoff_schema': 'factory.scheduler-handoff/2',
     }
@@ -1016,7 +1014,7 @@ async def synthesize(
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
     rounds = configured_max_rounds() if rounds is None else int(rounds)
     if compiler_version is None:
-        _, compiler_version = planner_versions.head(planner_versions.registry())
+        compiler_version = BUILTIN_COMPILER_VERSION
     run = PlanningRun(directory, rounds=rounds)
     run.directory.mkdir(parents=True, exist_ok=True)
     plan_id = run.directory.name
@@ -1698,7 +1696,7 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
     graph['execution_model'] = exec_model
     graph['planner_run_id'] = run.directory.name
     graph['graph_id'] = run.directory.name
-    graph['compiler_version'] = record.get('compiler_version', planner_versions.BUILTIN)
+    graph['compiler_version'] = record.get('compiler_version', BUILTIN_COMPILER_VERSION)
     graph['contract_digest'] = contract_dig
     graph['contract_schema'] = producer['schema']
     graph['contract_version'] = producer['contract_version']
@@ -1918,9 +1916,11 @@ def replay(directory):
             ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
             problems = ir_problems or [ir['unrealizable']['why']]
         else:
-            compiler = planner_versions.pinned(record.get('compiler_version', planner_versions.BUILTIN))
+            version = record.get('compiler_version', BUILTIN_COMPILER_VERSION)
+            if version != BUILTIN_COMPILER_VERSION:
+                raise ValueError(f'Unsupported planner compiler version {version!r}; expected {BUILTIN_COMPILER_VERSION!r}')
             _, problems, _, _, compiled = evaluate(ir, task_input, selection, catalog,
-                                                   directory / 'replay' / folder.name, compiler_source=compiler)
+                                                   directory / 'replay' / folder.name)
         recorded = json.loads((folder / 'result.json').read_text(encoding='utf-8')).get('problems')
         verdicts.append(dict(round=int(folder.name), same=problems == recorded, passed=not problems))
         if not problems and compiled and (directory / 'contract.json').is_file() and (directory / 'plan.json').is_file():
@@ -2291,12 +2291,12 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
         graph = json.loads(graph_bytes)
         lineage = accepted
         expected = graph.get('contract_digest')
-        compiler_version = graph.get('compiler_version', planner_versions.BUILTIN)
+        compiler_version = graph.get('compiler_version', BUILTIN_COMPILER_VERSION)
     else:
         meta_path = handoff / 'metadata.json'
         lineage = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
         expected = labels.get('source_contract_digest')
-        compiler_version = lineage.get('compiler_version', planner_versions.BUILTIN)
+        compiler_version = lineage.get('compiler_version', BUILTIN_COMPILER_VERSION)
 
     task_input = None
     raw_yaml = None

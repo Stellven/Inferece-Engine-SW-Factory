@@ -2316,7 +2316,7 @@ class NSparkLabManager:
             instructions = record.get("_instructions", {})
             question = instructions.get("diagnosis_question")
             diagnosis = record.get("diagnosis_request")
-            if valid and instructions.get("auto_request_diagnosis", True) and (not accepted or question) and not diagnosis:
+            if valid and instructions.get("auto_request_diagnosis", False) and (not accepted or question) and not diagnosis:
                 try:
                     diagnosis = self.request_diagnosis(request_id=request_id, run_id=record["factory_run_id"],
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)

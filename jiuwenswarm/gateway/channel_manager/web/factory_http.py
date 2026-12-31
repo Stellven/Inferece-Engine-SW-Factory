@@ -1149,9 +1149,6 @@ class FactoryHttpService:
         if job:
             status = 'running' if job['deadline'] > time.time() else 'expired'
             return dict(link, status=status, job_id=job['job_id'], record_id=job['obs_id'])
-        wait = cc_factory.pending_rsi_wait(store, task, request)
-        if wait:
-            return dict(link, status='awaiting_rsi', record_id=wait['obs_id'])
         open_request = next((row for row in scheduler_actions.open_cc_requests(store, task)
                              if row['obs_id'] == request), None)
         if open_request is None:

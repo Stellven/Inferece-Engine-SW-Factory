@@ -223,7 +223,7 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, work
     assert mgr.req_custody[rid]['profile_archived']
     with Store(mgr.factory_home) as store:
         trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
-                                   'packages/software-factory-rsi/integrations/m2/trace.py'))['Trace']
+                                   'jiuwenswarm/factory/kernel_trace.py'))['Trace']
         reports = {row['obs_id']: row for row in store._db.execute(
             "SELECT * FROM observations WHERE task_id='wave' AND kind='lab_report'")}
         parent_id = spec['parent_request_id']

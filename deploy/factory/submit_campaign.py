@@ -7,7 +7,8 @@ import sys
 import time
 
 from jiuwenswarm.production_studio_client import request, settings
-from jiuwenswarm.factory.planner_versions import BUILTIN
+
+BUILTIN = 'builtin'
 
 
 def main():
@@ -27,7 +28,7 @@ def main():
     plan_id = opened['id']
     version = opened.get('compiler_version', '')
     print(json.dumps(opened), flush=True)
-    if version != BUILTIN and not (isinstance(version, str) and re.fullmatch('[a-f0-9]{64}', version)):
+    if version != BUILTIN:
         raise RuntimeError(f'{plan_id} has an invalid compiler pin')
     while True:
         status = request(socket, 'planner/runs/' + plan_id)['status']

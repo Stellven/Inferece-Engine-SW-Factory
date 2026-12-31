@@ -35,7 +35,6 @@ JOB = 'cc_factory_job'
 STAGE = 'cc_factory_stage'
 QUALIFICATION = 'cc_factory_qualification'
 RESULT = 'cc_factory_result'
-WAIT = 'cc_factory_wait'
 MAX_SECONDS = 300
 MAX_SOURCE = 32768
 MAX_EXCERPT_BLOB = 4 * 1024 * 1024
@@ -724,10 +723,6 @@ def run(store: Store, task_id, spec, request_id=None, *, runner=_jiuwen_turn):
     _intake(spec)
     components, seconds = _task_controls(store, task_id)
     request = _request(store, task_id, request_id) if request_id else None
-    if request and request.get('rsi_proposal_id'):
-        from .rsi_cc_requests import patch_proposal
-        if patch_proposal(store, task_id, request):
-            raise ValueError('An exact patch request requires the exact patch build path')
     if not request and any(target.get('defect_case') is not None for target in spec['targets']):
         raise ValueError('Repair requires a task-scoped scheduler request')
     previous_release = _request_target(request, spec) if request else None
@@ -747,35 +742,6 @@ def run(store: Store, task_id, spec, request_id=None, *, runner=_jiuwen_turn):
     return _run_enrolled(store, task_id, request_id, request, seconds, enrollment, POLICY, build)
 
 
-def run_patch_request(store: Store, task_id, request_id):
-    """Build the exact bytes supplied to an already admitted fix request."""
-    from . import cc_exact_patch
-    if not isinstance(store, Store):
-        raise TypeError('CC Factory requires the trusted Factory store')
-    from .scheduler_actions import MODULE as scheduler_module
-    if (store.read(task_id, request_id).get('host_run') or {}).get('module') != scheduler_module:
-        raise ValueError('An exact patch request requires Scheduler admission')
-    request = _request(store, task_id, request_id)
-    source = cc_exact_patch.proposal(store, task_id, request)
-    cc = request['target']['cc']
-
-    def build(job, candidates):
-        candidate = dict(target=cc, cc=cc, source=source, previous_release=request['target_release'],
-                         release=None, qualification_id=None, registration_id=None, status='rejected', reasons=[])
-        candidates.append(candidate)
-        try:
-            cc_exact_patch.build(store, task_id, job, candidate)
-        except (ValueError, OSError, RuntimeError) as exc:
-            if isinstance(exc, TimeoutError):
-                raise
-            candidate['reasons'] = [str(exc)[:500]]
-
-    enrollment = dict(source=source, targets=[cc], previous_release=request['target_release'], component_map=[cc],
-                      intake_sha256=_digest(source), negative_control_pins={})
-    return _run_enrolled(store, task_id, request_id, request, patch_launch_budget(store, task_id),
-                         enrollment, PATCH_POLICY, build)
-
-
 def _run_enrolled(store, task_id, request_id, request, seconds, enrollment, policy, build):
     previous_release = enrollment['previous_release']
     started = time.time()
@@ -785,9 +751,6 @@ def _run_enrolled(store, task_id, request_id, request, seconds, enrollment, poli
             previous_result = result(store, task_id, request_id=request_id)
             if previous_result:
                 return previous_result
-            wait = _latest(store, task_id, WAIT, 'request_id', request_id)
-            if wait and wait['status'] == 'pending' and wait['deadline'] > started:
-                return dict(outcome='awaiting_rsi', wait_id=wait['obs_id'], deadline=wait['deadline'])
             existing = _latest(store, task_id, JOB, 'request_id', request_id)
             if existing:
                 if existing['deadline'] > started:
@@ -912,21 +875,6 @@ def verify_selection(store, task_id, request_id, refs, *, policy_id=POLICY):
         coverage['mutants'] = proof.get('mutants')
         expected = _digest([coverage['held_out'], coverage['mutants']])
         pinned = (job.get('negative_control_pins') or {}).get(proof['target'])
-        if job['source'].get('kind') == 'rsi_proposal':
-            from .cc_proposal_intake import INTAKE
-            intake = _latest(store, task_id, INTAKE, 'job_id', job['job_id'])
-            if (not intake or intake['request_id'] != request_id or intake['source'] != job['source']
-                    or intake['proposal_id'] != request.get('rsi_proposal_id')):
-                raise ValueError('Generated intake is detached from its request')
-            spec = intake['target']
-            primary = spec['primary_operation']
-            if (spec['cc'] != proof['cc'] or spec['target'] != proof['target'] or primary not in operations
-                    or proof['source'] != intake['source'] or spec['stock_fixture'] != proof['stock_fixture']
-                    or set(spec['operations']) != set(operations) or _digest(spec['training']) != _digest(coverage['training'])
-                    or intake['intake_sha256'] != _digest(dict(source=intake['source'], targets=[spec]))):
-                raise ValueError('Qualification differs from the generated intake')
-            coverage['primary_operation'] = primary
-            pinned = _digest([spec['held_out'], spec.get('mutants', [])])
         if pinned != expected:
             raise ValueError('Factory negative controls differ from the enrolled job')
 
@@ -968,64 +916,6 @@ def verify_selection(store, task_id, request_id, refs, *, policy_id=POLICY):
                 claim_scope='Deterministic native fixtures under this task request')
 
 
-def claim_rsi_wait(store: Store, task_id, request_id, owner, session_id, seconds):
-    """Reserve one short request delay for a trusted caller with active RSI work."""
-    if not isinstance(store, Store):
-        raise TypeError('RSI waiting requires the trusted Factory store')
-    owner, session_id = _text(owner, 128), _text(session_id, 128)
-    if type(seconds) is not int or not 1 <= seconds <= MAX_SECONDS:
-        raise ValueError('RSI delay must be between 1 and 300 seconds')
-    request = _request(store, task_id, request_id)
-    config, budget = _task_config(store, task_id)
-    limit = config.get('max_rsi_wait_seconds', MAX_SECONDS)
-    if type(limit) is not int or not 1 <= limit <= MAX_SECONDS:
-        raise ValueError('Invalid max_rsi_wait_seconds task constraint')
-    with store._transaction():
-        from .cc_selection import _registration
-        if _registration(store, task_id, request_id) or result(store, task_id, request_id=request_id):
-            raise ValueError('RSI cannot delay a completed capsule request')
-        from .scheduler_actions import open_cc_requests
-        if not any(row['obs_id'] == request_id for row in open_cc_requests(store, task_id)):
-            raise ValueError('RSI can only delay an open capsule request')
-        prior = _latest(store, task_id, WAIT, 'request_id', request_id)
-        if prior:
-            if prior['status'] == 'pending' and (prior['owner'], prior['session_id']) == (owner, session_id):
-                return prior
-            raise ValueError('An RSI claim cannot be transferred or renewed')
-        job = _latest(store, task_id, JOB, 'request_id', request_id)
-        now = time.time()
-        deadline = min(now + seconds, now + budget, now + limit, request['deadline'],
-                       job['deadline'] if job else math.inf)
-        _remaining(deadline)
-        return _save(store, task_id, WAIT, dict(task_id=task_id, request_id=request_id,
-            job_id=job['job_id'] if job else None, owner=owner, session_id=session_id,
-            status='pending', deadline=deadline, at=now))
-
-
-def _advance_wait(store, task_id, request_id, registered_at, now):
-    wait = _latest(store, task_id, WAIT, 'request_id', request_id)
-    if not wait or wait['status'] != 'pending' or (registered_at is None and now < wait['deadline']):
-        return wait
-    status = 'finished' if registered_at is not None and registered_at <= wait['deadline'] else 'timed_out'
-    return _save(store, task_id, WAIT, dict(
-        {key: value for key, value in wait.items() if key != 'obs_id'}, status=status, at=now))
-
-
-def rsi_wait(store: Store, task_id, request_id):
-    """Advance the wait on a qualified registration or when the fixed deadline elapses."""
-    from .cc_selection import _registration
-
-    with store._transaction():
-        registration = _registration(store, task_id, request_id)
-        return _advance_wait(store, task_id, request_id, registration['created'] if registration else None,
-                             time.time())
-
-
-def pending_rsi_wait(store, task_id, request_id):
-    wait = _latest(store, task_id, WAIT, 'request_id', request_id)
-    return wait if wait and wait['status'] == 'pending' else None
-
-
 def request_intake(store, task_id, cc):
     """Read the operator's optional pinned local intake location for a request."""
     config, _ = _task_config(store, task_id)
@@ -1050,20 +940,18 @@ def patch_launch_budget(store, task_id):
 
 
 def reconcile_request(store, task_id, request_id):
-    """Read the committed selection, wait and job state together and expire overdue work."""
+    """Read the committed selection and job state together and expire overdue work."""
     from .cc_selection import _registration
 
     with store._transaction():
         registration = _registration(store, task_id, request_id)
         registered_at = registration['created'] if registration else None
         now = time.time()
-        wait = _advance_wait(store, task_id, request_id, registered_at, now)
         terminal = result(store, task_id, request_id=request_id)
         job = pending_job(store, task_id, request_id) if not terminal else None
-        if (job and registered_at is None and now >= job['deadline']
-                and (not wait or wait['status'] != 'pending')):
+        if job and registered_at is None and now >= job['deadline']:
             terminal = _finish(store, task_id, job, [], 'timed_out', 'Factory job exceeded its deadline')
-        return dict(registered_at=registered_at, at=now, wait=wait, terminal=terminal, job=job)
+        return dict(registered_at=registered_at, at=now, wait=None, terminal=terminal, job=job)
 
 
 def pending_job(store, task_id, request_id):
@@ -1122,20 +1010,6 @@ def launch_request(store, task_id, request_id, entry):
     _launch(store, request_id, lambda connection: run(connection, task_id, spec, request_id))
 
 
-def launch_patch_request(store, task_id, request_id):
-    """Dispatch an admitted RSI exact patch without generation intake or author turns."""
-    from . import cc_exact_patch
-    cc_exact_patch.proposal(store, task_id, _request(store, task_id, request_id))
-    _launch(store, request_id, lambda connection: run_patch_request(connection, task_id, request_id))
-
-
-def launch_proposal_request(store, task_id, request_id):
-    from . import cc_proposal_intake
-    if not cc_proposal_intake.enabled(store, task_id, _request(store, task_id, request_id)):
-        raise ValueError('No build intake for this capsule request')
-    _launch(store, request_id, lambda connection: cc_proposal_intake.run(connection, task_id, request_id))
-
-
 def _launch(store, request_id, run_job):
     from threading import Thread
     home = store.home
@@ -1166,22 +1040,14 @@ def main():
     status_ids = status_parser.add_mutually_exclusive_group(required=True)
     status_ids.add_argument('--request-id')
     status_ids.add_argument('--job-id')
-    wait_parser = actions.add_parser('claim-rsi-wait')
-    wait_parser.add_argument('request_id')
-    wait_parser.add_argument('owner')
-    wait_parser.add_argument('session_id')
-    wait_parser.add_argument('seconds', type=int)
     args = parser.parse_args()
     with Store(args.home) as store:
         if args.action == 'run':
             value = run(store, args.task_id, _read_intake(args.intake), args.request_id)
-        elif args.action == 'status':
+        else:
             value = result(store, args.task_id, job_id=args.job_id, request_id=args.request_id)
             if value is None and args.request_id:
-                value = dict(job=pending_job(store, args.task_id, args.request_id),
-                             wait=_latest(store, args.task_id, WAIT, 'request_id', args.request_id))
-        else:
-            value = claim_rsi_wait(store, args.task_id, args.request_id, args.owner, args.session_id, args.seconds)
+                value = dict(job=pending_job(store, args.task_id, args.request_id), wait=None)
     print(encoded(value))
 
 

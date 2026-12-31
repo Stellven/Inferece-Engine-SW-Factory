@@ -380,7 +380,7 @@ def test_repair_reproduces_defect_and_preserves_prior_cases(intake, tmp_path):
         import runpy
         from pathlib import Path
         trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
-                                  'packages/software-factory-rsi/integrations/m2/trace.py'))
+                                  'jiuwenswarm/factory/kernel_trace.py'))
         run_id = trace['factory_run_id'](str(store.home), 'task')
         lifecycle = trace['trace_run'](store.home, run_id, verify_files=True)
         event, = lifecycle['cc_release_quarantines']
@@ -451,16 +451,6 @@ def test_scheduler_waits_until_registration_and_preserves_rsi_claim(intake, tmp_
         assert sent['admitted'], sent
         request_id = sent['request_id']
         assert sent['sent']['queued']
-        claim = cc_factory.claim_rsi_wait(store, 'task', request_id, 'rsi', 'session-1', 120)
-        assert claim['deadline'] - claim['at'] <= 20
-        assert scheduler_actions.poll_cc_requests(store, 'task') == []
-        assert cc_factory.pending_job(store, 'task', request_id) is None
-        with pytest.raises(ValueError, match='transferred or renewed'):
-            cc_factory.claim_rsi_wait(store, 'task', request_id, 'rsi', 'session-2', 20)
-        assert cc_factory.run(store, 'task', intake, request_id, runner=role_runner())['outcome'] == 'awaiting_rsi'
-        original_clock = time.time
-        monkeypatch.setattr(time, 'time', lambda: original_clock() + 21)
-        assert cc_factory.rsi_wait(store, 'task', request_id)['status'] == 'timed_out'
         run = cc_factory.run
         monkeypatch.setattr(cc_factory, 'run', lambda connection, task_id, spec, ref:
                             run(connection, task_id, spec, ref, runner=role_runner()))
@@ -535,7 +525,12 @@ def test_controller_wait_preserves_ready_siblings_and_continues_after_resolution
     with Store(tmp_path / 'factory') as store:
         create_task(store)
         request_id = request(store)
-        cc_factory.claim_rsi_wait(store, 'task', request_id, 'rsi', 'controller-test', 20)
+        now = time.time()
+        host_record(
+            store, 'task', 'cc_request_dispatch',
+            dict(request_id=request_id, queued=True, at=now, deadline=now + 20),
+            by='scheduler', module=scheduler_actions.MODULE, limitations='Queued CC Factory launch',
+        )
         sleeps, written = [], []
 
         async def sleep(delay):
@@ -553,7 +548,7 @@ def test_controller_wait_preserves_ready_siblings_and_continues_after_resolution
         work['to_finalize'].clear()
         assert asyncio.run(Controller._wait_for_cc(controller, 'task', state, 0.5, work))
         assert sleeps == [0.5]
-        assert written[-1]['stop_reason'].startswith('Awaiting RSI')
+        assert written[-1]['stop_reason'].startswith('Awaiting CC Factory')
 
         host_record(store, 'task', 'cc_request_resolved', dict(request_id=request_id, node_id='assembly'),
                     by='controller', module=scheduler_actions.MODULE, limitations='Fixture request resolved')

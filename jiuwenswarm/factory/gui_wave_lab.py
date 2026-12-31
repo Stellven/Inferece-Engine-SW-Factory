@@ -686,7 +686,8 @@ def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None):
 
 if __name__ == '__main__':
     # Prevent candidate descendants from opening the trusted driver's /proc PID file descriptors.
-    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+    _libc = ctypes.CDLL(None, use_errno=True)
+    if hasattr(_libc, 'prctl') and _libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
         raise OSError(ctypes.get_errno(), 'Unable to protect the isolated lab driver')
     action, *args = sys.argv[1:]
     if action == 'link-resident':
@@ -706,7 +707,8 @@ if __name__ == '__main__':
         if (action, tier) not in {('measure-single', screening.SCREEN), ('measure', screening.REFERENCES),
                                  ('measure', screening.FORMAL_REFERENCES)}:
             tier = int(tier)
-        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2',
+        _loopback = '127.0.0.1' if sys.platform == 'darwin' else '127.0.0.2'
+        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, _loopback,
                           tier, *(json.loads(value) for value in runtime), single=action == 'measure-single')
     else:
         raise ValueError('Unknown isolated lab operation')

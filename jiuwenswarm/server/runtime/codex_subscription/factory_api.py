@@ -390,45 +390,6 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
     return app
 
 
-async def _pc_command(*, timeout_s, script_args=(), stdin=None):
-    script = Path(__file__).resolve().parents[4] / 'packages/software-factory-rsi/integrations/diagnosis/pc-subscription.mjs'
-    try:
-        process = await asyncio.create_subprocess_exec(
-            os.getenv('RSI_PC_NODE', 'node'), str(script), *script_args,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, env={**os.environ, 'NODE_OPTIONS': ''},
-        )
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ENOEXEC):
-            raise PcNodeSpawnUnavailable('PC_NODE_SPAWN_UNAVAILABLE') from exc
-        raise CodexError('PC_SUBSCRIPTION_UNAVAILABLE') from exc
-    try:
-        async with asyncio.timeout(timeout_s):
-            output, diagnostics = await process.communicate(stdin)
-        if process.returncode != 0:
-            failure = CodexError('PC_SUBSCRIPTION_FAILED')
-            if match := re.search(rb'^RSI_PC_FAILURE ([a-z0-9_]{1,48})$', diagnostics, re.MULTILINE):
-                failure.diagnostic_class = match.group(1).decode('ascii')
-            raise failure
-        return output
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-
-
-async def invoke_pc_subscription(prompt, *, model, system, timeout_s, wire_id, native_receipts=None):
-    raw = await _pc_command(timeout_s=timeout_s, stdin=json.dumps({
-        'input': system + '\n\n' + prompt,
-        'model': model,
-        'wire_id': wire_id,
-        'native_receipts': str(native_receipts) if native_receipts else None,
-        'timeout': int((timeout_s - 2) * 1000),
-    }).encode())
-    reply = json.loads(raw)
-    return {**reply, 'identity': {'effective': model}}
-
-
 async def _serve_stdio(app):
     import httpx
 
@@ -454,9 +415,7 @@ def main():
     import uvicorn
 
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--profile', type=Path)
-    source.add_argument('--pc-subscription', action='store_true')
+    parser.add_argument('--profile', type=Path, required=True)
     parser.add_argument('--token-file', type=Path, required=True)
     parser.add_argument('--model', required=True)
     endpoint = parser.add_mutually_exclusive_group(required=True)
@@ -476,25 +435,7 @@ def main():
     token = args.token_file.read_text(encoding='utf-8').strip()
     native_path = args.native_receipts
     pool_service = None
-    if args.pc_subscription:
-        native_path = native_path or args.timings.with_suffix('.native.jsonl')
-        if not args.stdio:
-            parser.error('PC subscription uses its private stdio relay')
-        try:
-            raw = asyncio.run(_pc_command(timeout_s=24, script_args=('check', args.model)))
-            receipt = json.loads(raw)
-        except (CodexError, TimeoutError, ValueError):
-            parser.error('PC bridge requires ChatGPT subscription authentication and an authorized model catalog')
-        catalog_path = args.catalog_receipt or args.timings.with_suffix('.catalog.jsonl')
-        try:
-            with catalog_path.open('a', encoding='utf-8') as stream:
-                stream.write(json.dumps({'model': args.model, 'present': receipt.get('present') is True}) + '\n')
-        except OSError:
-            parser.error('Cannot retain the PC model catalog presence receipt')
-        if receipt != {'model': args.model, 'present': True}:
-            parser.error('Pinned model is absent from the PC Codex CLI catalog')
-        invoke = partial(invoke_pc_subscription,native_receipts=native_path)
-    elif args.enable_pool or args.pool_root is not None:
+    if args.enable_pool or args.pool_root is not None:
         from jiuwenswarm.server.runtime.model_pool import ModelPoolService
         pool_service = ModelPoolService(
             root=args.pool_root or args.profile.parent / 'model-pool',
@@ -517,7 +458,7 @@ def main():
                 os.fsync(stream.fileno())
 
     app = create_app(invoke, model=args.model, token=token, observe=observe,
-                     max_concurrency=args.concurrency, metered_pc=args.pc_subscription,
+                     max_concurrency=args.concurrency, metered_pc=False,
                      observe_native=observe_native, pool=pool_service)
     if args.stdio:
         asyncio.run(_serve_stdio(app))

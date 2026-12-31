@@ -4,6 +4,9 @@ from __future__ import annotations
 from functools import partial
 import hmac
 
+import os
+from pathlib import Path
+
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
@@ -17,12 +20,21 @@ def _typed(error):
     return {'state': error.state, 'reason': error.reason}
 
 
-def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir):
+def _resolve_release_factory_db(rsi_ops_dir: Path | None, wave_root: Path) -> Path | None:
+    spark_home = (os.environ.get('SPARK_RSI_HOME') or '').strip()
+    if spark_home:
+        return Path(spark_home).expanduser() / 'factory.sqlite'
+    if rsi_ops_dir is not None:
+        return Path(rsi_ops_dir).expanduser() / 'factory.sqlite'
+    return Path(wave_root) / 'factory.sqlite'
+
+
+def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir=None):
     if not token:
         raise ValueError('Release Cockpit requires a dedicated credential')
     store = ReleaseCampaigns(wave_root)
     controller.release_campaigns = store
-    journal = rsi_ops_dir / 'controller/journal.sqlite' if rsi_ops_dir else None
+    factory_db = _resolve_release_factory_db(rsi_ops_dir, wave_root)
     try:
         boot = deployment(dist)
     except GateError:
@@ -121,7 +133,7 @@ def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir):
                     or iterations[0]['status'] != 'completed'
                     or iterations[0]['iteration'] != scope['iteration'] or iterations[0]['wave_id'] != scope['wave_id']):
                 raise GateError('failed', 'live_campaign_completion_missing')
-            decision = rsi_decision(journal, evidence) if evidence.get('rsi_handoff_sha256') else None
+            decision = rsi_decision(factory_db, evidence) if evidence.get('rsi_handoff_sha256') else None
             receipt = release_receipt(evidence, sha, rsi=decision)
             return dict(result, state=receipt['state'], reason=receipt['reason'], evidence=evidence, rsi=decision)
         except GateError as exc:

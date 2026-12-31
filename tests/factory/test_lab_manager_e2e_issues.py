@@ -1685,7 +1685,7 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         }, files={supporting.name: supporting})
 
         reader = runpy.run_path(str(
-            REPO_ROOT / "packages/software-factory-rsi/integrations/m2/trace.py"
+            REPO_ROOT / "jiuwenswarm/factory/kernel_trace.py"
         ))
         factory_home = restarted_mgr.factory_home.resolve()
         factory_task = pkg_a["origin"]["task_id"]

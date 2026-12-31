@@ -245,7 +245,7 @@
           "quant": "Q2_K",
           "recipe": "granite-q2-k",
           "model_id": "model/granite-4.0-h-tiny-q2-k",
-          "target_id": "bluezone-sm89",
+          "target_id": "spec/granite-4.0-h-tiny-on-bluezone-sm89/target",
           "target_profile": "bluezone-sm89",
           "physical_target": "bluezone-sm89",
           "verification_status": "unverified",

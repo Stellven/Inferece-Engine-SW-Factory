@@ -262,7 +262,7 @@ def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
     assert contract["contract"]["disposition"] == "resolved"
     assert contract["subject"]["engine"]["revision"] == revision
     checkpoint = contract["subject"]["model"]["checkpoint"]["value"]
-    assert checkpoint == "model/granite-4.0-h-tiny-q2-k"
+    assert checkpoint == "model/bluezone-sm89-generic"
     quality_baseline = contract["measurement"]["observed"]["c-quality"]["definition"]["baseline"]
     assert checkpoint in quality_baseline
     assert ".gguf" not in quality_baseline.lower()

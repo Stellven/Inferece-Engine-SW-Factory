@@ -397,13 +397,13 @@ def test_so_binding_granite_bluezone_and_fail_closed_negative_controls(tmp_path:
     ws = so_check.Workspace(ONTO_ROOT)
     catalog = so_binding.build_binding_catalog(ws)
 
-    # Positive: full prompt, concise Granite+Bluezone, and Q4_K_M resolve to quant-agnostic Granite target;
-    # Q2_K resolves to the Q2_K-pinned bluezone-sm89 target.
+    # Positive: full prompt, concise Granite+Bluezone, Q4_K_M, and Q2_K all resolve to the dedicated Granite target;
+    # generic bluezone-sm89 carries hardware/VRAM/parity only (Issue #583).
     for prompt, expected_tid in (
         (GRANITE_PROMPT, GRANITE_TARGET),
         ("Optimize Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2x RTX 4080 SUPER)", GRANITE_TARGET),
         ("Optimize llama.cpp for Granite-4.0-H-Tiny Q4_K_M with F16 KV on Bluezone", GRANITE_TARGET),
-        ("Optimize llama.cpp for Granite-4.0-H-Tiny Q2_K with F16 KV on Bluezone", "bluezone-sm89"),
+        ("Optimize llama.cpp for Granite-4.0-H-Tiny Q2_K with F16 KV on Bluezone", GRANITE_TARGET),
     ):
         res = so_binding.resolve_target_binding(prompt, {}, {}, catalog, default_target_id=MUSE_TARGET)
         assert res.status == "resolved", (prompt, res)

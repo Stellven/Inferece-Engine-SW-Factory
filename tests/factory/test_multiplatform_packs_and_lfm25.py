@@ -70,7 +70,7 @@ def test_lfm_aliases_and_existing_models(catalog):
         assert req._detect_model_families(name) == {"lfm"}
     for name, target in (
         ("Granite-4.0-H-Tiny Q4_K_M on Bluezone", "spec/granite-4.0-h-tiny-on-bluezone-sm89/target"),
-        ("Granite-4.0-H-Tiny Q2_K on Bluezone", BLUEZONE),
+        ("Granite-4.0-H-Tiny Q2_K on Bluezone", "spec/granite-4.0-h-tiny-on-bluezone-sm89/target"),
         ("MiMo-V2.6-Flash Uniform IQ2_XS on DGX Spark", "spec/mimo-uniform-iq2-xs-on-dgx-spark/target"),
         ("MiMo-V2.6-Flash MXFP4 on DGX Spark", "spec/mimo-mxfp4-on-dgx-spark/target"),
         ("Muse Spark Open NVFP4 on DGX Spark", "spec/muse-spark-open-on-dgx-spark/target"),

@@ -842,6 +842,19 @@ def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
 
 
 def test_web_channel_app_mounts_cockpit_routes(monkeypatch):
+    import sys
+    import types
+
+    for mod_name, fn_name in (
+        ("jiuwenswarm.gateway.channel_manager.web.container_file_http", "attach_container_file_routes"),
+        ("jiuwenswarm.gateway.channel_manager.web.trajectory_http", "attach_trajectory_routes"),
+        ("jiuwenswarm.gateway.channel_manager.web.web_http_auth", "register_auth_routes"),
+        ("jiuwenswarm.gateway.channel_manager.web.research_http", "mount_research_routes"),
+    ):
+        stub = types.ModuleType(mod_name)
+        setattr(stub, fn_name, lambda *_a, **_kw: None)
+        monkeypatch.setitem(sys.modules, mod_name, stub)
+
     from jiuwenswarm.gateway.channel_manager.web import production_studio
 
     monkeypatch.setattr(production_studio, "settings", lambda: None)

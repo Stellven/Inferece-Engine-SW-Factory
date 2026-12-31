@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 
-from . import contract_v2, release
+from . import contract_v2, release, targets
 from .contract import atomic_json
 from .lab_agent import LabAgent
 from .lab_mailbox import Mailbox
@@ -18,6 +18,19 @@ from .lab_quality import NATIVE_PROTOCOL, build_quality_receipt, normalize_quali
 from .lab_quality_report import ATTACHMENT, EXTENSION, _quality_arm, evaluate_retained_quality
 from .release import digest_of
 from .store import NotFound, Store
+
+
+def _target_spec(profile, target_profile=None):
+    """Resolve target profile metadata dynamically from ``targets.PROFILES``."""
+    raw = target_profile or profile.get('target_profile') or 'bluezone-sm89'
+    name = targets.profile(raw)
+    spec = targets.PROFILES[name]
+    arch = spec['architecture']
+    execution_mode = 'native_x86_64' if arch == 'amd64' else f'native_{arch}'
+    requires = dict(profile=name, execution_mode=execution_mode)
+    if 'sm' in spec:
+        requires['sm'] = spec['sm']
+    return name, arch, requires
 
 
 def identity(arm):
@@ -79,8 +92,13 @@ def pin_screening(manager, candidate, record, excluded_prompts):
                     engine_sha256=candidate['build']['executable_sha256'], launch_sha256=digest_of(launch))
     if profile['choices'] != candidate['choices'] or plan['candidate'] != expected:
         raise ValueError('Operator quality profile differs from the Stage 2B candidate')
+    rec_target = record.get('target_profile')
+    prof_target = profile.get('target_profile')
+    if rec_target and prof_target and targets.profile(rec_target) != targets.profile(prof_target):
+        raise ValueError('Operator quality profile target_profile differs from the Stage 2B candidate')
+    resolved_target = targets.profile(prof_target or rec_target or candidate.get('target_profile') or 'bluezone-sm89')
     candidate.update(quality_identity=expected, quality_plan_sha256=digest_of(plan),
-                     quality_profile_sha256=digest_of(profile))
+                     quality_profile_sha256=digest_of(profile), target_profile=resolved_target)
 
 
 def run_screening(manager, screening_id, candidate, *, stop=None):
@@ -96,7 +114,8 @@ def run_screening(manager, screening_id, candidate, *, stop=None):
     libs = {name: sha for name, sha in profile['candidate']['libraries'].items() if not name.startswith('cuda/')}
     if stage.get('libraries_sha256') != digest_of(libs):
         raise ValueError('Missing or mismatched Stage 2B candidate runtime libraries')
-    result = run_pair(manager.factory_home, profile, origin, stop=stop)
+    result = run_pair(manager.factory_home, profile, origin, stop=stop,
+                      target_profile=profile.get('target_profile') or candidate.get('target_profile'))
     receipt, values = result['receipt'], result['values']
     source = values['sources']['candidate']
     if (values['candidate'] != candidate['quality_identity'] or values['choices'] != candidate['choices']
@@ -107,9 +126,10 @@ def run_screening(manager, screening_id, candidate, *, stop=None):
                 candidate_request_id=source['request_id'], quality_sources=values['sources'])
 
 
-def _prepare(manager, profile, plan, role, origin):
+def _prepare(manager, profile, plan, role, origin, *, target_profile=None):
     arm = profile[role]
     bound = plan[role]
+    target_name, arch, requires = _target_spec(profile, target_profile)
     task = 'quality-' + digest_of([NATIVE_PROTOCOL, plan, origin, role, profile['choices'], profile['gpu_uuid']])[:40]
     home = manager.store.home / 'quality-runs' / task
     home.mkdir(parents=True, exist_ok=True)
@@ -124,7 +144,7 @@ def _prepare(manager, profile, plan, role, origin):
         schema='factory.contract/2', contract_id=task, version=1, title='Paired held-out quality',
         purpose='Measure task accuracy and corpus perplexity on independently admitted releases.',
         scope=dict(covers=['GSM8K test cases and perplexity'], excludes=['Performance screening']),
-        target=dict(profile='bluezone-sm89'), execution=dict(by='lab_agent'),
+        target=dict(profile=target_name), execution=dict(by='lab_agent'),
         subject=dict(engine=dict(name='llama-server', revision=bound['engine_sha256'])),
         arms=[dict(id=role, role=role, summary=role)], correctness=dict(equivalence='not_required', checks=[]),
         workload=dict(tool='llama-server', argv=[], requests=[dict(id='held-out', params={})]),
@@ -148,8 +168,8 @@ def _prepare(manager, profile, plan, role, origin):
     if pack['members'][0]['sha256'] != bound['model_sha256']:
         raise ValueError(f'{role}: model does not match the pinned release')
     engine = dict(config=dict(digest='sha256:' + digest_of(bound)),
-                  platform=dict(os='linux', architecture='amd64'),
-                  requires=dict(profile='bluezone-sm89', execution_mode='native_x86_64', sm='89'),
+                  platform=dict(os='linux', architecture=arch),
+                  requires=requires,
                   executable=dict(path='/bin/llama-server', sha256=bound['engine_sha256']))
     document, sha = release.make(contract=pin, pack=pack, launch=release.launch_section({role: arm['launch']}),
                                  engine=engine)
@@ -205,8 +225,9 @@ def _publish_arm(manager, profile, plan, role, deadline, reference, package, rid
     agent.report(rid, report, files)
 
 
-def _measure_arm(manager, profile, plan, role, origin, deadline, reference=None):
-    task, package, home = _prepare(manager, profile, plan, role, origin)
+def _measure_arm(manager, profile, plan, role, origin, deadline, reference=None, *, target_profile=None):
+    target_name, _, _ = _target_spec(profile, target_profile)
+    task, package, home = _prepare(manager, profile, plan, role, origin, target_profile=target_name)
     attempt = 1
     while True:
         status = manager.send(task, package['package_id'], f'held-out-quality-{attempt}')
@@ -215,7 +236,8 @@ def _measure_arm(manager, profile, plan, role, origin, deadline, reference=None)
         attempt += 1
     rid = status['request_id']
     if status['state'] != 'reported':
-        agent = LabAgent(manager.mailbox, name='bluezone-quality', kind='command', profile='bluezone-sm89')
+        worker_name = 'bluezone-quality' if target_name == 'bluezone-sm89' else f'{target_name}-quality'
+        agent = LabAgent(manager.mailbox, name=worker_name, kind='command', profile=target_name)
         if status['state'] == 'requested':
             agent.accept(rid)
         elif status['state'] not in ('accepted', 'running') or status['lab'] != agent.identity:
@@ -238,7 +260,7 @@ def _measure_arm(manager, profile, plan, role, origin, deadline, reference=None)
     return task, rid
 
 
-def run_pair(store_root, profile, origin, *, stop=None):
+def run_pair(store_root, profile, origin, *, stop=None, target_profile=None):
     """Run deterministic child requests. A retry collects any already published report."""
     from .gui_wave_isolation import gpu_locks
 
@@ -252,9 +274,10 @@ def run_pair(store_root, profile, origin, *, stop=None):
     with gpu_locks([profile['gpu_uuid']]) as leases, Store(root) as store:
         profile = dict(profile, _leases=leases, _stop=stop)
         manager = LabManager(store, mailbox=Mailbox(root / 'quality-mailbox'), route='mailbox')
-        ref = _measure_arm(manager, profile, plan, 'reference', origin, deadline)
+        ref = _measure_arm(manager, profile, plan, 'reference', origin, deadline, target_profile=target_profile)
         reference, _, _ = _quality_arm(store, *ref, plan, 'reference')
-        cand = _measure_arm(manager, profile, plan, 'candidate', origin, deadline, reference)
+        cand = _measure_arm(manager, profile, plan, 'candidate', origin, deadline, reference,
+                            target_profile=target_profile)
         return evaluate_retained_quality(store, plan, reference=ref, candidate=cand)
 
 

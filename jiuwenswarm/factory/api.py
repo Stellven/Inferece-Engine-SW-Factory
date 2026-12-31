@@ -149,9 +149,10 @@ def _route(store, task_id, capability, packet, inputs):
                    {'node_id', 'kind', 'evidence_ids', 'why'})
             request = {k: v for k, v in inputs.items() if k != 'node_id'}
             return {'result': actions.request_cc(store, task_id, inputs['node_id'], request, turn=turn)}
-        fields(inputs, {'node_id', 'reason', 'evidence_ids'}, {'node_id', 'reason', 'evidence_ids'})
+        fields(inputs, {'node_id', 'reason', 'evidence_ids', 'plan_patch'}, {'node_id', 'reason', 'evidence_ids'})
         return {'result': actions.request_replan(store, task_id, inputs['node_id'], inputs['reason'],
-                                                 inputs['evidence_ids'], turn=turn)}
+                                                 inputs['evidence_ids'], turn=turn,
+                                                 plan_patch=inputs.get('plan_patch'))}
     if capability in {'scheduler.brief', 'scheduler.propose', 'scheduler.capsule', 'scheduler.evidence'}:
         from .scheduler import finalize, finalize_brief
         from .scheduler_brief import capsule_read, evidence_read

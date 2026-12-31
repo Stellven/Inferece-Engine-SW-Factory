@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 from threading import Event, Lock
 
-from . import contract_v2
+from . import contract_v2, targets
 from .contract import atomic_json
 from .lab_mailbox import MailboxError
 from .lab_manager import PAIRED_VERIFICATION_EXTENSION
@@ -35,8 +35,10 @@ def performance_packages(stage1, stock, panels, benchmark_sha256):
     verified = validate_lab_package_v2(stage1)
     contract = verified['contract']['document']
     fixture = contract.get('extensions', {}).get(PAIRED_VERIFICATION_EXTENSION)
-    if verified['lab_profile'] != 'bluezone-sm89' or not isinstance(fixture, dict) or set(panels) != set(PERFORMANCE_STAGES):
-        raise ValueError('Supply a Bluezone Stage 1 package and Stage 2A and 2B prompt panels')
+    if (verified['lab_profile'] not in targets.PROFILES
+            or not isinstance(fixture, dict) or set(panels) != set(PERFORMANCE_STAGES)):
+        raise ValueError('Supply a supported Stage 1 package and Stage 2A and 2B prompt panels')
+    lab_profile = targets.profile(verified['lab_profile'])
     if (not isinstance(stock.get('id'), str) or stock['id'] == verified['arm']['id']
             or not re.fullmatch(r'[a-f0-9]{64}', stock.get('executable_sha256', ''))
             or not isinstance(stock.get('args'), list) or not isinstance(stock.get('env'), dict)):
@@ -57,7 +59,7 @@ def performance_packages(stage1, stock, panels, benchmark_sha256):
         if policy == BIT_EXACT:
             correctness.update(equivalence='bit_exact_tokens', reference={'arm': stock['id']})
         document = dict(schema='factory.contract/2', contract_id=f"{verified['contract']['id']}-{stage}", version=1,
-                        title=f'Bluezone {stage} screening', purpose='Measure the candidate against same-format stock',
+                        title=f'{lab_profile} {stage} screening', purpose='Measure the candidate against same-format stock',
                         scope=dict(covers=['Paired performance panel'], excludes=['Model quality certification']),
                         target=contract['target'], subject=contract['subject'], execution=dict(by='lab_agent'),
                         arms=[dict(id=stock['id'], role='baseline', summary='Pinned same-format stock'),
@@ -108,9 +110,10 @@ def _candidate_launch(record):
     return {'argv': arm.get('args') or [], 'env': arm.get('env') or {}}
 
 
-def _ready(record):
+def _ready(record, expected_profile=None):
     return (record and record.get('package_schema') == PACKAGE_V2_SCHEMA
-            and record.get('target_profile') == 'bluezone-sm89'
+            and record.get('target_profile') in targets.PROFILES
+            and (expected_profile is None or record.get('target_profile') == expected_profile)
             and all(record['stages'][name]['status'] == 'completed' for name in ('image_assembly', 'model_readiness'))
             and record.get('agent_request_id') and record.get('target_id'))
 
@@ -183,9 +186,11 @@ def _reserve_candidate_id(seen, candidate_id):
 
 def _admit(manager, plan):
     manifest, deliveries = plan['handoff_manifest'], plan['deliveries']
-    if (manifest.get('target_profile', 'bluezone-sm89') != 'bluezone-sm89'
+    raw_profile = manifest.get('target_profile') or 'bluezone-sm89'
+    if (raw_profile not in targets.PROFILES
             or manifest.get('schema') != 'factory.lab-handoff-manifest/1'):
-        raise ValueError('A Bluezone Factory screening handoff is required')
+        raise ValueError('A registered Factory screening handoff target_profile is required')
+    target_profile = targets.profile(raw_profile)
     rows = [row for row in manifest['screening_plan']['tier1_main_effects'] if row['order'] == 1]
     choices = {digest_of(row['choices']): row for row in rows}
     if (not choices or len(rows) != len(choices) or len(deliveries) != len(choices)
@@ -216,8 +221,9 @@ def _admit(manager, plan):
                 raise ValueError('Every screening stage requires a distinct v2 delivery request ID')
             request_ids.add(request_id)
             record = manager.deliveries.get(request_id)
-            if not _ready(record) or record['role'] != 'candidate':
-                raise ValueError(f'{request_id} must be a prepared Bluezone candidate delivery')
+            if not _ready(record, expected_profile=target_profile) or record['role'] != 'candidate':
+                label = 'Bluezone' if target_profile == 'bluezone-sm89' else target_profile
+                raise ValueError(f'{request_id} must be a prepared {label} candidate delivery')
             if record['stages']['runtime_evaluation']['status'] != 'pending':
                 raise ValueError(f'{request_id} has already been dispatched')
             records[stage] = record
@@ -255,7 +261,7 @@ def _admit(manager, plan):
         candidates[key] = {'choices': delivery['choices'], 'candidate_id': initial['candidate_id'],
                            'build': dict(engine_id=initial['engine_id'], executable_sha256=assembly['executable']['sha256'],
                                          builder_receipt_sha256=assembly.get('builder_receipt_sha256')),
-                           'target_id': initial['target_id'],
+                           'target_id': initial['target_id'], 'target_profile': target_profile,
                            'gate_policy': policy, 'panels': snapshots,
                            'stages': {stage: {'request_id': requests[stage], 'status': 'waiting'} for stage in STAGES}}
         selection, = (item for item in delivery['choices'].items() if item[1] != 'stock')
@@ -379,22 +385,34 @@ def _finish(stage, candidate, report):
     return {'status': 'passed', **metrics}
 
 
+def _resolve_target_profile(state, candidate=None):
+    raw = (
+        (candidate or {}).get('target_profile')
+        or ((candidate or {}).get('screening_pins') or {}).get('target_profile')
+        or state.get('target_profile')
+        or 'bluezone-sm89'
+    )
+    return targets.profile(raw)
+
+
 def _publish_results(directory, state):
     """Keep a separate engineering view of Stage 2B, including unsuccessful quality verdicts."""
     directory.mkdir(parents=True, exist_ok=True)
     results, deliveries = [], []
     candidate_ids = set()
+    campaign_target_profile = _resolve_target_profile(state)
     for candidate in state['candidates'].values():
         _reserve_candidate_id(candidate_ids, candidate['candidate_id'])
         stage = candidate['stages']['stage2b']
         if stage['status'] != 'passed':
             continue
         cid = candidate['candidate_id']
+        candidate_target = _resolve_target_profile(state, candidate)
         delivery = dict(combo_id=cid, choices=candidate['choices'], gate_policy=candidate['gate_policy'],
                         stage2b_report_sha256=stage['report_sha256'], compiled_receipt=dict(candidate['build']))
         row = dict(id=cid, decode_tok_s=stage['useful_decode_tok_s'],
                    vram_peak_mib=stage['peak_memory_bytes'] / 2**20, gpu=stage['gpu_uuid'],
-                   target_profile='bluezone-sm89')
+                   target_profile=candidate_target)
         if 'stage1' in candidate['stages']:
             row['stage1_ok'] = candidate['stages']['stage1']['status'] == 'passed'
         if candidate['gate_policy'] != BIT_EXACT:
@@ -406,7 +424,7 @@ def _publish_results(directory, state):
         deliveries.append(dict(delivery, sha256=digest_of(delivery)))
         results.append(row)
     bundle = dict(schema='factory.screening-results/1', campaign_id=state['screening_id'],
-                  handoff_sha256=state['handoff_sha256'], target_profile='bluezone-sm89', deliveries=deliveries)
+                  handoff_sha256=state['handoff_sha256'], target_profile=campaign_target_profile, deliveries=deliveries)
     atomic_json(directory / 'wave-handoff.json', dict(bundle, sha256=digest_of(bundle)))
     atomic_json(directory / 'stage2b-leaderboard.json', dict(results=results))
 
@@ -460,7 +478,9 @@ class LabScreenings:
             requests = {row['request_id'] for candidate in candidates.values() for row in candidate['stages'].values()}
             if requests & self._owners.keys():
                 raise ValueError('A delivery is already owned by a different screening campaign')
+            target_profile = targets.profile(plan['handoff_manifest'].get('target_profile') or 'bluezone-sm89')
             state = dict(schema='factory.lab-screening/1', screening_id=screening_id, state='registered',
+                         target_profile=target_profile,
                          handoff_sha256=plan['handoff_manifest']['manifest_sha256'], candidates=candidates,
                          finalists=None, matrix_applicability=plan['handoff_manifest'].get('matrix_applicability', {}))
             self._save(state)
@@ -529,7 +549,7 @@ class LabScreenings:
             if self._stopping.is_set():
                 return True
             # Prevent a failed external scorer from stopping the Manager's other screenings.
-            if isinstance(exc, RuntimeError) and 'Bluezone GPU is already reserved' in str(exc):
+            if isinstance(exc, RuntimeError) and 'GPU is already reserved' in str(exc):
                 candidate.update(quality_gate='waiting', quality_reason='gpu_reserved')
                 return True
             candidate.update(quality_gate='inconclusive', quality_reason='quality_run_failed',

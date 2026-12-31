@@ -439,7 +439,7 @@ def _receipt_reader_tool(receipt_dir, events, agent_id, *, extra_secrets=()):
 
 
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
-                        authorize=None, *, receipt_dir=None):
+                        authorize=None, *, receipt_dir=None, trace_path=None, trace_meta=None):
     from .deep_agent_runtime import invoke_factory_deep_agent
 
     api_key, base_url, model = settings
@@ -467,6 +467,8 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
         max_iterations=iterations,
         agent_id=agent_id,
         retry_transport=True,
+        trace_path=trace_path,
+        trace_meta=trace_meta,
     )
 
 
@@ -509,6 +511,18 @@ def _merge_usage(first, second):
         elif value is not None:
             merged[key] = value
     return merged
+
+
+def _resolve_trace_path(env: dict[str, str]) -> Path | None:
+    explicit = env.get('FACTORY_TRACE_PATH') or os.environ.get('FACTORY_TRACE_PATH')
+    if explicit and explicit.strip():
+        return Path(explicit.strip())
+    home = env.get('FACTORY_HOME') or os.environ.get('FACTORY_HOME')
+    task_id = env.get('FACTORY_TASK_ID') or os.environ.get('FACTORY_TASK_ID')
+    if not home or not task_id:
+        return None
+    safe_task = re.sub(r'[^A-Za-z0-9._-]+', '_', str(task_id)).strip('._') or 'task'
+    return Path(home).resolve() / 'sessions' / f'{safe_task}.trace.jsonl'
 
 
 async def _run(request, mcp_path, role, events, settings):
@@ -627,10 +641,17 @@ async def _run(request, mcp_path, role, events, settings):
                                  'and destination and use cc_source_apply_input with its artifact ID, SHA256 '
                                  'and path. On a stale preimage, inspect and reconcile the existing edits.')
             handoff_tools = [tool for tool in page.tools if tool.name == 'cc_call'] if packet else []
+            trace_path = _resolve_trace_path(env)
+            trace_meta = {
+                'task_id': env.get('FACTORY_TASK_ID'),
+                'node_id': env.get('FACTORY_NODE_ID'),
+                'turn': env.get('FACTORY_TURN') or env.get('FACTORY_SCHEDULER_TURN'),
+                'phase': 'primary',
+            }
             result = await _invoke_agent(settings, role, instructions,
                                          iterations,
                                          client, page.tools, query, request.request_id, events, timeout,
-                                         receipt_dir=receipt_dir)
+                                         receipt_dir=receipt_dir, trace_path=trace_path, trace_meta=trace_meta)
             usage = _extract_usage(result)
             if (handoff_tools and result.get('result_type') == 'error'
                     and result.get('output') == ITERATIONS_EXHAUSTED
@@ -640,7 +661,8 @@ async def _run(request, mcp_path, role, events, settings):
                 result = await _invoke_agent(settings, role, HANDOFF_INSTRUCTIONS, HANDOFF_ITERATIONS,
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
                                              events, timeout, authorize=lambda args: _handoff_allows(packet, args),
-                                             receipt_dir=receipt_dir)
+                                             receipt_dir=receipt_dir, trace_path=trace_path,
+                                             trace_meta={**trace_meta, 'phase': 'handoff'})
                 usage = _merge_usage(usage, _extract_usage(result))
     # The pinned ReAct runtime returns this exact terminal result when its loop
     # exhausts (optionally carrying rail-captured usage/tokens). A model answer,

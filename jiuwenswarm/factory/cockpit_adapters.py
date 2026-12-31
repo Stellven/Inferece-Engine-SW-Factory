@@ -6290,22 +6290,156 @@ class ContinuousRunController:
         return True
 
     @classmethod
-    def _is_external_worker_alive(cls, wave_root: Path, wave_id: str | None) -> bool:
-        if cls._is_wave_lock_held(wave_root, wave_id):
-            return True
+    def _read_external_worker_meta(
+        cls, wave_root: Path, wave_id: str | None, campaign_id: str | None = None,
+    ) -> tuple[Path, dict[str, Any]] | None:
         if not wave_id or not isinstance(wave_id, str) or not SAFE_WAVE_ID.fullmatch(wave_id):
-            return False
+            return None
         wave_dir = wave_root / wave_id
         pid_file = wave_dir / 'worker-pid.json'
         if wave_dir.is_symlink() or pid_file.is_symlink() or not pid_file.is_file():
-            return False
+            return None
         meta = _read_json_file(pid_file)
         if not isinstance(meta, dict) or meta.get('wave_id') != wave_id:
-            return False
+            return None
+        if campaign_id is not None and meta.get('campaign_id') not in (None, campaign_id):
+            return None
         pid = meta.get('pid')
-        return isinstance(pid, int) and cls._is_pid_alive(pid)
+        if type(pid) is not int or pid <= 0:
+            return None
+        return wave_dir, meta
 
-    def _stop_now_persisted_campaign_locked(self, campaign_id: str) -> dict[str, Any] | None:
+    @classmethod
+    def _is_external_worker_alive(cls, wave_root: Path, wave_id: str | None) -> bool:
+        if cls._is_wave_lock_held(wave_root, wave_id):
+            return True
+        found = cls._read_external_worker_meta(wave_root, wave_id)
+        if found is None:
+            return False
+        _, meta = found
+        return cls._is_pid_alive(int(meta['pid']))
+
+    @classmethod
+    def _terminate_external_worker(
+        cls, wave_root: Path, wave_id: str, campaign_id: str, *, grace_s: float = 3.0,
+    ) -> bool:
+        """Verify and terminate a detached external wave worker recorded in worker-pid.json.
+
+        Returns True if the worker is confirmed terminated (or already exited), False if
+        the process could not be safely verified/signalled (e.g. missing metadata, reused
+        PID outside recorded process group, or self PID).
+        """
+        found = cls._read_external_worker_meta(wave_root, wave_id, campaign_id=campaign_id)
+        if found is None:
+            return not cls._is_wave_lock_held(wave_root, wave_id)
+        wave_dir, meta = found
+        pid = int(meta['pid'])
+        pgid = int(meta['pgid']) if type(meta.get('pgid')) is int and meta['pgid'] > 0 else pid
+
+        # Safety guard: never signal the current Cockpit process or its own process group.
+        if pid == os.getpid():
+            return False
+        if not cls._is_pid_alive(pid):
+            return not cls._is_wave_lock_held(wave_root, wave_id)
+
+        if os.name == 'nt':
+            subprocess.run(
+                ['taskkill', '/PID', str(pid), '/T'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            deadline = time.monotonic() + max(0.1, float(grace_s))
+            while time.monotonic() < deadline and cls._is_pid_alive(pid):
+                time.sleep(0.05)
+            if cls._is_pid_alive(pid):
+                subprocess.run(
+                    ['taskkill', '/PID', str(pid), '/T', '/F'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end and cls._is_pid_alive(pid):
+                time.sleep(0.05)
+            return not cls._is_pid_alive(pid)
+
+        import signal
+
+        try:
+            actual_pgid = os.getpgid(pid)
+            my_pgid = os.getpgrp()
+        except ProcessLookupError:
+            return not cls._is_wave_lock_held(wave_root, wave_id)
+        except OSError:
+            return False
+
+        # Refuse to signal our own process group or a PID whose PGID no longer matches the recorded detached session.
+        if actual_pgid == my_pgid or pgid == my_pgid or actual_pgid != pgid:
+            return False
+
+        def _pg_alive() -> bool:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            except OSError:
+                pass
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            # On POSIX, a zombie process still responds to kill(..., 0) until reaped.
+            try:
+                proc_stat = Path(f'/proc/{pid}/stat')
+                if proc_stat.is_file():
+                    stat_text = proc_stat.read_text(encoding='utf-8', errors='replace')
+                    rparen = stat_text.rfind(')')
+                    if rparen != -1 and stat_text[rparen + 2:rparen + 3] == 'Z':
+                        return False
+                else:
+                    ps = subprocess.run(
+                        ['ps', '-o', 'state=', '-p', str(pid)],
+                        capture_output=True, text=True, timeout=1.0, check=False,
+                    )
+                    state = (ps.stdout or '').strip()
+                    if not state or state.startswith('Z'):
+                        return False
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return True
+
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return not cls._is_wave_lock_held(wave_root, wave_id)
+        except PermissionError:
+            return False
+
+        deadline = time.monotonic() + max(0.1, float(grace_s))
+        while time.monotonic() < deadline:
+            if not _pg_alive() and not cls._is_wave_lock_held(wave_root, wave_id):
+                return True
+            time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+
+        if _pg_alive():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return False
+
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            if not _pg_alive() and not cls._is_wave_lock_held(wave_root, wave_id):
+                return True
+            time.sleep(0.05)
+        return not _pg_alive() and not cls._is_wave_lock_held(wave_root, wave_id)
+
+    def _stop_now_persisted_campaign_locked(self, campaign_id: str, *, grace_s: float = 3.0) -> dict[str, Any] | None:
         """Stop or clean up a persisted campaign not tracked in this process's memory."""
         path = self._find_persisted_campaign_path(campaign_id)
         if path is None:
@@ -6326,7 +6460,15 @@ class ContinuousRunController:
         ]
         if not running_wave_ids and camp.get('wave_id'):
             running_wave_ids.append(str(camp['wave_id']))
-        worker_alive = any(self._is_external_worker_alive(wave_root, wid) for wid in running_wave_ids)
+        terminated_external = False
+        still_alive_waves: list[str] = []
+        for wid in running_wave_ids:
+            if self._is_external_worker_alive(wave_root, wid):
+                if self._terminate_external_worker(wave_root, wid, campaign_id, grace_s=grace_s):
+                    terminated_external = True
+                else:
+                    still_alive_waves.append(wid)
+        worker_alive = bool(still_alive_waves)
 
         for it in iterations:
             if isinstance(it, dict) and it.get('status') == 'pending':
@@ -6351,6 +6493,7 @@ class ContinuousRunController:
                 for wid in running_wave_ids:
                     wave_dir = wave_root / wid
                     if wave_dir.is_dir() and not wave_dir.is_symlink():
+                        WaveExecutor._clear_worker_pid(wave_dir)
                         try:
                             WaveExecutor._abandon_dispatch(wave_dir, active_attempt_id, cancelled=True)
                         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -6366,7 +6509,11 @@ class ContinuousRunController:
                     if isinstance(it, dict) and it.get('status') in {'running', 'awaiting_lifecycle'}:
                         it['status'] = 'cancelled'
                         it['finished_at'] = now
-                        it['note'] = 'Cancelled (orphaned worker already exited)'
+                        it['note'] = (
+                            'Cancelled (terminated persisted external worker)'
+                            if terminated_external
+                            else 'Cancelled (orphaned worker already exited)'
+                        )
                 camp['status'] = 'cancelled'
                 camp.pop('worker_alive_external', None)
                 camp.pop('cancel_state', None)
@@ -6384,7 +6531,7 @@ class ContinuousRunController:
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             if camp is None:
-                persisted = self._stop_now_persisted_campaign_locked(campaign_id)
+                persisted = self._stop_now_persisted_campaign_locked(campaign_id, grace_s=grace_s)
                 if persisted is not None:
                     return persisted
                 raise KeyError(f'Unknown continuous run campaign: {campaign_id}')

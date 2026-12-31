@@ -28,6 +28,7 @@ from so_binding import (  # noqa: E402
     dynamic_target_aliases,
     extract_aliases,
     extract_hardware_aliases,
+    is_model_agnostic_doc,
     merge_dynamic_models_into_workspace,
     sanitize_dynamic_model_entries,
 )
@@ -613,15 +614,21 @@ def build_catalog_index(
         primary_mf = select_primary_misfit(diag["misfits"], default_pool)
         ordered_misfits = ([primary_mf] + [m for m in diag["misfits"] if m is not primary_mf]) if primary_mf else []
 
-        m_aliases = m_info["aliases"] if m_info else set()
-        matched_h = [
-            hb["config_name"]
-            for hb in h_list
-            if {
-                t for t in re.split(r"[-_./]", f"{pathlib.Path(hb['config_name']).stem.lower()}-{(hb.get('server') or {}).get('model_alias', '').lower()}")
-                if len(t) >= 3 and t not in GENERIC_ALIAS_STOP
-            } & m_aliases
-        ]
+        m_doc = workspace.objects.get(given["model"])
+        model_agnostic = is_model_agnostic_doc(m_doc)
+        m_aliases = set() if model_agnostic else (m_info["aliases"] if m_info else set())
+        matched_h = (
+            []
+            if model_agnostic
+            else [
+                hb["config_name"]
+                for hb in h_list
+                if {
+                    t for t in re.split(r"[-_./]", f"{pathlib.Path(hb['config_name']).stem.lower()}-{(hb.get('server') or {}).get('model_alias', '').lower()}")
+                    if len(t) >= 3 and t not in GENERIC_ALIAS_STOP
+                } & m_aliases
+            ]
+        )
         # Pass exact {pool: bytes} dict to so_check.Hardware (NOT raw environment YAML dict!).
         exact_alloc = dict(e_info["allocatable_bytes"]) if e_info else None
         pool_alloc_b = exact_alloc.get(default_pool) if exact_alloc else None
@@ -632,15 +639,19 @@ def build_catalog_index(
         seam = h_info["seam"] if h_info else assess_planner_seam(given["hardware"])
         dyn_meta = dynamic_target_meta.get(sp["id"])
         target_aliases = (
-            dynamic_target_aliases(
-                sp["id"],
-                given["model"],
-                label=str(dyn_meta.get("label") or ""),
-                pack_id=str(dyn_meta.get("pack_id") or ""),
-                checkpoint=str(ckpt or ""),
+            set()
+            if model_agnostic
+            else (
+                dynamic_target_aliases(
+                    sp["id"],
+                    given["model"],
+                    label=str(dyn_meta.get("label") or ""),
+                    pack_id=str(dyn_meta.get("pack_id") or ""),
+                    checkpoint=str(ckpt or ""),
+                )
+                if dyn_meta is not None
+                else (extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases)
             )
-            if dyn_meta is not None
-            else (extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases)
         )
         target_entry: dict[str, Any] = {
             "id": sp["id"], "title": sp.get("title") or sp["id"],
@@ -661,6 +672,7 @@ def build_catalog_index(
             "profile": seam["profile"], "planner_compatible": seam["planner_compatible"], "planner_seam": seam,
             "matching_harnesses": matched_h,
             "aliases": target_aliases,
+            **({"model_agnostic": True} if model_agnostic else {}),
             **({
                 "dynamic": True,
                 "dynamic_pack_id": dyn_meta.get("pack_id"),

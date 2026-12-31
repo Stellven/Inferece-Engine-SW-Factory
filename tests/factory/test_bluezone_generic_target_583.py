@@ -154,3 +154,82 @@ def test_ontology_validate_and_check_generic_bluezone_target():
     assert "Spec bluezone-sm89 (target)" in combined, combined
     assert "granite" not in combined.lower(), combined
     assert "Blocking issues (1)" in combined and "contract.allowed_transformations" in combined, combined
+
+
+def test_so_catalog_index_and_stage0_match_binding_catalog_for_generic_bluezone():
+    """Seeded negative control: so_catalog.build_catalog_index & Stage-0 must honor model_agnostic."""
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    import so_binding
+    import so_catalog
+    import so_stage0
+
+    catalog = so_catalog.build_catalog_index(ONTO_ROOT)
+    bz = catalog["targets_by_id"]["bluezone-sm89"]
+    assert bz.get("model_agnostic") is True
+    assert bz["aliases"] == set()
+    assert bz["matching_harnesses"] == []
+
+    # Stage-0 intake with explicit bluezone-sm89 must NOT fail with model_pack_mismatch
+    for prompt in (
+        "Optimize Qwen2.5-1.5B-Instruct Q4_K_M on bluezone-sm89.",
+        "Optimize Llama-3.2-3B-Instruct Q4_K_M on bluezone-sm89.",
+    ):
+        plan = so_stage0.build_stage0_plan(
+            prompt,
+            onto_dir=ONTO_ROOT,
+            catalog=catalog,
+            hints={"target": "bluezone-sm89"},
+        )
+        blocking_reasons = [
+            (q.get("id"), q.get("reason"))
+            for q in (plan.get("questions") or [])
+            if isinstance(q, dict)
+        ]
+        assert ("select_target", "model_pack_mismatch") not in blocking_reasons, (prompt, plan)
+        assert plan.get("system_facts", {}).get("target") == "bluezone-sm89", (prompt, plan)
+
+    # Unpinned unknown model must return unknown (not model_mismatch) and exclude generic bluezone from possible_bindings
+    unk = so_binding.resolve_target_binding(
+        "Optimize FakeModel-9.0-Tiny on bluezone-sm89.",
+        {},
+        {},
+        catalog,
+        default_target_id=MUSE_TARGET,
+    )
+    assert unk.status == "unknown", unk
+    assert all(b["target_id"] != "bluezone-sm89" for b in unk.possible_bindings)
+
+    # Hardware mismatch on build_catalog_index must classify as hardware_mismatch (not model_mismatch)
+    hw_mm = so_binding.resolve_target_binding(
+        "Optimize Qwen2.5-1.5B-Instruct Q4_K_M on DGX Spark GB10.",
+        {"target": "bluezone-sm89"},
+        {},
+        catalog,
+    )
+    assert hw_mm.status == "mismatch" and hw_mm.mismatch is not None
+    assert hw_mm.mismatch["kind"] == "hardware_mismatch"
+
+
+def test_prepare_dynamic_ontology_resolves_generic_bluezone_without_mismatch(tmp_path: Path):
+    from jiuwenswarm.factory import intent_compiler
+
+    meta = intent_compiler.prepare_dynamic_ontology(
+        "Optimize Qwen2.5-1.5B-Instruct Q4_K_M on bluezone-sm89.",
+        target="bluezone-sm89",
+        ontology_dir=ONTO_ROOT,
+        overlay_dir=tmp_path / "dyn-onto",
+        dynamic_models=[
+            {
+                "model_id": "model/other-registered-7b",
+                "label": "Other-Registered-7B",
+                "quant": "Q4_K_M",
+                "compatible_targets": ["bluezone-sm89"],
+                "source": "registered_gguf",
+            }
+        ],
+    )
+    assert meta.get("status") != "mismatch", meta
+    res = meta.get("resolution")
+    assert res is not None and res.status == "resolved", meta
+    assert res.target is not None and res.target["id"] == "bluezone-sm89", meta

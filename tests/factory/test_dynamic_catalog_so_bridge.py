@@ -584,7 +584,7 @@ def test_dynamic_multi_hw_multi_quant_and_static_catalog_unpolluted(tmp_path: Pa
     # Existing static targets remain completely unaffected and unambiguous.
     for prompt, expected_tid in (
         ("Optimize Granite-4.0-H-Tiny Q4_K_M on Bluezone", "spec/granite-4.0-h-tiny-on-bluezone-sm89/target"),
-        ("Optimize Granite-4.0-H-Tiny Q2_K on Bluezone", "bluezone-sm89"),
+        ("Optimize Granite-4.0-H-Tiny Q2_K on Bluezone", "spec/granite-4.0-h-tiny-on-bluezone-sm89/target"),
         ("Optimize LFM2.5-24B-A2B on Bluezone", "spec/lfm2.5-24b-a2b-on-bluezone-sm89/target"),
         ("Optimize MiMo-V2.6-Flash MXFP4 on DGX Spark", "spec/mimo-mxfp4-on-dgx-spark/target"),
         ("Optimize Muse-Spark-Open on DGX Spark", "spec/muse-spark-open-on-dgx-spark/target"),

@@ -517,13 +517,16 @@ def _target_identity(target: dict[str, Any]) -> dict[str, Any]:
     return ident if isinstance(ident, dict) and "family" in ident and "hw_key" in ident else compute_target_identity(target)
 
 
-def _is_model_agnostic_doc(model_doc: dict[str, Any] | None) -> bool:
+def is_model_agnostic_doc(model_doc: dict[str, Any] | None) -> bool:
     if not isinstance(model_doc, dict):
         return False
     for stmt in model_doc.get("statements") or ():
         if isinstance(stmt, dict) and stmt.get("property") == "model_agnostic" and stmt.get("value") is True:
             return True
     return False
+
+
+_is_model_agnostic_doc = is_model_agnostic_doc
 
 
 def build_binding_catalog(ws: Any, *, dynamic_models: Any = None) -> dict[str, Any]:
@@ -1086,7 +1089,8 @@ def resolve_target_binding(
     def make_unknown(models: list[str], detail: str = "") -> TargetResolution:
         return TargetResolution(
             status="unknown", unknown_models=models, requested_packs=req_packs,
-            possible_bindings=[_binding_entry(t, exact_match=False) for t in all_targets], detail=detail,
+            possible_bindings=[_binding_entry(t, exact_match=False) for t in all_targets if not t.get("model_agnostic")],
+            detail=detail,
         )
 
     explicit_tid = answers.get("select_target") or hints.get("target")
@@ -1118,6 +1122,8 @@ def resolve_target_binding(
     if not scored:
         mentioned_fams = {m["family"] for m in intent.mentions if not m["is_unknown"] and m["family"]}
         for t in all_targets:
+            if t.get("model_agnostic"):
+                continue
             if (fam := _target_identity(t)["family"]) in mentioned_fams:
                 scored.append((len(fam) + hw_bonus(t), t))
     scored.sort(key=lambda x: x[0], reverse=True)

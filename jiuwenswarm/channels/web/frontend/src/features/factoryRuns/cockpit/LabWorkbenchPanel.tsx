@@ -782,7 +782,7 @@ export function LabWorkbenchPanel({
             cursor: totalDiags > 0 ? 'pointer' : 'default',
           }}
           onClick={() => {
-            if (totalDiags > 0) onNavigate('rsi', 'orchestrator');
+            if (totalDiags > 0) onNavigate('rsi');
           }}
         >
           <strong style={{ color: '#4c1d95' }}>Active RSI Diagnosis Calls ({totalDiags})</strong>

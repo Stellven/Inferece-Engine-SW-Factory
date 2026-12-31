@@ -1,0 +1,139 @@
+/* Scoped restoration of 1998 HTML4 Times New Roman defaults inside .srsi-root (undoes global Tailwind preflight) */
+.srsi-root,
+.srsi-root * {
+  font-family: 'Times New Roman', Times, serif !important;
+  border-radius: 0;
+  box-shadow: none;
+  text-shadow: none;
+  background-image: none;
+}
+
+.srsi-root {
+  background-color: #ffffff;
+  color: #000000;
+  font-size: 16px;
+  line-height: 1.35;
+  letter-spacing: normal;
+  padding: 12px 16px;
+  border: none;
+  width: 100%;
+}
+
+.srsi-root h1 {
+  display: block;
+  font-size: 26px;
+  font-weight: bold;
+  margin: 0.4em 0 0.5em 0;
+  color: #000000;
+}
+
+.srsi-root h2 {
+  display: block;
+  font-size: 20px;
+  font-weight: bold;
+  margin: 1.1em 0 0.4em 0;
+  color: #000000;
+}
+
+.srsi-root h3 {
+  display: block;
+  font-size: 16px;
+  font-weight: bold;
+  margin: 0.8em 0 0.35em 0;
+  color: #000000;
+}
+
+.srsi-root p {
+  display: block;
+  margin: 0.55em 0;
+  color: #000000;
+}
+
+.srsi-root ul {
+  display: block;
+  list-style-type: disc;
+  margin: 0.55em 0;
+  padding-left: 32px;
+  color: #000000;
+}
+
+.srsi-root li {
+  display: list-item;
+  margin: 0.2em 0;
+  color: #000000;
+}
+
+.srsi-root a {
+  color: #0000ee;
+  text-decoration: underline;
+}
+
+.srsi-root a:visited {
+  color: #551a8b;
+}
+
+.srsi-root table {
+  border-collapse: collapse;
+  border: none;
+  margin: 0.5em 0;
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.srsi-root th,
+.srsi-root td {
+  border: none;
+  text-align: left;
+  vertical-align: top;
+  padding: 2px 14px 2px 0;
+  font-size: 15px;
+  color: #000000;
+  white-space: nowrap;
+}
+
+.srsi-root th {
+  font-weight: bold;
+}
+
+.srsi-root pre {
+  display: block;
+  margin: 0.55em 0;
+  padding: 0;
+  background-color: #ffffff;
+  color: #000000;
+  border: none;
+  font-size: 15px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+.srsi-root select,
+.srsi-root button {
+  appearance: auto;
+  font-size: 15px;
+  color: #000000;
+  background-color: #efefef;
+  border: 1px solid #767676;
+  padding: 1px 6px;
+  margin-right: 6px;
+  cursor: pointer;
+}
+
+.srsi-root button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.srsi-root svg {
+  display: block;
+  background-color: #ffffff;
+  max-width: 680px;
+  width: 100%;
+  margin: 6px 0;
+}
+
+.srsi-axis-label {
+  font-size: 12px;
+  fill: #000000;
+}

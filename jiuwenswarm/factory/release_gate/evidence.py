@@ -219,9 +219,9 @@ def wave_evidence(directory, release, cid):
     return evidence
 
 
-def rsi_decision(journal, evidence):
-    """Read the existing RSI journal. Both immutable events must match the wave."""
-    if journal is None or not journal.is_file():
+def rsi_decision(factory_db, evidence):
+    """Read release approval observations from factory.sqlite Outbox records."""
+    if factory_db is None or not factory_db.is_file():
         return None
     expected = {key: evidence[key] for key in ('campaign_id', 'wave_id', 'rsi_handoff_sha256')}
     expected['m2_sha'] = evidence['identity']['m2_sha']
@@ -229,28 +229,38 @@ def rsi_decision(journal, evidence):
     handoff_id = 'bluezone-release-handoff/' + expected['rsi_handoff_sha256']
     decision_id = 'bluezone-release-decision/' + expected['rsi_handoff_sha256']
     try:
-        with sqlite3.connect(journal.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+        with sqlite3.connect(factory_db.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as db:
             rows = db.execute(
-                'SELECT id,type,payload,previous_hash,event_hash FROM events WHERE id IN (?,?) ORDER BY seq',
+                'SELECT obs_id, kind, "values" FROM observations WHERE obs_id IN (?, ?) ORDER BY rowid',
                 (handoff_id, decision_id),
             ).fetchall()
     except sqlite3.Error:
         return None
     if len(rows) != 2:
         return None
-    for eid, kind, data, previous, digest in rows:
-        envelope = {'id': eid, 'type': kind, 'payload': json.loads(data), 'previous': previous}
-        wire = json.dumps(envelope, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
-        _require(hashlib.sha256(wire).hexdigest() == digest, 'rsi_journal_invalid')
-    receipt, decision = rows
-    payload = json.loads(decision[2])
+    by_id = {obs_id: (kind, json.loads(data)) for obs_id, kind, data in rows}
+    if handoff_id not in by_id or decision_id not in by_id:
+        return None
+    receipt_kind, receipt_payload = by_id[handoff_id]
+    decision_kind, decision_payload = by_id[decision_id]
+    receipt_wire = json.dumps(
+        {'id': handoff_id, 'kind': receipt_kind, 'values': receipt_payload},
+        sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+    ).encode()
+    receipt_sha = hashlib.sha256(receipt_wire).hexdigest()
+    decision_wire = json.dumps(
+        {'id': decision_id, 'kind': decision_kind, 'values': decision_payload},
+        sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+    ).encode()
+    decision_sha = hashlib.sha256(decision_wire).hexdigest()
+    payload = dict(decision_payload)
     disposition = payload.pop('disposition', None)
-    _require(receipt[0:2] == (handoff_id, 'bluezone_release_handoff_verified')
-             and decision[0:2] == (decision_id, 'bluezone_release_decided')
-             and json.loads(receipt[2]) == expected
-             and payload == {**expected, 'verified_handoff': receipt[4]}
+    _require(receipt_kind in {'rsi_release_handoff', 'rsi_outbox_ack'}
+             and decision_kind in {'rsi_release_decision', 'rsi_outbox_ack'}
+             and receipt_payload == expected
+             and payload == {**expected, 'verified_handoff': receipt_sha}
              and disposition in {'accept_flat', 'reject'}, 'rsi_decision_invalid')
-    return {'receipt_sha256': receipt[4], 'decision_sha256': decision[4], 'disposition': disposition}
+    return {'receipt_sha256': receipt_sha, 'decision_sha256': decision_sha, 'disposition': disposition}
 
 
 def release_receipt(evidence, sha, *, rsi=None):

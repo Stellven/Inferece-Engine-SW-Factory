@@ -64,7 +64,7 @@ function citationHref(run: CapsuleSwarmRun, proposal: CapsuleSwarmResult['propos
   return `${run.repo}/blob/${run.revision}/${parts.map(encodeURIComponent).join('/')}#L${proposal.line}`;
 }
 
-const MANUFACTURING = new Set(['queued', 'running', 'awaiting_rsi']);
+const MANUFACTURING = new Set(['queued', 'running']);
 const manufactureKey = (option: SwarmManufactureTarget) => `${option.factory_run_id}:${option.request_id}`;
 
 function BuildCapsule({ runId, lane }: { runId: string; lane: string }) {

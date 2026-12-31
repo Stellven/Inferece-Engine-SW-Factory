@@ -9,7 +9,7 @@ Architecture:
 - Serves the built OpenJiuwenSwarm React SPA (``jiuwenswarm/channels/web/frontend/dist``) in
   standalone Cockpit mode, with SPA fallback for Factory deep links.
 - Mounts ``/api/factory/cockpit/*`` directly via ``attach_cockpit_routes`` reading live Loop 1
-  Factory roots, Loop 2 Lab Manager (``:19220``), and Loop 3 RSI Cockpit (``:19207``).
+  Factory roots, Loop 2 Lab Manager (``:19220``), and Loop 3 M3 Spark RSI Blackboard.
 - Proxies other ``/api/factory/*`` reads to Studio over HTTP or a local Unix socket so embedded
   Intent / Planner / Scheduler views also show live production state.
 - Enforces read-only mode by default (blocking mutating ``POST``/``PUT``/``PATCH``/``DELETE``
@@ -39,7 +39,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from jiuwenswarm.factory.agent_runtime import read_api_key
 from jiuwenswarm.factory.cockpit_adapters import (
     LabBridgeAdapter,
-    RsiBridgeAdapter,
+    SparkRsiBridgeAdapter,
     read_deployment_provenance,
 )
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
@@ -280,8 +280,9 @@ def create_cockpit_app(
             token='' if read_only and not use_lab_credentials else None,
             queue_token=queue_token,
         )
-        rsi_adapter = RsiBridgeAdapter(
-            cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
+        rsi_adapter = SparkRsiBridgeAdapter(
+            extra_store_dirs=extra_roots or None,
+            cockpit_url=rsi_url,
             operations_dir=rsi_ops_dir,
             operator_token='' if read_only else None,
         )
@@ -450,13 +451,13 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         '--rsi-url',
-        default=os.environ.get('RSI_COCKPIT_URL', 'http://127.0.0.1:19207'),
-        help='Loop 3 RSI Cockpit base URL.',
+        default='',
+        help='Deprecated compatibility flag (Spark RSI reads local BlackboardProjector directly).',
     )
     parser.add_argument(
         '--rsi-ops-dir',
-        default=os.environ.get('RSI_OPERATIONS_DIR', str(Path.home() / '.local/share/rsidemo/operations')),
-        help='Optional RSI operations directory for file fallback.',
+        default=os.environ.get('SPARK_RSI_HOME', ''),
+        help='Optional Spark RSI factory_home directory override.',
     )
     parser.add_argument(
         '--extra-stores',

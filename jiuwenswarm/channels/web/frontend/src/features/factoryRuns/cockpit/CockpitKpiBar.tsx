@@ -66,8 +66,19 @@ export function CockpitKpiBar({
 
   const rsiKpi = snapshot?.kpi.rsi;
   const rsiBadge = capabilityBadgeMeta(rsiKpi?.status ?? 'degraded_offline');
-  const pendingApprovals = rsiKpi?.pending_approvals ?? 0;
-  const tokensLeft = rsiKpi?.codex_tokens_remaining;
+  const rsiPhase = rsiKpi?.phase ?? rsiKpi?.mode ?? 'IDLE';
+  const champTokS =
+    typeof rsiKpi?.champion_tok_s === 'number' && Number.isFinite(rsiKpi.champion_tok_s)
+      ? rsiKpi.champion_tok_s
+      : null;
+  const baseTokS =
+    typeof rsiKpi?.baseline_tok_s === 'number' && Number.isFinite(rsiKpi.baseline_tok_s) && rsiKpi.baseline_tok_s > 0
+      ? rsiKpi.baseline_tok_s
+      : null;
+  const champSpeedup = champTokS !== null && baseTokS !== null ? champTokS / baseTokS : null;
+  const l3PassCount = rsiKpi?.l3_pass_count ?? 0;
+  const tacticCount = rsiKpi?.tactic_count ?? rsiKpi?.diagnosis_count ?? 0;
+  const unackedCmds = rsiKpi?.unacked_commands ?? rsiKpi?.pending_approvals ?? 0;
 
   return (
     <div className="ck-kpi-grid-4" data-testid="cockpit-kpi-bar">
@@ -138,10 +149,10 @@ export function CockpitKpiBar({
           </div>
           <div className="ck-kpi-sub">
             {isBluezoneSm89 && bestWaveCandidate
-              ? `${benchmarkSourceLabel(waveSource)} · ${profileWaves.length} C×D×R ${profileWaves.length === 1 ? 'wave' : 'waves'} · Open Rooflines →`
+              ? `${benchmarkSourceLabel(waveSource)} · ${profileWaves.length} C×D×R ${profileWaves.length === 1 ? 'wave' : 'waves'} · Open Natural Charts →`
               : repoFactoryPct !== null
-                ? `Track B x86 ${repoFactoryPct.toFixed(0)}% DDR5 · Open Dual Log-Log Roofline →`
-                : `${activeProfile.modelLabel.split(' ')[0]} · Open Dual Log-Log Roofline →`}
+                ? `Track B x86 ${repoFactoryPct.toFixed(0)}% DDR5 · Open Natural-Unit Charts →`
+                : `${activeProfile.modelLabel.split(' ')[0]} · Open Natural-Unit Charts →`}
           </div>
         </button>
         {waveBenchmark && waveSource?.receipt && waveSource.row != null && (
@@ -223,7 +234,7 @@ export function CockpitKpiBar({
         </div>
       </button>
 
-      {/* 4. Zero-Trust Evolution */}
+      {/* 4. Spark RSI Evolution */}
       <button
         type="button"
         className="ck-kpi-card is-clickable"
@@ -232,28 +243,28 @@ export function CockpitKpiBar({
         data-testid="kpi-card-rsi"
       >
         <div className="ck-kpi-top">
-          <span>ZERO-TRUST EVOLUTION</span>
+          <span>SPARK RSI · EVOLUTION</span>
           <span className={`ck-pill ${rsiBadge.pillClass}`} style={{ padding: '1px 7px', fontSize: 9.5 }}>
-            {rsiKpi?.autonomy_level ?? 'A0'} · {rsiBadge.label}
+            {rsiPhase} · {rsiBadge.label}
           </span>
         </div>
         <div className="ck-kpi-val" style={{ color: '#6d28d9' }}>
-          {pendingApprovals > 0 ? (
+          {champTokS !== null ? (
             <>
-              {pendingApprovals}{' '}
-              <span style={{ fontSize: 13, color: '#d97706' }}>Fix Ready</span>
+              {champTokS.toFixed(2)}{' '}
+              <span style={{ fontSize: 12.5, color: '#059669', fontWeight: 700 }}>
+                tok/s{champSpeedup !== null ? ` (${champSpeedup.toFixed(3)}×)` : ''}
+              </span>
             </>
           ) : (
             <>
-              0 <span style={{ fontSize: 13, color: '#64748b' }}>Pending</span>
+              {l3PassCount} <span style={{ fontSize: 13, color: '#64748b' }}>L3 Survivors</span>
             </>
           )}
         </div>
         <div className="ck-kpi-sub">
-          Mode: {rsiKpi?.mode ?? 'Manual'} · {rsiKpi?.diagnosis_count ?? 0} diag ·{' '}
-          {typeof tokensLeft === 'number'
-            ? `${tokensLeft.toLocaleString()} tok left`
-            : 'Budget N/A'}
+          {l3PassCount} L3 pass · {tacticCount} tactics ·{' '}
+          {unackedCmds > 0 ? `${unackedCmds} Outbox queued` : 'Outbox synced'}
         </div>
       </button>
     </div>

@@ -37,10 +37,8 @@ from jiuwenswarm.factory.cockpit_adapters import (
     ContinuousRunController,
     FactoryLoopAdapter,
     LabBridgeAdapter,
-    RsiBridgeAdapter,
-    RSI_READ_HOP_HEADER,
-    RSI_STATUS_PATH,
     SAFE_REF_ID,
+    SparkRsiBridgeAdapter,
     public_cockpit_value,
 )
 from jiuwenswarm.factory.cockpit_slots import (
@@ -102,7 +100,7 @@ class FactoryCockpitService:
         scheduler_service: Any = None,
         factory_service: Any = None,
         lab_adapter: LabBridgeAdapter | None = None,
-        rsi_adapter: RsiBridgeAdapter | None = None,
+        rsi_adapter: SparkRsiBridgeAdapter | None = None,
         slot_registry: SlotRegistry | None = None,
         wave_executor: Any = None,
         model_pool: Any = None,
@@ -121,7 +119,7 @@ class FactoryCockpitService:
             factory_service=factory_service,
             extra_store_dirs=merged_extra_dirs or None,
         )
-        self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
+        self.rsi_adapter = rsi_adapter or SparkRsiBridgeAdapter(extra_store_dirs=merged_extra_dirs or None)
         self.slot_registry = slot_registry or default_slot_registry()
         self.continuous_controller = ContinuousRunController(
             factory_adapter=self.factory_adapter, wave_executor=wave_executor,
@@ -364,24 +362,6 @@ class FactoryCockpitService:
             raise HTTPException(400, str(exc)) from None
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
-
-    def rsi_status(self) -> dict[str, Any]:
-        return self.rsi_adapter.get_status()
-
-    def rsi_run_evidence(self, run_id: str) -> dict[str, Any]:
-        try:
-            return self.rsi_adapter.get_run_evidence(run_id)
-        except BridgeHttpError as exc:
-            raise HTTPException(exc.status_code, public_cockpit_value(exc.message, extra_secrets=self._secrets())) from None
-
-    def rsi_orchestration(self, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return self.rsi_adapter.post_orchestration(payload)
-        except BridgeHttpError as exc:
-            detail = exc.payload if isinstance(exc.payload, dict) else {
-                'error': public_cockpit_value(exc.message, extra_secrets=self._secrets()),
-            }
-            raise HTTPException(exc.status_code, detail) from None
 
     def slots(self) -> dict[str, Any]:
         return public_cockpit_value(self.slot_registry.list_envelope(), extra_secrets=self._secrets())
@@ -700,7 +680,7 @@ def attach_cockpit_routes(
     scheduler_service: Any = None,
     factory_service: Any = None,
     lab_adapter: LabBridgeAdapter | None = None,
-    rsi_adapter: RsiBridgeAdapter | None = None,
+    rsi_adapter: SparkRsiBridgeAdapter | None = None,
     slot_registry: SlotRegistry | None = None,
     wave_executor: Any = None,
     extra_store_dirs: list[str | Path] | None = None,
@@ -771,22 +751,6 @@ def attach_cockpit_routes(
             media_type='application/gzip',
             filename=f'{export_id}.tar.gz',
         )
-
-    @app.get(RSI_STATUS_PATH)
-    async def cockpit_rsi_status(request: Request):
-        if request.headers.get(RSI_READ_HOP_HEADER) and resolved_service.rsi_adapter.read_url:
-            raise HTTPException(508, 'Select a Factory Cockpit connected directly to RSI.')
-        return await call(resolved_service.rsi_status)
-
-    @app.get(PREFIX + '/rsi/run-evidence/{run_id}')
-    async def cockpit_rsi_run_evidence(run_id: str):
-        return await call(resolved_service.rsi_run_evidence, run_id)
-
-    @app.post(PREFIX + '/rsi/orchestration')
-    async def cockpit_rsi_orchestration(request: Request):
-        check_origin(request)
-        payload = await _read_optional_json(request, max_bytes=8192)
-        return await call(resolved_service.rsi_orchestration, payload)
 
     @app.get(PREFIX + '/rsi/blackboard')
     async def cockpit_spark_rsi_blackboard(wave_id: str | None = None):

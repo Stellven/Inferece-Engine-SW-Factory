@@ -3,8 +3,8 @@
 Read-only catalog discovery scans the canonical ``jiuwenswarm/factory/ccs/`` root,
 optional legacy catalog roots, and any sealed CCv2 releases and
 qualification receipts in the Cockpit store, computes deterministic per-CC ROI
-metrics across certified waves, and cross-links read-only RSI diagnosis/repair
-receipts without modifying ``packages/software-factory-rsi/``.
+metrics across certified waves, and cross-links read-only Spark RSI diagnosis/repair
+receipts from the Blackboard projection.
 
 Operator-gated external-repo ingestion delegates qualification and sealing to
 ``jiuwenswarm.factory.cc_factory.run`` and returns a draft CCv2 package preview.
@@ -398,18 +398,103 @@ def _match_roi(entry: dict[str, Any], roi_map: dict[str, dict[str, Any]]) -> dic
     }
 
 
+def _compute_roi_from_spark_scorecards(rsi_loop: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Project Spark RSI CapsuleScorecard & lineage deltas into unified CC Factory ROI entries."""
+    if not isinstance(rsi_loop, dict):
+        return {}
+    bb = rsi_loop.get('blackboard') if isinstance(rsi_loop.get('blackboard'), dict) else {}
+    b2 = bb.get('block2_lineage') if isinstance(bb.get('block2_lineage'), dict) else {}
+    b4 = bb.get('block4_knowledge') if isinstance(bb.get('block4_knowledge'), dict) else {}
+    scorecards = rsi_loop.get('scorecards') if isinstance(rsi_loop.get('scorecards'), list) else (b4.get('scorecards') or [])
+    nodes = b2.get('nodes') if isinstance(b2.get('nodes'), list) else []
+    baseline_tok_s = b2.get('baseline_tok_s')
+    base_f = float(baseline_tok_s) if isinstance(baseline_tok_s, (int, float)) and baseline_tok_s > 0 else None
+
+    out: dict[str, dict[str, Any]] = {}
+    for sc in scorecards:
+        if not isinstance(sc, dict):
+            continue
+        cid = str(sc.get('capsule_id') or '').strip()
+        if not cid:
+            continue
+        dispatches = int(sc.get('dispatches') or 0)
+        if dispatches <= 0 and not sc.get('fallback_cpp_active') and int(sc.get('consecutive_cu_failures') or 0) == 0:
+            continue
+        build_rate = float(sc['build_pass_rate']) if isinstance(sc.get('build_pass_rate'), (int, float)) else None
+        l3_passes = int(sc.get('l3_pass_count') or 0)
+        parity_rate = round(l3_passes / dispatches, 3) if dispatches > 0 else None
+        best_spx = round(float(sc['best_speedup']), 3) if isinstance(sc.get('best_speedup'), (int, float)) else None
+
+        deltas: list[float] = []
+        last_win_wave: str | None = None
+        for n in nodes:
+            if not isinstance(n, dict) or str(n.get('capsule_id') or '') != cid:
+                continue
+            sc_map = n.get('scores') if isinstance(n.get('scores'), dict) else {}
+            tok = sc_map.get('tok_s')
+            if isinstance(tok, (int, float)) and base_f is not None:
+                deltas.append(round(float(tok) - base_f, 2))
+            if n.get('verdict') == 'L3_PASS':
+                last_win_wave = str(n.get('wave_id') or last_win_wave or '') or last_win_wave
+        med_delta = round(float(statistics.median(deltas)), 2) if deltas else None
+
+        fallback_active = bool(sc.get('fallback_cpp_active'))
+        cu_fails = int(sc.get('consecutive_cu_failures') or 0)
+        if fallback_active or cu_fails >= 3:
+            rec = 'repair'
+        elif l3_passes > 0 and (best_spx is not None and best_spx > 1.0):
+            rec = 'promote'
+        elif build_rate is not None and build_rate < 0.5:
+            rec = 'repair'
+        else:
+            rec = 'keep'
+
+        out[cid] = {
+            'dispatches': dispatches,
+            'build_pass_rate': round(build_rate, 3) if build_rate is not None else None,
+            'parity_pass_rate': parity_rate,
+            'median_tok_s_delta': med_delta,
+            'best_speedup': best_spx,
+            'last_win_wave': last_win_wave,
+            'recommended_action': rec,
+        }
+    return out
+
+
 def _extract_rsi_repair_links(rsi_loop: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Read-only extraction of RSI diagnoses and patch handoffs referencing CCs."""
+    """Read-only extraction of Spark RSI stop-loss scorecards, diagnoses, and handoffs referencing CCs."""
     if not isinstance(rsi_loop, dict):
         return []
     links: list[dict[str, Any]] = []
+    bb = rsi_loop.get('blackboard') if isinstance(rsi_loop.get('blackboard'), dict) else {}
+    b4 = bb.get('block4_knowledge') if isinstance(bb.get('block4_knowledge'), dict) else {}
+    scorecards = rsi_loop.get('scorecards') if isinstance(rsi_loop.get('scorecards'), list) else (b4.get('scorecards') or [])
+    for sc in scorecards:
+        if not isinstance(sc, dict):
+            continue
+        cid = str(sc.get('capsule_id') or '').strip()
+        cu_fails = int(sc.get('consecutive_cu_failures') or 0)
+        fallback_active = bool(sc.get('fallback_cpp_active'))
+        if cid and (fallback_active or cu_fails >= 3):
+            summary = f'CUDA .cu stop-loss active ({cu_fails} consecutive .cu compile failures; C++ fallback engaged)'
+            links.append({
+                'kind': 'spark_rsi_stop_loss',
+                'diagnosis_id': f'stop-loss:{cid}',
+                'state': 'fallback_cpp' if fallback_active else 'cu_stop_loss',
+                'summary': summary,
+                'target_cc': cid,
+                'patch_receipt': None,
+                '_blob': f'{cid} {summary}'.lower(),
+            })
     for diag in rsi_loop.get('diagnoses') or []:
         if not isinstance(diag, dict):
+            continue
+        if str(diag.get('polarity') or '').upper() in {'DO', 'CONSTRAINT'}:
             continue
         blob = json.dumps(diag, default=str).lower()
         links.append({
             'kind': 'rsi_diagnosis',
-            'diagnosis_id': str(diag.get('diagnosis_id') or diag.get('id') or diag.get('case_id') or 'diag'),
+            'diagnosis_id': str(diag.get('diagnosis_id') or diag.get('diagnosis_key') or diag.get('id') or diag.get('case_id') or 'diag'),
             'state': str(diag.get('state') or diag.get('status') or 'open'),
             'summary': str(diag.get('summary') or diag.get('title') or diag.get('question') or '')[:200],
             'target_cc': str(diag.get('cc_id') or diag.get('target_cc') or diag.get('capsule_id') or ''),
@@ -420,12 +505,12 @@ def _extract_rsi_repair_links(rsi_loop: dict[str, Any] | None) -> list[dict[str,
         if not isinstance(handoff, dict):
             continue
         state = str(handoff.get('state') or '')
-        if state.lower() in {'', 'completed', 'closed'}:
+        if state.lower() in {'', 'completed', 'closed', 'l3_pass', 'baseline'}:
             continue
         blob = json.dumps(handoff, default=str).lower()
         links.append({
             'kind': 'rsi_handoff',
-            'diagnosis_id': str(handoff.get('handoff_id') or handoff.get('report_id') or 'handoff'),
+            'diagnosis_id': str(handoff.get('handoff_id') or handoff.get('report_id') or handoff.get('id') or 'handoff'),
             'state': state,
             'summary': str(handoff.get('reason') or handoff.get('summary') or f'RSI handoff ({state})')[:200],
             'target_cc': str(handoff.get('cc_id') or handoff.get('capsule_id') or ''),
@@ -504,6 +589,12 @@ def build_cc_factory_catalog(
             }
 
     roi_map = _compute_roi_by_cc(waves or [])
+    for sc_cc_id, sc_roi in _compute_roi_from_spark_scorecards(rsi_loop).items():
+        if sc_cc_id not in roi_map or roi_map[sc_cc_id].get('dispatches', 0) == 0:
+            roi_map[sc_cc_id] = sc_roi
+            short_key = sc_cc_id.split('.')[-1].removeprefix('build_')
+            if short_key and short_key not in roi_map:
+                roi_map[short_key] = sc_roi
     rsi_links = _extract_rsi_repair_links(rsi_loop)
     receipts_by_cc: dict[str, dict[str, Any]] = {}
     for rec in receipts:

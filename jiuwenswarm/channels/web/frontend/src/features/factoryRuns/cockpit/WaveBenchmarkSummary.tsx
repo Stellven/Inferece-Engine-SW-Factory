@@ -10,7 +10,9 @@ const secondsLabel = (value: number | null | undefined) =>
 export function WaveBenchmarkSummary({ wave }: { wave: CdrWaveSummary | null }) {
   if (!wave?.sweep || !wave.best_candidate_id) return null;
   const { sweep } = wave;
-  const winner = (wave.candidates ?? []).find((row) => row.id === wave.best_candidate_id && row.eligible && row.parity);
+  const winner = (wave.candidates ?? []).find(
+    (row) => row.id === wave.best_candidate_id && row.eligible && (row.parity === true || row.l3_verdict === 'L3_PASS'),
+  );
   if (!winner) return null;
   const profile = winner.kernel_profile;
   const timings = profile?.source === 'nsys' && Array.isArray(profile.top_kernels) ? profile.top_kernels : [];

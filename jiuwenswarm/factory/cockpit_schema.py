@@ -217,6 +217,9 @@ def build_lineage_chain(
     diagnoses: list[dict[str, Any]] | None = None,
     future_links: dict[str, Any] | None = None,
     timeline: list[dict[str, Any]] | None = None,
+    extra_anchors: list[str] | None = None,
+    primary_anchors: list[str] | None = None,
+    spark_rsi_node: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble one canonical cross-loop lineage chain connecting Loop 1 -> Loop 2 -> Loop 3."""
     deliveries = list(deliveries or [])
@@ -225,38 +228,58 @@ def build_lineage_chain(
     diagnoses = list(diagnoses or [])
 
     anchors: list[str] = []
+    primaries: list[str] = []
 
-    def _add_anchor(value: Any) -> None:
+    def _add_anchor(value: Any, *, primary: bool = False) -> None:
         if isinstance(value, str):
             text = value.strip()
-            if text and text not in anchors:
-                anchors.append(text)
+            if text:
+                if text not in anchors:
+                    anchors.append(text)
+                if primary and text not in primaries:
+                    primaries.append(text)
 
-    _add_anchor(lineage_id)
+    _add_anchor(lineage_id, primary=True)
+    for pa in primary_anchors or []:
+        _add_anchor(pa, primary=True)
     if intent:
-        _add_anchor(intent.get('id'))
+        _add_anchor(intent.get('id'), primary=True)
         _add_anchor(intent.get('contract_id'))
     if plan:
-        _add_anchor(plan.get('id'))
+        _add_anchor(plan.get('id'), primary=True)
         _add_anchor(plan.get('intent_run_id'))
         _add_anchor(plan.get('requirements_id'))
     if scheduler_run:
-        _add_anchor(scheduler_run.get('run_id'))
+        _add_anchor(scheduler_run.get('run_id'), primary=True)
         _add_anchor(scheduler_run.get('task_id'))
         _add_anchor(scheduler_run.get('source_plan_id'))
         _add_anchor(scheduler_run.get('source_intent_id'))
     for item in deliveries:
-        for key in ('delivery_id', 'lab_request_id', 'release_digest', 'report_sha256', 'task_id', 'run_id'):
+        for key in ('delivery_id', 'lab_request_id', 'release_digest', 'report_sha256'):
+            _add_anchor(item.get(key), primary=True)
+        for key in ('task_id', 'run_id', 'node_id', 'candidate_id'):
             _add_anchor(item.get(key))
     for req in lab_requests:
-        for key in ('request_id', 'release_digest', 'report_sha256', 'task_id', 'package_id'):
-            _add_anchor(req.get(key))
+        for key in ('request_id', 'release_digest', 'report_sha256', 'package_id'):
+            _add_anchor(req.get(key), primary=True)
+        _add_anchor(req.get('task_id'))
     for handoff in rsi_handoffs:
-        for key in ('receipt_sha256', 'report_sha256', 'request_id', 'run_id', 'task_id'):
+        for key in ('receipt_sha256', 'report_sha256'):
+            _add_anchor(handoff.get(key), primary=True)
+        for key in ('request_id', 'run_id', 'task_id', 'candidate_id', 'node_id', 'capsule_id'):
             _add_anchor(handoff.get(key))
     for diag in diagnoses:
-        for key in ('diagnosis_key', 'key', 'request_id', 'report_sha256'):
+        for key in ('diagnosis_key', 'key', 'request_id', 'report_sha256', 'tactic_id'):
             _add_anchor(diag.get(key))
+    if isinstance(spark_rsi_node, dict):
+        for key in ('node_id', 'binary_sha256', 'diff_sha256', 'receipt_sha256'):
+            _add_anchor(spark_rsi_node.get(key), primary=True)
+        if spark_rsi_node.get('verdict') == 'BASELINE':
+            _add_anchor(spark_rsi_node.get('commit_or_tree'), primary=True)
+        for key in ('parent_id', 'wave_id', 'capsule_id', 'commit_or_tree'):
+            _add_anchor(spark_rsi_node.get(key))
+    for extra in extra_anchors or []:
+        _add_anchor(extra)
 
     events = list(timeline or [])
     events.sort(key=lambda e: (parse_timestamp(e.get('timestamp')) or 0.0, str(e.get('loop') or ''), str(e.get('event') or '')))
@@ -267,7 +290,12 @@ def build_lineage_chain(
         'intent_run_id': (intent or {}).get('id') or (plan or {}).get('intent_run_id') or (scheduler_run or {}).get('source_intent_id'),
         'plan_id': (plan or {}).get('id') or (scheduler_run or {}).get('source_plan_id'),
         'scheduler_run_id': (scheduler_run or {}).get('run_id'),
-        'task_id': (scheduler_run or {}).get('task_id') or (intent or {}).get('contract_id') or (plan or {}).get('requirements_id'),
+        'task_id': (
+            (scheduler_run or {}).get('task_id')
+            or (intent or {}).get('contract_id')
+            or (plan or {}).get('requirements_id')
+            or ((spark_rsi_node or {}).get('wave_id') if isinstance(spark_rsi_node, dict) else None)
+        ),
         'intent': intent,
         'plan': plan,
         'scheduler_run': scheduler_run,
@@ -278,6 +306,8 @@ def build_lineage_chain(
         'future_links': dict(future_links or {'child_intent_ids': [], 'admitted_cc_versions': []}),
         'timeline': events,
         'anchors': anchors,
+        'primary_anchors': primaries,
+        **({'spark_rsi_node': spark_rsi_node} if isinstance(spark_rsi_node, dict) else {}),
     }
 
 
@@ -324,7 +354,7 @@ def build_connections(
             'kind': 'solid',
             'from_loop': 'factory',
             'to_loop': 'rsi',
-            'label': 'Observer & Report Handoff',
+            'label': 'Blackboard CQRS & L3 Verification Receipts',
             'status': _pipe_status(rsi_loop.get('status', CapabilityStatus.DEGRADED_OFFLINE.value)),
             'count': rsi_handoff_count,
         },
@@ -333,43 +363,51 @@ def build_connections(
             'kind': 'solid',
             'from_loop': 'lab',
             'to_loop': 'rsi',
-            'label': 'Lab Diagnosis Request (GET /diagnoses)',
+            'label': 'Hardware Tactics Ledger & Failure Attribution',
             'status': _pipe_status(rsi_loop.get('status', CapabilityStatus.DEGRADED_OFFLINE.value)),
             'count': max(diag_count, rsi_diag_count),
         },
         {
-            'id': 'rsi_approved_fix_to_iteration',
-            'kind': 'dashed',
-            'from_loop': 'rsi',
-            'to_loop': 'lab',
-            'label': 'Approved Fix -> Reproduce / Iterate',
-            'slot_id': 'rsi.approved_fix_to_iteration',
-            'status': (slot_map.get('rsi.approved_fix_to_iteration') or {}).get('status', CapabilityStatus.CLI_ONLY.value),
-            'count': 0,
-        },
-        {
-            'id': 'rsi_a2_a4_to_factory_writeback',
-            'kind': 'dashed',
-            'from_loop': 'rsi',
-            'to_loop': 'factory',
-            'label': 'A2-A4 Writeback -> New Intent / CC Admission',
-            'slot_id': 'rsi.a2_a4_factory_writeback',
-            'status': (slot_map.get('rsi.a2_a4_factory_writeback') or {}).get('status', CapabilityStatus.PLANNED_SLOT.value),
-            'count': 0,
-        },
-        {
-            'id': 'rsi_diagnosis_reply_to_lab',
+            'id': 'rsi_plan_patch_to_factory',
             'kind': (
                 'solid'
-                if (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status') == CapabilityStatus.LIVE.value
+                if (slot_map.get('rsi.plan_patch') or {}).get('status') == CapabilityStatus.LIVE.value
+                else 'dashed'
+            ),
+            'from_loop': 'rsi',
+            'to_loop': 'factory',
+            'label': 'Outbox PLAN_PATCH -> Capsule Focus',
+            'slot_id': 'rsi.plan_patch',
+            'status': (slot_map.get('rsi.plan_patch') or {}).get('status', CapabilityStatus.LIVE.value),
+            'count': int((rsi_loop.get('summary') or {}).get('outbox_command_count') or 0),
+        },
+        {
+            'id': 'rsi_stop_loss_to_factory',
+            'kind': (
+                'solid'
+                if (slot_map.get('rsi.stop_loss_fallback') or {}).get('status') == CapabilityStatus.LIVE.value
+                else 'dashed'
+            ),
+            'from_loop': 'rsi',
+            'to_loop': 'factory',
+            'label': 'Outbox STOP_LOSS_FALLBACK -> C++ Guard',
+            'slot_id': 'rsi.stop_loss_fallback',
+            'status': (slot_map.get('rsi.stop_loss_fallback') or {}).get('status', CapabilityStatus.LIVE.value),
+            'count': int((rsi_loop.get('summary') or {}).get('stop_loss_count') or 0),
+        },
+        {
+            'id': 'rsi_hard_stop_to_lab',
+            'kind': (
+                'solid'
+                if (slot_map.get('rsi.hard_stop') or {}).get('status') == CapabilityStatus.LIVE.value
                 else 'dashed'
             ),
             'from_loop': 'rsi',
             'to_loop': 'lab',
-            'label': 'RSI Diagnosis Advisory -> Lab Thread',
-            'slot_id': 'rsi.diagnosis_reply_to_lab',
-            'status': (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status', CapabilityStatus.PLANNED_SLOT.value),
-            'count': sum(int(r.get('advisory_count') or 0) for r in lab_requests),
+            'label': 'Outbox HARD_STOP -> Phase B Lease Reclaim',
+            'slot_id': 'rsi.hard_stop',
+            'status': (slot_map.get('rsi.hard_stop') or {}).get('status', CapabilityStatus.LIVE.value),
+            'count': int((rsi_loop.get('summary') or {}).get('unacked_commands') or 0),
         },
     ]
 
@@ -798,12 +836,306 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
     return dims
 
 
+def _build_spark_rsi_series_points(
+    spark_blackboard: dict[str, Any] | None,
+    *,
+    start_cycle: int,
+) -> list[dict[str, Any]]:
+    """Project Spark RSI Blackboard measured nodes (excluding unmeasured L0/L1 fails) into natural-unit series points."""
+    if not isinstance(spark_blackboard, dict):
+        return []
+    b2 = spark_blackboard.get('block2_lineage') if isinstance(spark_blackboard.get('block2_lineage'), dict) else {}
+    tok_rows = b2.get('tok_s_series') if isinstance(b2.get('tok_s_series'), list) else []
+    raw_nodes = b2.get('nodes') if isinstance(b2.get('nodes'), list) else []
+    raw_receipts = spark_blackboard.get('receipts') if isinstance(spark_blackboard.get('receipts'), list) else []
+
+    nodes_by_id = {
+        str(n.get('node_id')): n
+        for n in raw_nodes
+        if isinstance(n, dict) and n.get('node_id')
+    }
+    receipts_by_cand = {
+        str(r.get('candidate_id')): r
+        for r in raw_receipts
+        if isinstance(r, dict) and r.get('candidate_id')
+    }
+
+    baseline_tok_s = _coerce_float(b2.get('baseline_tok_s'))
+    champion_id = str(b2.get('champion_node_id') or '')
+    points: list[dict[str, Any]] = []
+    cycle = start_cycle
+
+    for row in tok_rows:
+        if not isinstance(row, dict):
+            continue
+        node_id = str(row.get('node_id') or '').strip()
+        if not node_id:
+            continue
+        node_obj = nodes_by_id.get(node_id) or {}
+        flags = node_obj.get('flags') if isinstance(node_obj.get('flags'), dict) else {}
+        # Strictly exclude unmeasured L0/L1 failed nodes (Sec 3.1 rule 1)
+        if flags.get('l0_pruned') or flags.get('l1_pruned'):
+            continue
+        tok_s = _coerce_float(row.get('tok_s'))
+        if tok_s is None or tok_s <= 0:
+            continue
+
+        rec = receipts_by_cand.get(node_id) or {}
+        verdict = str(row.get('verdict') or node_obj.get('verdict') or 'PRUNED')
+        wave_id = str(row.get('wave_id') or node_obj.get('wave_id') or 'wave_0')
+        parent_id = str(row.get('parent_id') or node_obj.get('parent_id') or '') or None
+        capsule_id = str(row.get('capsule_id') or node_obj.get('capsule_id') or '') or None
+
+        prefill_tok_s = _coerce_float(row.get('prefill_tok_s', rec.get('prefill_tok_s')))
+        ttft_ms = _coerce_float(row.get('ttft_ms', rec.get('ttft_ms')))
+        tpot_ms = _coerce_float(row.get('tpot_ms', rec.get('tpot_ms')))
+        if tpot_ms is None and tok_s > 0:
+            tpot_ms = round(1000.0 / tok_s, 3)
+        peak_mem_mib = _coerce_float(row.get('peak_mem_mib', rec.get('peak_mem_mib')))
+        speedup_ratio = _coerce_float(row.get('speedup_ratio', rec.get('speedup_ratio')))
+        if speedup_ratio is None and baseline_tok_s and baseline_tok_s > 0:
+            speedup_ratio = round(tok_s / baseline_tok_s, 4)
+
+        raw_acc = _coerce_float(row.get('gsm8k_accuracy', rec.get('gsm8k_accuracy')))
+        gsm8k_acc_pct = (
+            round(raw_acc * 100.0 if 0.0 <= raw_acc <= 1.0 else raw_acc, 2)
+            if raw_acc is not None
+            else None
+        )
+        gsm8k_drop_pp = _coerce_float(row.get('gsm8k_drop_pp', rec.get('gsm8k_drop_pp')))
+        gsm8k_cases_raw = rec.get('gsm8k_cases')
+        gsm8k_cases = int(gsm8k_cases_raw) if isinstance(gsm8k_cases_raw, int) and gsm8k_cases_raw > 0 else None
+        ci_low_pp = _coerce_float(rec.get('ci_low_pp'))
+        ci_high_pp = _coerce_float(rec.get('ci_high_pp'))
+        ppl = _coerce_float(row.get('ppl', rec.get('ppl')))
+        ppl_ratio = _coerce_float(row.get('ppl_ratio', rec.get('ppl_ratio')))
+
+        diff_sha = str(row.get('diff_sha256') or node_obj.get('diff_sha256') or '') or None
+        binary_sha = str(row.get('binary_sha256') or node_obj.get('binary_sha256') or '') or None
+        receipt_sha = str(row.get('receipt_sha256') or rec.get('receipt_sha256') or '') or None
+        is_baseline = verdict == 'BASELINE' or node_id == 'baseline_9048bad8d'
+        is_champion = bool(champion_id and node_id == champion_id)
+        guard_passed = verdict in {'BASELINE', 'L3_PASS'}
+
+        # Format compact human slot label (Baseline 9048bad8d / W1·S0 / ...)
+        if is_baseline:
+            gen_label = 'Baseline 9048bad8d'
+        else:
+            w_match = None
+            if wave_id.startswith('wave_') and wave_id[5:].isdigit():
+                w_match = f"W{wave_id[5:]}"
+            s_part = ''
+            if '_s' in node_id:
+                tail = node_id.rsplit('_s', 1)[-1]
+                if tail.isdigit():
+                    s_part = f"·S{tail}"
+            gen_label = f"{w_match}{s_part}" if w_match else node_id
+
+        dims: dict[str, dict[str, Any]] = {}
+        dec_pct = round(max(0.0, min(100.0, (tok_s / 54.8) * 100.0)), 1)
+        dec_delta = (
+            'baseline'
+            if is_baseline
+            else (
+                f"{((tok_s - baseline_tok_s) / baseline_tok_s) * 100.0:+.1f}%"
+                if baseline_tok_s and baseline_tok_s > 0
+                else None
+            )
+        )
+        dims['decode'] = {
+            'pct': dec_pct,
+            'raw_value': round(tok_s, 2),
+            'raw_display': f'{tok_s:.2f} tok/s',
+            'delta': dec_delta,
+            'measured': True,
+            'guard_failed': False,
+            'provenance': {
+                'kind': 'live_measured',
+                'unit': 'tok/s',
+                'target_profile': 'spark-gb10',
+                'report_sha256': receipt_sha or binary_sha,
+            },
+        }
+        if ttft_ms is not None and ttft_ms > 0:
+            dims['ttft'] = {
+                'pct': round(max(0.0, min(100.0, (102.0 / ttft_ms) * 100.0)), 1),
+                'raw_value': round(ttft_ms, 2),
+                'raw_display': f'{ttft_ms:.2f} ms',
+                'delta': None,
+                'measured': True,
+                'guard_failed': False,
+                'provenance': {
+                    'kind': 'live_measured',
+                    'unit': 'ms',
+                    'timing_source': 'client_stream_first_token',
+                    'boundary': 'client_request_to_first_token',
+                    'target_profile': 'spark-gb10',
+                    'report_sha256': receipt_sha or binary_sha,
+                },
+            }
+        else:
+            dims['ttft'] = _unmeasured_dim()
+
+        if peak_mem_mib is not None and peak_mem_mib > 0:
+            mem_gib = peak_mem_mib / 1024.0
+            mem_over = mem_gib > 108.0
+            dims['mem'] = {
+                'pct': round(max(0.0, min(100.0, 100.0 - max(0.0, (mem_gib - 96.0) * 2.0))), 1),
+                'raw_value': round(mem_gib, 2),
+                'raw_display': f'{peak_mem_mib:.0f} MiB ({mem_gib:.1f} GiB)',
+                'delta': 'OVER 108G' if mem_over else '<= 108 GiB',
+                'measured': True,
+                'guard_failed': mem_over,
+                'provenance': {
+                    'kind': 'live_measured',
+                    'unit': 'GiB',
+                    'target_profile': 'spark-gb10',
+                },
+            }
+        else:
+            dims['mem'] = _unmeasured_dim()
+
+        if verdict in {'L3_PASS', 'L3_FAIL'} or gsm8k_acc_pct is not None:
+            qual_fail = verdict == 'L3_FAIL'
+            qual_parts: list[str] = []
+            if gsm8k_acc_pct is not None:
+                drop_txt = f' ({-gsm8k_drop_pp:+.2f}pp)' if gsm8k_drop_pp is not None else ''
+                qual_parts.append(f'GSM8K {gsm8k_acc_pct:.1f}%{drop_txt}')
+            if ppl is not None:
+                qual_parts.append(f'PPL {ppl:.3f}')
+            qual_disp = ' · '.join(qual_parts) if qual_parts else verdict
+            dims['quality'] = {
+                'pct': gsm8k_acc_pct if gsm8k_acc_pct is not None else (100.0 if not qual_fail else 0.0),
+                'raw_value': gsm8k_acc_pct if gsm8k_acc_pct is not None else (not qual_fail),
+                'raw_display': qual_disp,
+                'delta': verdict,
+                'measured': True,
+                'guard_failed': qual_fail,
+                'provenance': {
+                    'kind': 'live_measured',
+                    'unit': '%',
+                    'target_profile': 'spark-gb10',
+                    'report_sha256': receipt_sha,
+                },
+            }
+        else:
+            dims['quality'] = _unmeasured_dim()
+
+        if tpot_ms is not None and tpot_ms > 0:
+            dims['p99'] = {
+                'pct': round(max(0.0, min(100.0, (14.5 / tpot_ms) * 100.0)), 1),
+                'raw_value': round(tpot_ms, 2),
+                'raw_display': f'{tpot_ms:.2f} ms/tok',
+                'delta': None,
+                'measured': True,
+                'guard_failed': False,
+                'provenance': {
+                    'kind': 'live_measured',
+                    'unit': 'ms',
+                    'target_profile': 'spark-gb10',
+                },
+            }
+        else:
+            dims['p99'] = _unmeasured_dim()
+
+        measured_pcts = [d['pct'] for d in dims.values() if d['measured'] and d['pct'] is not None]
+        comp_pct = round(sum(measured_pcts) / len(measured_pcts), 1) if measured_pcts else None
+        head_pct = round(max(0.0, 100.0 - comp_pct), 1) if comp_pct is not None else None
+        ts = parse_timestamp(row.get('created_at'))
+
+        if is_baseline:
+            status = 'baseline'
+            tag = 'Baseline 9048bad8d'
+            driver_lbl = f'Baseline Sealed ({tok_s:.2f} tok/s)'
+        elif is_champion and verdict == 'L3_PASS':
+            status = 'live_peak'
+            tag = 'Champion (L3_PASS)'
+            driver_lbl = f'Spark RSI Champion · {tok_s:.2f} tok/s ({speedup_ratio:.3f}×)' if speedup_ratio else f'Spark RSI Champion · {tok_s:.2f} tok/s'
+        elif verdict == 'L3_PASS':
+            status = 'certified'
+            tag = 'L3_PASS'
+            driver_lbl = f'L3 Certified · {tok_s:.2f} tok/s'
+        elif verdict == 'L3_FAIL':
+            status = 'guard_blocked'
+            tag = 'L3_FAIL'
+            driver_lbl = 'Pruned by L3 Quality Gate (GSM8K / PPL)'
+        else:
+            status = 'regression_dip'
+            tag = 'L2_PRUNED'
+            driver_lbl = 'Pruned by L2 Throughput Screening'
+
+        points.append({
+            'cycle': cycle,
+            'generation_label': gen_label,
+            'tag': tag,
+            'delivery_id': f'spark_rsi:{node_id}',
+            'task_id': f'spark_rsi:{wave_id}',
+            'run_id': wave_id,
+            'plan_id': capsule_id,
+            'intent_run_id': None,
+            'release_digest': binary_sha,
+            'lab_request_id': f'spark-l3:{node_id}' if receipt_sha else f'spark-l2:{node_id}',
+            'target_profile': 'spark-gb10',
+            'model': 'Qwen2.5-Coder-32B / Spark Target',
+            'target_id': 'spark-gb10',
+            'lab_state': 'reported',
+            'report_sha256': receipt_sha or binary_sha,
+            'timestamp': ts,
+            'timestamp_iso': iso_utc(ts),
+            'composite_pct': comp_pct,
+            'headroom_pct': head_pct,
+            'delta_pct': (
+                round(((tok_s - baseline_tok_s) / baseline_tok_s) * 100.0, 2)
+                if (baseline_tok_s and baseline_tok_s > 0 and not is_baseline)
+                else 0.0
+            ),
+            'direction': (
+                'up'
+                if (baseline_tok_s and tok_s > baseline_tok_s)
+                else ('down' if (baseline_tok_s and tok_s < baseline_tok_s) else 'flat')
+            ),
+            'guard_passed': guard_passed,
+            'measured': True,
+            'status': status,
+            'dimensions': dims,
+            'driver': {'loop': 'rsi', 'label': driver_lbl},
+            'rsi_driver': None,
+            # Natural-unit physical fields (M3_MERGE_BACK_PLAN Sec 3.1)
+            'node_id': node_id,
+            'parent_id': parent_id,
+            'wave_id': wave_id,
+            'capsule_id': capsule_id,
+            'l3_verdict': verdict,
+            'is_champion': is_champion,
+            'decode_tok_s': round(tok_s, 4),
+            'prefill_tok_s': round(prefill_tok_s, 4) if prefill_tok_s is not None else None,
+            'baseline_tok_s': round(baseline_tok_s, 4) if baseline_tok_s is not None else None,
+            'speedup_ratio': round(speedup_ratio, 4) if speedup_ratio is not None else None,
+            'ttft_ms': round(ttft_ms, 3) if ttft_ms is not None else None,
+            'tpot_ms': round(tpot_ms, 3) if tpot_ms is not None else None,
+            'peak_mem_mib': round(peak_mem_mib, 2) if peak_mem_mib is not None else None,
+            'gsm8k_accuracy': gsm8k_acc_pct,
+            'gsm8k_drop_pp': round(gsm8k_drop_pp, 3) if gsm8k_drop_pp is not None else None,
+            'gsm8k_cases': gsm8k_cases,
+            'ci_low_pp': round(ci_low_pp, 3) if ci_low_pp is not None else None,
+            'ci_high_pp': round(ci_high_pp, 3) if ci_high_pp is not None else None,
+            'ppl': round(ppl, 4) if ppl is not None else None,
+            'ppl_ratio': round(ppl_ratio, 5) if ppl_ratio is not None else None,
+            'diff_sha256': diff_sha,
+            'binary_sha256': binary_sha,
+            'receipt_sha256': receipt_sha,
+        })
+        cycle += 1
+    return points
+
+
 def build_live_benchmark_series(
     *,
     deliveries: list[dict[str, Any]],
     lab_requests: list[dict[str, Any]] | None = None,
     rsi_diagnoses: list[dict[str, Any]] | None = None,
     measurement_index_available: bool = False,
+    spark_rsi_blackboard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the ``live_benchmark`` Roofline series directly from real Lab reports & deliveries.
 
@@ -826,7 +1158,10 @@ def build_live_benchmark_series(
                 diag_by_ref[val] = dg
 
     ordered = sorted(
-        [d for d in deliveries if isinstance(d, dict)],
+        [
+            d for d in deliveries
+            if isinstance(d, dict) and not str(d.get('delivery_id') or '').startswith('spark_rsi:')
+        ],
         key=lambda d: (
             parse_timestamp(d.get('delivered_at')) or 0.0,
             str(d.get('delivery_id') or d.get('lab_request_id') or ''),
@@ -961,6 +1296,10 @@ def build_live_benchmark_series(
         if not (isinstance(diagnostic, dict) and report_sha and
                 (diagnostic.get('context') or {}).get('parent_sha256') == report_sha):
             diagnostic = None
+        dec_raw = _coerce_float(dims['decode']['raw_value']) if dims['decode']['measured'] else None
+        ttft_raw = _coerce_float(dims['ttft']['raw_value']) if dims['ttft']['measured'] else None
+        mem_gib_raw = _coerce_float(dims['mem']['raw_value']) if dims['mem']['measured'] else None
+        base_dec = baseline_dims.get('decode')
         series.append({
             **({'kernel_profile': diagnostic} if diagnostic else {}),
             'cycle': idx,
@@ -990,6 +1329,18 @@ def build_live_benchmark_series(
             'dimensions': dims,
             'driver': driver,
             'rsi_driver': rsi_driver,
+            'decode_tok_s': dec_raw,
+            'prefill_tok_s': None,
+            'baseline_tok_s': base_dec if isinstance(base_dec, (int, float)) else None,
+            'speedup_ratio': (
+                round(dec_raw / float(base_dec), 4)
+                if (dec_raw is not None and isinstance(base_dec, (int, float)) and float(base_dec) > 0)
+                else None
+            ),
+            'ttft_ms': ttft_raw,
+            'tpot_ms': round(1000.0 / dec_raw, 3) if (dec_raw is not None and dec_raw > 0) else None,
+            'peak_mem_mib': round(mem_gib_raw * 1024.0, 1) if mem_gib_raw is not None else None,
+            'l3_verdict': 'L3_PASS' if (is_measured and guard_passed) else ('L3_FAIL' if (is_measured and not guard_passed) else None),
         })
 
         if is_measured and composite_pct is not None:
@@ -1009,6 +1360,11 @@ def build_live_benchmark_series(
             peak['status'] = 'live_peak'
             peak['tag'] = 'Recorded Peak'
             peak['driver'] = {'loop': 'lab', 'label': f"All-Metric Peak · {peak['headroom_pct']:.1f}% gap"}
+
+    spark_points = _build_spark_rsi_series_points(spark_rsi_blackboard, start_cycle=len(series) + 1)
+    if spark_points:
+        series.extend(spark_points)
+        measured_count += len(spark_points)
 
     measured_points = [pt for pt in series if pt['measured']]
     latest = measured_points[-1] if measured_points else None
@@ -1128,44 +1484,40 @@ def build_backend_seams(
             ),
         },
         {
-            'id': 'rsi.observer_and_orchestrator',
+            'id': 'rsi.blackboard_and_outbox',
             'loop': 'rsi',
-            'title': 'RSI Observer, Report Handoff & Manual/Auto Approval Proxy',
-            'endpoint': 'GET :19207/status.json + POST :19207/operator/orchestration',
+            'title': 'Spark RSI CQRS Blackboard & Outbox Control Bus',
+            'endpoint': 'GET /api/factory/cockpit/rsi/blackboard + POST /api/factory/cockpit/rsi/broadcast',
             'status': r_status if r_status in VALID_CAPABILITY_STATUSES else CapabilityStatus.DEGRADED_OFFLINE.value,
             'wired': r_status in {CapabilityStatus.LIVE.value, CapabilityStatus.DEGRADED_FILE_FALLBACK.value},
-            'note': f"Source: {rsi_loop.get('source') or 'none'}. Server-side X-RSI-Operator token isolated from browser.",
+            'note': f"Source: {rsi_loop.get('source') or 'none'}. Read-only SQLite BlackboardProjector + idempotent Outbox commands.",
         },
         {
-            'id': 'rsi.approved_fix_to_iteration',
+            'id': 'rsi.plan_patch',
             'loop': 'rsi',
-            'title': 'Approved Fix -> RSI Reproduce / Iterate Trigger',
-            'endpoint': 'cockpit_slots::rsi.approved_fix_to_iteration',
-            'status': _slot_status('rsi.approved_fix_to_iteration', CapabilityStatus.CLI_ONLY.value),
-            'wired': _slot_status('rsi.approved_fix_to_iteration', '') == CapabilityStatus.LIVE.value,
-            'note': 'Approval currently records governance decision; reproduce/iterate runs via CLI until daemon hook lands.',
+            'title': 'Spark RSI Outbox -> Plan Patch Capsule Focus',
+            'endpoint': 'cockpit_slots::rsi.plan_patch',
+            'status': _slot_status('rsi.plan_patch', CapabilityStatus.LIVE.value),
+            'wired': _slot_status('rsi.plan_patch', '') == CapabilityStatus.LIVE.value,
+            'note': 'Broadcasts idempotent PLAN_PATCH commands into factory.sqlite Outbox at wave boundaries.',
         },
         {
-            'id': 'rsi.a2_a4_factory_writeback',
+            'id': 'rsi.stop_loss_fallback',
             'loop': 'rsi',
-            'title': 'RSI A2–A4 Referee, CCv2 Admission & Factory Writeback',
-            'endpoint': 'cockpit_slots::rsi.a2_a4_factory_writeback',
-            'status': _slot_status('rsi.a2_a4_factory_writeback', CapabilityStatus.PLANNED_SLOT.value),
-            'wired': _slot_status('rsi.a2_a4_factory_writeback', '') == CapabilityStatus.LIVE.value,
-            'note': 'Reserved for controller.js signed Referee qualification, CC admission, and next-round Intent dispatch.',
+            'title': 'Spark RSI Outbox -> CUDA .cu Stop-Loss Fallback',
+            'endpoint': 'cockpit_slots::rsi.stop_loss_fallback',
+            'status': _slot_status('rsi.stop_loss_fallback', CapabilityStatus.LIVE.value),
+            'wired': _slot_status('rsi.stop_loss_fallback', '') == CapabilityStatus.LIVE.value,
+            'note': 'Narrows mutable capsule whitelist to C++ after consecutive .cu compilation failures.',
         },
         {
-            'id': 'rsi.diagnosis_reply_to_lab',
+            'id': 'rsi.hard_stop',
             'loop': 'rsi',
-            'title': 'RSI Diagnosis Advisory -> Lab Thread Reply',
-            'endpoint': 'POST /v1/requests/<id>/messages (role=rsi, type=diagnosis_advisory)',
-            'status': _slot_status('rsi.diagnosis_reply_to_lab', CapabilityStatus.LIVE.value),
-            'wired': _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value,
-            'note': (
-                'Scoped non-state-mutating diagnosis_advisory enabled for role=rsi in lab_mailbox.py, lab_http.py, and :19220 gateway.'
-                if _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value
-                else 'RSI Lab token is currently GET-only (/diagnoses); awaits scoped advisory POST role on Lab Manager.'
-            ),
+            'title': 'Spark RSI Outbox -> Hard Stop & Phase B Lease Reclaim',
+            'endpoint': 'cockpit_slots::rsi.hard_stop',
+            'status': _slot_status('rsi.hard_stop', CapabilityStatus.LIVE.value),
+            'wired': _slot_status('rsi.hard_stop', '') == CapabilityStatus.LIVE.value,
+            'note': 'Immediately executes Outbox HARD_STOP and reclaims rsi-phase-b-* GPU leases.',
         },
     ]
 
@@ -1202,6 +1554,7 @@ def build_cockpit_snapshot(
         lab_requests=lab_loop.get('requests') or [],
         rsi_diagnoses=rsi_loop.get('diagnoses') or [],
         measurement_index_available=bool(gw_caps.get('measurements')),
+        spark_rsi_blackboard=rsi_loop.get('blackboard') if isinstance(rsi_loop.get('blackboard'), dict) else None,
     )
     backend_seams = build_backend_seams(
         factory_loop=factory_loop,
@@ -1238,14 +1591,24 @@ def build_cockpit_snapshot(
             },
             'rsi': {
                 'status': rsi_loop.get('status', CapabilityStatus.DEGRADED_OFFLINE.value),
-                'autonomy_level': r_sum.get('autonomy_level') or 'A0',
-                'mode': r_sum.get('mode') or 'Manual',
+                'autonomy_level': r_sum.get('autonomy_level') or 'M3',
+                'mode': r_sum.get('mode') or 'IDLE',
+                'started': bool(r_sum.get('started', False)),
+                'phase': r_sum.get('phase') or 'IDLE',
+                'active_wave_id': r_sum.get('active_wave_id'),
+                'baseline_tok_s': r_sum.get('baseline_tok_s'),
+                'champion_node_id': r_sum.get('champion_node_id'),
+                'champion_tok_s': r_sum.get('champion_tok_s'),
+                'l3_pass_count': int(r_sum.get('l3_pass_count') or 0),
+                'tactic_count': int(r_sum.get('tactic_count') or 0),
+                'unacked_commands': int(r_sum.get('unacked_commands') or 0),
                 'pending_approvals': int(r_sum.get('pending_approvals') or 0),
                 'codex_tokens_remaining': r_sum.get('codex_tokens_remaining'),
                 'diagnosis_count': int(r_sum.get('diagnosis_count') or 0),
             },
         },
         'live_benchmark': live_benchmark,
+        'gain_attribution': rsi_loop.get('gain_attribution'),
         'loops': {
             'factory': factory_loop,
             'lab': lab_loop,

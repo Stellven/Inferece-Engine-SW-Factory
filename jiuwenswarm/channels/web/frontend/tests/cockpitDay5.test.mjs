@@ -26,23 +26,20 @@ import {
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
-  DUAL_ROOFLINE_BOUNDS,
   HARDWARE_MODEL_PROFILES,
   ROOFLINE_DERIVATIONS,
   activeContinuousCampaign,
   buildCockpitArtifact,
   buildContinuousRunSchedule,
   buildHillClimbTrajectory,
+  buildNaturalBenchmarkPoints,
   candidateDecodeLabel,
-  computeDualLogLogRoofline,
+  computeLineageGainWaterfall,
   computeNormalizedRooflineGeometry,
-  computeWaveDualLogLogRoofline,
+  computeTightLinearDomain,
   describeStepDetail,
   describeWaveErrorRemediation,
   detectIntakePromptConflicts,
-  dualLogX,
-  dualLogYTtft,
-  dualLogYThroughput,
   extractArmComparisonRows,
   formatDeploymentBadge,
   formatHumanCampaignLabel,
@@ -59,6 +56,7 @@ import {
   resolveIntakeLaunchOverrides,
   rooflineRampPct,
   scopedWaveCandidates,
+  selectDefaultRightChartMode,
   sortModelsForTargetProfile,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
 
@@ -255,88 +253,126 @@ test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and T
   }
 });
 
-test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below roof, TTFT above lower bound, matched arrows only, Pareto frontier)', () => {
+test('computeTightLinearDomain, buildNaturalBenchmarkPoints, and computeLineageGainWaterfall satisfy tight linear domain and conservation invariants', () => {
+  const dom = computeTightLinearDomain([20.4, 21.8, 22.6], [20.4]);
+  assert.ok(Math.abs(dom.min - 20.4 * 0.94) < 1e-6);
+  assert.ok(Math.abs(dom.max - 22.6 * 1.05) < 1e-6);
+  assert.equal(dom.ticks.length, 5);
+
   const series = [
     {
       cycle: 1,
-      generation_label: 'Gen #25',
+      generation_label: 'Baseline 9048bad8d',
       tag: 'Baseline',
-      task_id: 'stock-9048bad8-mxfp4-baseline',
+      node_id: 'baseline_9048bad8d',
+      status: 'baseline',
+      l3_verdict: 'BASELINE',
       measured: true,
       guard_passed: true,
+      decode_tok_s: 20.0,
+      baseline_tok_s: 20.0,
+      tpot_ms: 50.0,
+      gsm8k_accuracy: 0.875,
+      ppl: 6.412,
       dimensions: {
-        decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
-        ttft: { provenance: clientTiming, pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
-        mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
+        decode: { pct: 36.5, raw_value: 20.0, raw_display: '20.0 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        mem: { pct: 90, raw_value: 18.2, raw_display: '18.2 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
-        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
       },
     },
     {
       cycle: 2,
-      generation_label: 'Gen #28',
-      tag: 'Baseline',
-      task_id: 'stock-9048bad8-warmed-bench-iq2xs',
-      measured: true,
-      guard_passed: true,
+      generation_label: 'W1·S0 (compile fail)',
+      tag: 'Failed',
+      node_id: 'node_w1_s0_fail',
+      parent_id: 'baseline_9048bad8d',
+      status: 'failed',
+      l3_verdict: 'L1_FAIL',
+      measured: false,
+      guard_passed: false,
+      decode_tok_s: null,
       dimensions: {
-        decode: { pct: 23.5, raw_value: 12.88, raw_display: '12.9 tok/s', measured: true, guard_failed: false },
-        ttft: { provenance: clientTiming, pct: 7.9, raw_value: 1284.39, raw_display: '1284.4 ms', measured: true, guard_failed: false },
-        mem: { pct: 100, raw_value: 88.5, raw_display: '88.5 GiB', measured: true, guard_failed: false },
-        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
-        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+        decode: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        ttft: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        mem: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        quality: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
       },
     },
     {
       cycle: 3,
-      generation_label: 'Gen #30',
-      tag: 'Factory Opt',
-      task_id: 'run1-7-sm121-iq2xs-e2e',
+      generation_label: 'W1·S1 (exploratory dip)',
+      tag: 'L3_PASS',
+      node_id: 'node_w1_s1',
+      parent_id: 'baseline_9048bad8d',
+      wave_id: 'wave_001',
+      capsule_id: 'backend.build_quantized_matmul_kernel',
+      status: 'completed',
+      l3_verdict: 'L3_PASS',
       measured: true,
       guard_passed: true,
+      decode_tok_s: 19.6,
+      baseline_tok_s: 20.0,
+      tpot_ms: 51.02,
+      gsm8k_accuracy: 0.875,
+      gsm8k_drop_pp: 0.0,
+      ppl: 6.41,
       dimensions: {
-        decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
-        ttft: { provenance: clientTiming, pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
-        mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
+        decode: { pct: 35.8, raw_value: 19.6, raw_display: '19.6 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        mem: { pct: 90, raw_value: 18.2, raw_display: '18.2 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
-        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 4,
+      generation_label: 'W2·S0 (champion)',
+      tag: 'Champion',
+      node_id: 'node_w2_s0',
+      parent_id: 'node_w1_s1',
+      wave_id: 'wave_002',
+      capsule_id: 'backend.build_cuda_decode_optimizer',
+      status: 'completed',
+      l3_verdict: 'L3_PASS',
+      is_champion: true,
+      measured: true,
+      guard_passed: true,
+      decode_tok_s: 22.5,
+      baseline_tok_s: 20.0,
+      tpot_ms: 44.44,
+      gsm8k_accuracy: 0.872,
+      gsm8k_drop_pp: 0.3,
+      ppl: 6.415,
+      dimensions: {
+        decode: { pct: 41.1, raw_value: 22.5, raw_display: '22.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
+        mem: { pct: 90, raw_value: 18.1, raw_display: '18.1 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: '—', measured: false, guard_failed: false },
       },
     },
   ];
 
-  const dual = computeDualLogLogRoofline(series);
-  assert.equal(dual.points.length, 3);
-  for (const pt of dual.points) {
-    // Left Throughput Roofline invariant: feasible results lie BELOW red curve (R <= min(I/I*, 1))
-    assert.ok(pt.decodeNormThr <= pt.decodeRoofThr + 1e-6, `Throughput must lie below roof: ${pt.decodeNormThr} <= ${pt.decodeRoofThr}`);
-    // Right TTFT Lower Bound invariant: feasible results lie ABOVE blue curve (T >= max(1, 1/(I/I*)))
-    assert.ok(pt.ttftNormLatency >= pt.ttftLowerBound - 1e-6, `TTFT must lie above lower bound: ${pt.ttftNormLatency} >= ${pt.ttftLowerBound}`);
-  }
-  // Matched arrows ONLY within same stratum (only iq2_xs has 2 points; mxfp4 has 1 -> 1 arrow total, never cross-stratum!)
-  assert.equal(dual.matchedArrows.length, 1);
-  assert.equal(dual.matchedArrows[0].stratum, 'iq2_xs');
-  assert.equal(dual.matchedArrows[0].from.point.generation_label, 'Gen #28');
-  assert.equal(dual.matchedArrows[0].to.point.generation_label, 'Gen #30');
-  // Gen #30 dominates Gen #25 and Gen #28 (faster decode AND lower peak memory) -> Pareto frontier
-  assert.equal(dual.points[2].isPareto, true);
-  assert.equal(dual.points[0].isPareto, false);
+  const nat = buildNaturalBenchmarkPoints(series, [], HARDWARE_MODEL_PROFILES['spark-gb10']);
+  // Unmeasured L1 failure node MUST be excluded (never plotted as 0)
+  assert.equal(nat.points.length, 3);
+  assert.equal(nat.baselineTokS, 20.0);
+  assert.equal(nat.preferTtft, false);
+  assert.equal(selectDefaultRightChartMode(nat.points), 'latency_ms');
+  assert.equal(nat.points[0].latencySource, 'tpot_ms');
 
-  // NVIDIA Nsight Compute log10 decade scale invariants:
-  // X in [0.01 .. 10] (Ridge = 1), Throughput Y in [1% (0.01) .. 100% (1)], TTFT Y in [1x .. 100x]
-  assert.equal(dualLogX(0.01), DUAL_ROOFLINE_BOUNDS.plotLeft);
-  assert.equal(dualLogX(10), DUAL_ROOFLINE_BOUNDS.plotRight);
-  assert.equal(dualLogYThroughput(0.01), DUAL_ROOFLINE_BOUNDS.plotBottom);
-  assert.equal(dualLogYThroughput(1), DUAL_ROOFLINE_BOUNDS.plotTop);
-  assert.equal(dualLogYTtft(100), DUAL_ROOFLINE_BOUNDS.plotTop);
-  assert.equal(dualLogYTtft(1), DUAL_ROOFLINE_BOUNDS.plotBottom);
-  // 10% (0.1) sits at exact vertical midpoint of [1%, 100%] log10 decade axis
-  assert.ok(
-    Math.abs(dualLogYThroughput(0.1) - (DUAL_ROOFLINE_BOUNDS.plotTop + DUAL_ROOFLINE_BOUNDS.plotBottom) / 2) < 0.01,
-  );
-  // Red slope starts at exact bottom-left corner (0.01, 1%) -> Ridge (1, 100%)
-  assert.ok(dual.thrRoofPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotBottom}`));
-  // Blue slope starts at exact top-left corner (0.01, 100x) -> Ridge (1, 1x)
-  assert.ok(dual.ttftFloorPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotTop}`));
+  const wf = computeLineageGainWaterfall(null, nat.points, 'node_w2_s0');
+  assert.ok(wf);
+  assert.equal(wf.steps.length, 2);
+  // Step 1 exploratory dip (-0.4 tok/s) + Step 2 lift (+2.9 tok/s) = +2.5 tok/s exact additive conservation
+  assert.ok(Math.abs(wf.steps[0].delta_tok_s - (-0.4)) < 1e-6);
+  assert.ok(Math.abs(wf.steps[1].delta_tok_s - 2.9) < 1e-6);
+  assert.ok(Math.abs(wf.additive_sum_delta_tok_s - wf.total_delta_tok_s) < 1e-9);
+  assert.ok(Math.abs(wf.multiplicative_product_ratio - wf.total_speedup_ratio) < 1e-9);
+  assert.equal(wf.conservation_ok, true);
 });
 
 test('resolveActiveHardwareProfile detects bluezone-sm89 + Granite vs spark-gb10 + MiMo with zero x86 CPU fallback', () => {
@@ -403,7 +439,7 @@ test('resolveActiveHardwareProfile detects bluezone-sm89 + Granite vs spark-gb10
   assert.match(specArt.content, /16,376 MiB/);
 });
 
-test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves under precision-specific ceilings', () => {
+test('buildNaturalBenchmarkPoints projects bluezone-sm89 Q4_K_M & Q2_K waves in natural tok/s and ms without log clamping', () => {
   const waves = [
     {
       wave_id: 'run5-intent-bigjump-64',
@@ -495,69 +531,48 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
     },
   ];
 
-  const geom = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  assert.equal(geom.points.length, 3);
-  for (const pt of geom.points) {
-    assert.ok(pt.decodeNormThr <= pt.decodeRoofThr + 1e-6, `Wave throughput must lie below roof: ${pt.decodeNormThr} <= ${pt.decodeRoofThr}`);
-    assert.ok(pt.ttftNormLatency >= pt.ttftLowerBound - 1e-6, `Wave TTFT must lie above lower bound: ${pt.ttftNormLatency} >= ${pt.ttftLowerBound}`);
-    assert.ok(pt.impliedBandwidthGBs !== null && pt.impliedBandwidthGBs > 0 && pt.impliedBandwidthGBs < 736.0);
-  }
-  const q4Pt = geom.points.find((p) => p.candidate.id === 'q4km_opt');
-  const q2Pt = geom.points.find((p) => p.candidate.id === 'q2k_winner');
-  assert.equal(q4Pt.ceilingTokS, 1056.0);
-  assert.equal(q2Pt.ceilingTokS, 1738.0);
-  const profile = {
-    counters: 'completed',
-    measured_ai_ratio: 0.07123,
-    context: { candidate_id: 'q2k_winner', target_profile: 'bluezone-sm89' },
-  };
-  q2Pt.candidate.kernel_profile = profile;
-  q4Pt.candidate.kernel_profile = profile;
-  const calibrated = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  const measured = calibrated.points.filter((p) => p.decodeIntensitySource === 'measured');
-  assert.equal(measured.length, 1);
-  assert.equal(measured[0].decodeNormI, 0.07123);
-  assert.equal(measured[0].ttftNormI, q2Pt.ttftNormI);
-  profile.counters = 'partial';
-  const partial = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  assert.ok(partial.points.every((p) => p.decodeIntensitySource === 'modeled'));
-  // Matched arrow exists within Q4_K_M (stock_q4km -> q4km_opt)
-  assert.ok(geom.matchedArrows.some((a) => a.from.candidate.id === 'stock_q4km' && a.to.candidate.id === 'q4km_opt'));
+  const nat = buildNaturalBenchmarkPoints([], waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.equal(nat.points.length, 3);
+  assert.equal(nat.baselineTokS, 298.6);
+  assert.equal(nat.preferTtft, true);
+  const q4Pt = nat.points.find((p) => p.nodeId === 'q4km_opt');
+  const q2Pt = nat.points.find((p) => p.nodeId === 'q2k_winner');
+  assert.equal(q4Pt.decodeTokS, 325.2);
+  assert.equal(q4Pt.ttftMs, 43.1);
+  assert.equal(q2Pt.decodeTokS, 492.8);
+  assert.equal(q2Pt.isChampion, true);
 });
 
-test('wave Roofline highlights the pooled per-quant memory frontier and deduplicates ties', () => {
-  const candidate = (id, quant, vram, decode) => ({
-    id, quant, evaluated: true, eligible: true, vram_peak_mib: vram, decode_tok_s: decode, ttft_ms: 95,
+test('buildNaturalBenchmarkPoints distinguishes champion vs pruned and accepts L3_PASS guardrails', () => {
+  const candidate = (id, quant, vram, decode, extra = {}) => ({
+    id, quant, evaluated: true, eligible: true, parity: true, vram_peak_mib: vram, decode_tok_s: decode, ttft_ms: 95, ...extra,
   });
   const scope = { target_profile: 'bluezone-sm89', model: 'Granite-4.0-H-Tiny' };
   const first = { ...scope, wave_id: 'earlier', candidates: [
     candidate('efficient', 'Q2_K', 3000, 450),
-    candidate('dominated', 'Q2_K', 3100, 430),
+    candidate('pruned-l3', 'Q2_K', 3100, 510, { parity: false, l3_verdict: 'L3_FAIL', eligible: false }),
   ] };
   const latest = { ...scope, wave_id: 'later', candidates: [
-    candidate('tied', 'Q2_K', 3000, 450),
-    candidate('faster', 'Q2_K', 3500, 490),
-    candidate('separate-quant', 'Q4_K_M', 3900, 410),
-    candidate('missing-vram', 'Q2_K', null, 550),
+    candidate('l3-certified-winner', 'Q2_K', 3500, 490, { parity: null, l3_verdict: 'L3_PASS', eligible: true }),
   ] };
-  const geometry = computeWaveDualLogLogRoofline([first, latest], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  assert.deepEqual(
-    geometry.points.filter((point) => point.isPareto).map((point) => point.candidate.id),
-    ['efficient', 'faster', 'separate-quant'],
-  );
+  const nat = buildNaturalBenchmarkPoints([], [first, latest], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.equal(nat.points.length, 3);
+  const champ = nat.points.find((p) => p.isChampion);
+  assert.equal(champ?.nodeId, 'l3-certified-winner');
+  const pruned = nat.points.find((p) => p.nodeId === 'pruned-l3');
+  assert.equal(pruned?.isPruned, true);
 });
 
-test('Roofline keeps missing, conflicting, and below-floor timing distinct', () => {
+test('buildNaturalBenchmarkPoints keeps missing and non-client-stream TTFT distinct from verified client stream TTFT', () => {
   const candidates = [
     { id: 'throughput-only', ttft_ms: null },
     { id: 'server-prompt', ttft_ms: 52, ttft_provenance: { ...clientTiming, timing_source: 'server_timings.prompt_ms' } },
-    { id: 'below-modeled-floor', ttft_ms: 16, ttft_provenance: clientTiming },
-  ].map((row) => ({ quant: 'Q2_K', evaluated: true, eligible: true, decode_tok_s: 400, vram_peak_mib: null, ...row }));
-  const { points } = computeWaveDualLogLogRoofline([{
+    { id: 'verified-client-ttft', ttft_ms: 16, ttft_provenance: clientTiming },
+  ].map((row) => ({ quant: 'Q2_K', evaluated: true, eligible: true, parity: true, decode_tok_s: 400, vram_peak_mib: null, ...row }));
+  const { points } = buildNaturalBenchmarkPoints([], [{
     wave_id: 'provenance-fixture', target_profile: 'bluezone-sm89', model: 'Granite-4.0-H-Tiny', candidates,
   }], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  assert.deepEqual(points.map((point) => point.ttftNormLatency), [null, null, 0.5]);
-  assert.deepEqual(points.map((point) => point.ttftY), [null, null, DUAL_ROOFLINE_BOUNDS.plotBottom]);
+  assert.deepEqual(points.map((point) => point.ttftMs), [null, null, 16]);
 });
 
 test('buildContinuousRunSchedule anchors iteration 1 to baseline and sets parent_winner=latest on 2..K (Issue #258)', () => {
@@ -964,10 +979,10 @@ test('non-Granite models (LFM2.5-24B-A2B, Qwen3-14B-Custom) remain visible on bl
   assert.equal(matchesBenchmarkScope({ target_profile: 'bluezone-sm89', model: 'Different Granite Model' }, HARDWARE_MODEL_PROFILES['bluezone-sm89']), false);
   assert.equal(scopedWaveCandidates(lfmWave, resolvedLfm.profile).length, 1);
 
-  const lfmGeom = computeWaveDualLogLogRoofline(lfmOnlySnap.cdr_waves.waves, resolvedLfm.profile);
+  const lfmGeom = buildNaturalBenchmarkPoints([], lfmOnlySnap.cdr_waves.waves, resolvedLfm.profile);
   assert.equal(lfmGeom.points.length, 1);
-  assert.equal(lfmGeom.points[0].candidate.id, 'wave-lfm25-01_best');
-  assert.ok(lfmGeom.points[0].ceilingTokS > 0 && Number.isFinite(lfmGeom.points[0].ceilingTokS));
+  assert.equal(lfmGeom.points[0].nodeId, 'wave-lfm25-01_best');
+  assert.ok(lfmGeom.points[0].decodeTokS > 0 && Number.isFinite(lfmGeom.points[0].decodeTokS));
 
   const lfmTraj = buildHillClimbTrajectory(lfmOnlySnap.cdr_waves.waves, resolvedLfm.profile);
   assert.equal(lfmTraj.points.length, 1);
@@ -988,9 +1003,9 @@ test('non-Granite models (LFM2.5-24B-A2B, Qwen3-14B-Custom) remain visible on bl
   assert.equal(resolvedQwen.profile.id, 'bluezone-sm89');
   assert.equal(resolvedQwen.profile.model, 'Qwen3-14B-Custom');
   assert.equal(scopedWaveCandidates(qwenWave, resolvedQwen.profile).length, 1);
-  const qwenGeom = computeWaveDualLogLogRoofline([qwenWave], resolvedQwen.profile);
+  const qwenGeom = buildNaturalBenchmarkPoints([], [qwenWave], resolvedQwen.profile);
   assert.equal(qwenGeom.points.length, 1);
-  assert.equal(qwenGeom.points[0].quantKey, 'Q5_K_M');
+  assert.equal(qwenGeom.points[0].rawWaveCandidate?.quant, 'Q5_K_M');
 
   // Selecting All/Any scope includes both LFM2.5 and custom Qwen3 while excluding unknown
   const mixedSnap = {
@@ -1012,9 +1027,9 @@ test('non-Granite models (LFM2.5-24B-A2B, Qwen3-14B-Custom) remain visible on bl
   assert.equal(matchesBenchmarkScope(unknownWave, resolvedAll.profile), false);
   assert.equal(matchesBenchmarkScope(lfmWave, HARDWARE_MODEL_PROFILES['bluezone-sm89'], '*'), true);
   assert.equal(matchesBenchmarkScope(qwenWave, HARDWARE_MODEL_PROFILES['bluezone-sm89'], 'Qwen3-14B-Custom'), true);
-  const allGeom = computeWaveDualLogLogRoofline(mixedSnap.cdr_waves.waves, resolvedAll.profile);
+  const allGeom = buildNaturalBenchmarkPoints([], mixedSnap.cdr_waves.waves, resolvedAll.profile);
   assert.deepEqual(
-    allGeom.points.map((p) => p.candidate.id),
+    allGeom.points.map((p) => p.nodeId),
     ['wave-lfm25-01_best', 'wave-qwen3-01_best'],
   );
 });

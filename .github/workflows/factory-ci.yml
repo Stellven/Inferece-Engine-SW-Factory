@@ -29,6 +29,7 @@ jobs:
             tests/factory/test_component_seals.py \
             tests/factory/test_factory_cockpit_http.py \
             tests/factory/test_cockpit_tailnet_server.py \
+            tests/unit_tests/channel/test_web_channel_cockpit_wiring.py \
             tests/factory/test_scheduler_chunks_vmodel.py::test_binding_only_granite_preserves_planner_text_in_preview_and_admission \
             tests/factory/test_scheduler_chunks_vmodel.py::test_source_read_prerequisites_survive_paging_without_granting_writes \
             tests/factory/test_local_llm_intent_and_node_check.py \

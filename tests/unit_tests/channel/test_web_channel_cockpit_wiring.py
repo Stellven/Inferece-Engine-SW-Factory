@@ -126,6 +126,8 @@ def test_resolve_wave_executor_instantiates_when_root_configured(monkeypatch, tm
 
 
 def test_resolve_wave_executor_stays_safe_when_fcntl_missing(monkeypatch, tmp_path, caplog):
+    import logging
+    monkeypatch.setattr(logging.getLogger('jiuwenswarm'), 'propagate', True)
     mod = _import_web_channel_app()
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path))
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', raising=False)

@@ -1064,13 +1064,6 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
         gaps = list(islice(available_nominations(host, task_id, gap_controls), 4))
         if gaps:
             fixed['profile_gap_requests'] = [row['request'] for row in gaps]
-    from .rsi_cc_requests import pending
-    proposals = pending(host, task_id, node_id)
-    if proposals:
-        fixed['rsi_cc_proposals'] = dict(
-            proposals=proposals,
-            action='Review the cited finding. When a proposal is needed for this node, submit its request '
-                   'with factory.scheduler.cc_request during the authorized Scheduler turn.')
     if node.get('final_contract'):
         fixed.update(_failure_view(host, task_id, node, contracts))
     limits = fixed['draft_final'].get('node_limits', {})

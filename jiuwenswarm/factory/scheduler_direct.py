@@ -1122,10 +1122,10 @@ def _cdr_artifact_id(node):
     return name
 
 
-def _maybe_complete_direct_combine_cdr(host, task_id, node, result, *, matrix_prediction=None):
+def _maybe_complete_direct_combine_cdr(host, task_id, node, result):
     """Complete a bound combine_cdr node directly in the task graph once its manifest is ready."""
     if (host is not None and hasattr(host, '_db') and hasattr(host, '_transaction')
-            and matrix_prediction is None and isinstance(result, dict) and result.get('selected_count')
+            and isinstance(result, dict) and result.get('selected_count')
             and node.get('state') in {'proposed', 'ready', 'running'}
             and node.get('node_id') and is_direct_cdr_node(node)):
         from .scheduler import host_record
@@ -1167,7 +1167,6 @@ def try_direct_combine_cdr(
     target_profile: str | None = None,
     tactics_ledger: list | None = None,
     predictor=None,
-    matrix_prediction=None,
     sealed_slots=(),
     selection_options=None,
 ) -> dict | None:
@@ -1193,9 +1192,7 @@ def try_direct_combine_cdr(
     if hasattr(host, 'artifact_bytes') and node.get('final_contract'):
         try:
             cached = json.loads(host.artifact_bytes(task_id, artifact_id))
-            return _maybe_complete_direct_combine_cdr(
-                host, task_id, node, cached, matrix_prediction=matrix_prediction,
-            )
+            return _maybe_complete_direct_combine_cdr(host, task_id, node, cached)
         except NotFound:
             pass
     task = host.get_task(task_id) if host is not None else {}
@@ -1402,7 +1399,7 @@ def try_direct_combine_cdr(
     wave_options = matrix_wave_options(constraints, deliveries=budget)
     # A lane is a binary choice, not an axis width. Bound the scoring pool
     # before ranking when the campaign specifies a smaller Cartesian product.
-    if isinstance(wave_options.get('dimension_shape'), dict) and matrix_prediction is None:
+    if isinstance(wave_options.get('dimension_shape'), dict):
         from math import prod
         wave_options['cartesian_cap'] = min(4096, prod(wave_options['dimension_shape'].values()))
     if constraints.get('dimension_shape') == 'auto' and not constraints.get('fixed_axes'):
@@ -1460,14 +1457,12 @@ def try_direct_combine_cdr(
         deliveries_budget=budget,
         **wave_options,
         base_commit=resolved_base,
-        matrix_prediction=matrix_prediction,
         tactics_ledger=tactics_ledger,
         tactic_history=tactic_history,
         kernel_profile=kernel_profile,
         model_fully_resident=model_fully_resident,
         predictor=predictor,
-        accept_combo=compose_candidate if resolved_repo is not None and resolved_base is not None
-        and matrix_prediction is None else None,
+        accept_combo=compose_candidate if resolved_repo is not None and resolved_base is not None else None,
     )
     verify_res = selector_cc.verify({
         'selected': [{'choices': dict(c.choices)} for c in selected],
@@ -1476,10 +1471,6 @@ def try_direct_combine_cdr(
     })
     if not verify_res.get('done'):
         raise ValueError(f"scheduler.select_cdr_wave.verify failed: {verify_res.get('checks')}")
-    if matrix_prediction is not None and matrix_prediction.action in {'prepare', 'enroll'}:
-        if matrix_prediction.preparation is None:
-            raise ValueError('Matrix prediction requires a positive native planning budget')
-        return {**matrix_prediction.preparation, 'cdr_report': report, 'verification': verify_res}
 
     # 3. Compile-once source composition
     composed_manifest: dict = {'unique_count': 0, 'total_combos': len(selected), 'sources': {},
@@ -1541,7 +1532,7 @@ def try_direct_combine_cdr(
         **({'prediction_digest': report['prediction']['decision_digest']} if 'prediction' in report else {}),
     }
     if host is not None and hasattr(host, 'put_artifact'):
-        if matrix_prediction is not None or sealed_slots or task_source:
+        if sealed_slots or task_source:
             artifacts = {}
             for kind, path in [('report', report_path), ('heatmap', heatmap_path), ('manifest', manifest_path)]:
                 detail_id = f'{artifact_id}:{kind}'
@@ -1553,52 +1544,7 @@ def try_direct_combine_cdr(
             json.dumps(result, sort_keys=True).encode('utf-8'),
             'application/json', None,
         )
-    return _maybe_complete_direct_combine_cdr(
-        host, task_id, node, result, matrix_prediction=matrix_prediction,
-    )
-
-
-def bind_direct_matrix_prediction(host, task_id, node_id, *, context, slots=(), selection=None):
-    """Pin matrix inputs and optional ``builds`` by admitted downstream Builder node.
-
-    Each build binding supplies the exact selected ``combo_id`` and the normal
-    Builder ``request``. The binding itself grants no build or Lab authority.
-    """
-    from .scheduler import _host_records, host_record
-
-    from contextlib import nullcontext
-
-    binding = {'node_id': node_id, 'context': context, 'slots': list(slots), 'selection': selection or {}}
-    transaction = host._transaction if hasattr(host, '_transaction') else nullcontext
-    with transaction():
-        existing = [row for _, row, _ in _host_records(host, task_id, 'direct_matrix_prediction')
-                    if row.get('node_id') == node_id]
-        if existing:
-            if existing != [binding]:
-                raise ValueError('Direct matrix prediction is already bound to different inputs')
-            return
-        host_record(host, task_id, 'direct_matrix_prediction', binding, by='host',
-                    module='scheduler_direct', limitations='Planning inputs; does not authorize Lab submissions.')
-
-
-def _direct_matrix_options(host, task_id, node):
-    from .scheduler import _host_records
-
-    if not hasattr(host, '_db'):
-        return {}
-    records = [row for _, row, _ in _host_records(host, task_id, 'direct_matrix_prediction')
-               if row.get('node_id') == node.get('node_id')]
-    if not records:
-        return {}
-    if len(records) != 1:
-        raise ValueError('Direct matrix prediction requires one frozen host binding')
-    from .ccs.cdr_wave_selector.run import _parse_slots
-    from .matrix_prediction import MatrixPrediction
-    record = records[0]
-    options = record['selection']
-    return {'matrix_prediction': MatrixPrediction(record['context']) if record['context'] is not None else None,
-            'sealed_slots': _parse_slots(record['slots']), 'selection_options': options,
-            'base_ref': options.get('base_commit'), 'tactics_ledger': options.get('tactics_rules')}
+    return _maybe_complete_direct_combine_cdr(host, task_id, node, result)
 
 
 def _try_direct_matrix_build(host, task_id, node):
@@ -1656,7 +1602,7 @@ def execute_direct_node(host, task_id, node, *, manager=None):
     if node.get('kind') == 'inspect':
         return try_direct_reuse_inspect(host, task_id, node)
     if is_direct_cdr_node(node):
-        return try_direct_combine_cdr(host, task_id, node, **_direct_matrix_options(host, task_id, node))
+        return try_direct_combine_cdr(host, task_id, node)
     if node.get('kind') == 'build':
         from .store import FactoryError
         try:

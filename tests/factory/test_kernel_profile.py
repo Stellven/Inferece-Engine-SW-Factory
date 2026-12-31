@@ -148,7 +148,7 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     evidence = lab / name / kp.FILE
     home = tmp_path / 'store'
     trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
-                               'packages/software-factory-rsi/integrations/m2/trace.py'))['Trace']
+                               'jiuwenswarm/factory/kernel_trace.py'))['Trace']
     with Store(home) as store:
         store.create_task(dict(task_id='wave', objective='Use measured costs', contract_id='wave'))
         aid = 'gui:' + kp.FILE

@@ -231,36 +231,6 @@ def stored_receipts(store, target_profile):
            AND json_extract("values", '$.target_profile')=?''', (RECEIPT, encoded(PROVENANCE), target_profile))]
 
 
-def publish_repair_nomination(store, task_id, nomination):
-    """Give the existing RSI diagnosis reader a task-local finding and exact parent pin."""
-    if not isinstance(store, Store):
-        raise TypeError('CC repair nomination requires the trusted Factory store')
-    from .store import NotFound
-
-    finding_id = nomination['finding_id']
-    transaction = nullcontext() if store._db.in_transaction else store._transaction()
-    with transaction:
-        finding = store.read(task_id, finding_id)
-        values = finding['values']
-        if (finding['kind'] != 'cc_wave_finding' or finding['host_run'] != PROVENANCE
-                or values['cc_id'] != nomination['cc'] or values['release'] != nomination['parent_release']
-                or (values['build_passed'] is not False and values['parity_passed'] is not False)):
-            raise ValueError('RSI nomination requires a pinned failing wave finding')
-        keys = ('cc', 'parent_release', 'finding_id', 'why')
-        packet = dict({key: nomination[key] for key in keys}, node_id=values['node_id'])
-        obs_id = 'cc-roi-repair:' + hashlib.sha256(encoded(packet).encode()).hexdigest()
-        try:
-            record = store.read(task_id, obs_id)
-        except NotFound:
-            return store._insert('observations', dict(
-                obs_id=obs_id, task_id=task_id, kind=NOMINATION, values=packet, host_run=PROVENANCE,
-                source_artifacts=[], error={}, confidence=None, created=time.time(),
-                limitations='Diagnosis nomination for the existing RSI capsule-change route.'))
-        if record['host_run'] != PROVENANCE or record['kind'] != NOMINATION or record['values'] != packet:
-            raise ValueError('Conflicting RSI nomination for CC wave evidence')
-        return record
-
-
 def verified_receipts(store, target_profile, wave):
     """Read sealed, SQL-owned receipts for a single managed wave."""
     from .store import NotFound

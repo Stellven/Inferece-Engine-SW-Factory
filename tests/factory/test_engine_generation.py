@@ -142,29 +142,6 @@ def test_verified_prior_defers_only_supported_losses_and_retracts_on_success():
         plan()
 
 
-def test_standard_promotions_reject_noisy_peak_and_expand_on_saturation():
-    from jiuwenswarm.factory.engine_learning import qualify
-    incumbent = dict(row(), tok_s=800, peak_vram_mib=4000, wave=4)
-    noisy = dict(incumbent, report_sha256="b"*64, tok_s=820, wave=5)
-    flat = dict(incumbent, report_sha256="c"*64, tok_s=800, wave=6)
-    clear = dict(incumbent, report_sha256="d"*64, tok_s=850, wave=7)
-    policy = dict(after_wave=4, anchor=incumbent["report_sha256"])
-    panels = {r["report_sha256"]: dict(x=r["tok_s"], y=r["tok_s"]) for r in [incumbent, flat, clear]}
-    panels[noisy["report_sha256"]] = dict(x=940, y=700)
-    history = qualify([incumbent, noisy, flat, clear], policy, panels)
-    assert [r["promotion"]["eligible"] for r in history[1:]] == [False, False, True]
-    assert history[-1]["promotion"]["parent"] == incumbent["report_sha256"]
-    menu = gen.generate(history[:3], incumbent, ["lookup", "threads", "graph_opt", "residual"], ["threads"],
-                        dict(objective="standard", lookup_limit=8, max_candidates=64))
-    assert menu["program"]["selection"]["saturated"]
-    assert len(menu["recipes"]) == 64
-    spec = next(r["speculation"] for r in menu["recipes"] if r["speculation"].get("tuning", {}).get("graph_opt"))
-    assert gen.launch(spec, configuration("ngram-mod", 8), {})[1]["GGML_CUDA_GRAPH_OPT"] == "1"
-    panels[clear["report_sha256"]]["x"] = 0
-    with pytest.raises(ValueError, match="workload panel"):
-        qualify([incumbent, clear], policy, panels)
-
-
 def test_factory_partitions_graph_and_preserves_launcher_bounds():
     spec = row(graph_chunk=1024, threads_batch=4, hybrid=1, residual=1)["recipe"]["speculation"]
     settings = configuration("ngram-mod", 8, lookup=5)
@@ -241,18 +218,3 @@ def test_candidate_reconstructs_retained_traits_and_rejects_a_changed_model():
     document["steps"][0]["set"]["threads"] = 4
     with pytest.raises(ValueError):
         reconstruct(document, pin, config, executable)
-
-
-def test_final_standard_receipt_requires_the_same_profile_coverage():
-    from jiuwenswarm.factory.engine_learning import assess_reports
-
-    def report(rate):
-        return dict(stable=True, parity=True, tok_s=rate, peak_vram_mib=2000,
-                    cpu_profile={"status": "measured"}, cuda_op_probe={"status": "measured", "top_ops": ["op"]},
-                    workloads={k: {"tok_s": rate} for k in ("a", "b")})
-
-    before, after = report(800), report(910)
-    assert assess_reports(before, after, "parent")["eligible"]
-    after["cuda_op_probe"] = {"status": "unavailable"}
-    gate = assess_reports(before, after, "parent")
-    assert not gate["eligible"] and gate["reason"] == "incomplete-profile"

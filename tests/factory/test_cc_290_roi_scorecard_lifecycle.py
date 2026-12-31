@@ -117,7 +117,6 @@ def test_managed_wave_projects_real_receipt_shape_and_persists_exact_pin(tmp_pat
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.factory import cc_scorecard, gui_wave_executor, plan_catalog
     from jiuwenswarm.factory.store import Store
-    from test_rsi_cc_flow import TRACE
 
     spec = dict(campaign_id='crun-123456abcdef', iteration=1, target_profile=TARGET)
     wave = tmp_path / gui_wave_executor.wave_id(spec['campaign_id'], 1)
@@ -162,30 +161,18 @@ def test_managed_wave_projects_real_receipt_shape_and_persists_exact_pin(tmp_pat
         candidate_id = f'{failed_wave.name}-1'
         lane = dict(id=candidate_id, cc_scorecard_owner=owner)
         failed = dict(id=candidate_id, status='build_failed')
-        if iteration == 4:
-            def interrupt(*args):
-                raise RuntimeError('Publication interrupted')
-
-            with monkeypatch.context() as patch:
-                patch.setattr(cc_scorecard, 'publish_repair_nomination', interrupt)
-                with pytest.raises(RuntimeError, match='interrupted'):
-                    gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed],
-                                                           diagnostic=True, board={'results': [failed]})
-            assert gui_wave_executor._wave_receipt_history(failed_wave, wave_spec | {'iteration': 5}) == history
         score = gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed],
                                                        diagnostic=True, board={'results': [failed]})
     assert score['capsules'][release]['state'] == 'rsi_repair'
-    with Store(home) as store:
-        trace = TRACE['Trace'](store._db, home, 'task', True).capsule_evidence()
-        nomination, = trace['cc_roi_repair_nominations']
-        assert nomination['values']['parent_release'] == release
-        assert nomination['values']['node_id'] == 'integrate'
-        assert nomination['values']['finding_id'] == 'cc-wave-finding:' + candidate_id
+    nomination, = score['rsi_nominations']
+    assert nomination['parent_release'] == release
+    assert nomination['finding_ids'][-1] == 'cc-wave-finding:' + candidate_id
 
 
 @pytest.mark.parametrize('state', ['archive', 'rsi_repair'])
-def test_exhausted_catalog_is_a_lifecycle_stop(state, tmp_path):
+def test_exhausted_catalog_is_a_lifecycle_stop(state, tmp_path, monkeypatch, wave_java):
     import asyncio
+    monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'gpt-6.2-sol')
 
     from jiuwenswarm.factory import ai_planner, plan_select, requirements
     from jiuwenswarm.factory.cc_scorecard import FORMAT
@@ -210,7 +197,7 @@ def test_exhausted_catalog_is_a_lifecycle_stop(state, tmp_path):
     assert status['lifecycle_blockers']
     assert not (tmp_path / 'graph.json').exists()
 
-    active = {'memory.build_prefix_state_cache', 'engine.build_host_expert_store'}
+    active = {'memory.build_prefix_state_cache', 'engine.build_expert_weight_cache', 'engine.build_host_expert_store'}
     recovered = dict(card, capsules={pin: row if row['cc_id'] not in active else
                     dict(row, state='promote', median_tok_s_delta=2) for pin, row in card['capsules'].items()})
 
@@ -322,32 +309,6 @@ def test_tier_one_ranks_paired_wins_over_a_single_gpu_spike(second_gpu):
             dict(id='repeatable', stage1_ok=True, gpu_results={'tier1': pair(22, 22)})]
     assert rank_finalists(rows, stock)[0]['id'] == 'repeatable'
 
-
-
-def test_completed_owner_nomination_requires_an_enrolled_active_route(tmp_path):
-    from jiuwenswarm.factory import cc_scorecard, rsi_cc_requests, taskgraph
-    from jiuwenswarm.factory.store import Store
-    from test_rsi_cc_flow import contract_file
-
-    contract = contract_file(tmp_path)
-    with Store(tmp_path / 'factory') as store:
-        for task in ('historical', 'repair', 'unrelated'):
-            store.create_task(dict(task_id=task, objective='Repair capsule', contract_id=str(contract)))
-            taskgraph.seed_plan(store, store.get_task(task))
-        graph = taskgraph.plan_get(store, 'historical')
-        store.append_observation('historical', dict(kind=taskgraph.KIND, values=dict(
-            task_id='historical', rev=graph['rev'] + 1, parent_rev=graph['rev'], decision_rev=1,
-            origin='decision', patch={'update': [dict(node_id='inspect', state='done',
-                                                       reason='Historical checked consumer', evidence_ids=['historical'])]})))
-        assert taskgraph.plan_get(store, 'historical')['nodes'][0]['state'] == 'done'
-        observed = store.append_observation('historical', dict(
-            kind='cc_wave_finding', host_run=cc_scorecard.PROVENANCE,
-            values=dict(node_id='inspect', cc_id='test.a', release=RELEASES['test.a'],
-                        build_passed=False, parity_passed=None)))
-        nomination = cc_scorecard.publish_repair_nomination(store, 'historical', dict(
-            cc='test.a', parent_release=RELEASES['test.a'], finding_id=observed['obs_id'], why='Repeat build failure'))
-        with pytest.raises(ValueError, match='enrolled'):
-            rsi_cc_requests.route_nomination(store, 'historical', nomination['obs_id'], 'unrelated', 'inspect')
 
 
 def test_wave_owner_comes_from_accepted_sealed_source_diff(contract_capsules, planned, tmp_path):

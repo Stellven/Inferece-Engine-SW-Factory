@@ -218,7 +218,7 @@ def _discover_model_pool_bridge(env: dict[str, str]) -> tuple[str, str | None] |
         return explicit_url.rstrip('/'), explicit_key_file
 
     default_url = 'http://127.0.0.1:18768/v1'
-    default_token_file = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'bridge.token'
+    default_token_file = Path.home() / '.jiuwenswarm' / 'model-pool' / 'bridge.token'
     try:
         with urllib.request.urlopen('http://127.0.0.1:18768/healthz', timeout=0.6) as resp:
             if resp.status == 200:
@@ -1622,14 +1622,6 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
             if certified or diagnostic:
                 if committed != evidence:
                     raise ValueError('Committed wave evidence does not reconcile with its dispatch ledger')
-                prior = [row for row in history if row['wave_id'] != directory.name]
-                previous = cc_scorecard.compute_scorecard(prior, target_profile=target)
-                existing = {row['parent_release'] for row in previous['rsi_nominations']}
-                current = cc_scorecard.compute_scorecard(history, target_profile=target)
-                for nomination in current['rsi_nominations']:
-                    owner = owners.get(nomination['finding_id'])
-                    if owner and nomination['parent_release'] not in existing:
-                        cc_scorecard.publish_repair_nomination(store, owner['task_id'], nomination)
     write_json(directory / 'cc-wave-receipts.json',
                dict(wave_id=directory.name, target_profile=target, dispatches=committed))
     return cc_scorecard.write_scorecard(directory, history, target_profile=target)

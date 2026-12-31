@@ -29,7 +29,6 @@ class IRRecorder:
         self.snapshots: list[dict[str, Any]] = []
         self.node_contracts: list[dict[str, Any]] = []
         self.signoffs: list[dict[str, Any]] = []
-        self.rsi_rationale: dict[str, Any] = {}
 
     def record_node_contract(
         self,
@@ -123,21 +122,3 @@ class IRRecorder:
             "snapshots": self.snapshots,
         })
         return snap
-
-    def record_rsi_rationale(
-        self,
-        summary: str,
-        *,
-        cc_attribution: list[dict[str, Any]] = (),
-        recommended_next_parent: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        self.rsi_rationale = {
-            "format": "factory.rsi-selection-rationale/1",
-            "campaign_id": self.campaign_id,
-            "target_profile": self.target_profile,
-            "summary": summary,
-            "cc_attribution": list(cc_attribution),
-            "recommended_next_parent": dict(recommended_next_parent) if recommended_next_parent else None,
-        }
-        _atomic_write_json(self.run_dir / "rsi_selection_rationale.json", self.rsi_rationale)
-        return self.rsi_rationale

@@ -65,16 +65,6 @@ def select_prediction(snapshot, registry, *, timeout_s=None):
     return choose(snapshot, registry, timeout_s=timeout_s)
 
 
-def open_prediction_campaign(database, snapshot, registry, *, admissions, scope, boundary_number, timeout_s):
-    """Freeze the approved policy at a planning boundary and open sequential Scheduler reservations."""
-    from .prediction_campaign import PredictionCampaign
-
-    return PredictionCampaign(
-        database, snapshot, registry, admissions=admissions, scope=scope, boundary_number=boundary_number,
-        timeout_s=timeout_s, selector=select_prediction,
-    )
-
-
 _DATA_AXIS_PARTS = frozenset({
     'weight-pack-compiler', 'prefix-reuse', 'residency-policy', 'expert-cache',
     'positional-state-store', 'placement', 'kv-cache', 'quantization', 'memory-planning',
@@ -192,7 +182,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       kernel_profile=None, kernel_profile_path=None,
                       cc_scorecard=None, active_lane_cap=None,
                       model_fully_resident=None, screened_out=None, screening_context=None,
-                      additional_negative_rules=(), matrix_prediction=None):
+                      additional_negative_rules=()):
     """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
 
     The host supplies the campaign's screened_out rows and the source base,
@@ -201,8 +191,6 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
     from .scheduler_contracts import delivery_budget_optional, task_target_profile
 
-    if matrix_prediction is not None:
-        ranking_mode = 'post_cartesian'
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
     task_input = task.get('input') if isinstance(task, Mapping) else None
@@ -334,7 +322,6 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             screening_context=screening_context, target_profile=resolved_target,
             quality_authority=(tactics_store, quality_parent_identity, model_id),
             base_commit=(task.get('source') or {}).get('pre_integration_commit'),
-            matrix_prediction=matrix_prediction,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(

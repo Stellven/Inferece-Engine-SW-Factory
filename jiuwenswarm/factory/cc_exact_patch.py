@@ -17,12 +17,14 @@ MAX_DIFF = 1024 * 1024
 
 
 def proposal(store, task_id, request):
-    from .rsi_cc_requests import patch_proposal
-
-    value = patch_proposal(store, task_id, request)
-    if not value or request['kind'] != 'fix':
-        raise ValueError('An exact patch needs an admitted RSI fix proposal')
-    source = {key: value[key] for key in ('cc', 'parent_release', 'patch_artifact_id', 'patch_sha256', 'check_profile')}
+    del store, task_id
+    value = request.get('exact_patch') if isinstance(request, dict) else None
+    if not isinstance(value, dict) or request.get('kind') != 'fix':
+        raise ValueError('An exact patch needs an admitted exact_patch fix specification')
+    keys = ('cc', 'parent_release', 'patch_artifact_id', 'patch_sha256', 'check_profile')
+    if any(not value.get(key) for key in keys):
+        raise ValueError('An exact patch specification is missing required fields')
+    source = {key: value[key] for key in keys}
     return dict(source, kind='exact_patch', sha256=source['patch_sha256'])
 
 

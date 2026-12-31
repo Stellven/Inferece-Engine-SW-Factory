@@ -147,21 +147,11 @@ def test_scored_capsule_arms_follow_native_queue_execution(lab, tmp_path, worker
     queue.step(LabAgent(mailbox, 'fixture-lab', 'operator'), rid, pkg, mailbox.thread(rid))
     assert lab_manager.report('t', rid)['valid']
     reader = runpy.run_path(str(Path(__file__).resolve().parents[2] /
-                                'packages/software-factory-rsi/integrations/m2/trace.py'))
+                                'jiuwenswarm/factory/kernel_trace.py'))
     run = reader['factory_run_id'](str(store.home), 't')
     record, = reader['trace_run'](store.home, run, str(store.home), True)['requests']
     cells = record['report']['results']
     assert [cell['value'] for cell in cells] == [747.88, 600.0]
-    if shutil.which('node'):
-        operation = Path(__file__).resolve().parents[2] / 'packages/software-factory-rsi/operations/report-comparison.mjs'
-        comparison = subprocess.run(['node', '--input-type=module', '-e',
-            'import {compareSealedArms} from ' + json.dumps(operation.as_uri()) + ';'
-            'let input="";for await(const chunk of process.stdin) input+=chunk;'
-            'console.log(JSON.stringify(compareSealedArms(JSON.parse(input))));'],
-            input=json.dumps(record), text=True, capture_output=True, check=True)
-        pair, = json.loads(comparison.stdout)['comparisons']
-        assert pair['effect'] == 'improved'
-        assert [pair[role]['capsule_execution']['release'] for role in ('baseline', 'candidate')] == list(releases.values())
     proofs = [cell['capsule_execution'] for cell in cells]
     assert [pin['release'] for pin in proofs] == list(releases.values())
     assert all(pin['node_id'] == 'consumer' and pin['worker_result']['verification'] == 'sha256' for pin in proofs)

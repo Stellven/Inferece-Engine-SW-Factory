@@ -75,8 +75,8 @@ def _default_codex_profile_dir(pool_root: Path) -> Path:
         raw = (os.environ.get(env_key) or '').strip()
         if raw:
             return Path(raw).expanduser().resolve()
-    # Reuse Bluezone production studio-model profile if present on disk.
-    bluezone_profile = Path.home() / '.local' / 'share' / 'rsidemo' / 'operations' / 'studio-model' / 'profile'
+    # Reuse local production studio-model profile if present on disk.
+    bluezone_profile = Path.home() / '.jiuwenswarm' / 'studio-model' / 'profile'
     if bluezone_profile.is_dir():
         return bluezone_profile.resolve()
     return (pool_root / 'codex-profile').resolve()

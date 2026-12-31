@@ -85,6 +85,8 @@ async def _run(request):
                 message.setdefault('operator_labels', task.get('operator_labels', {}))
                 message.setdefault('resources', task.get('resources', {}))
                 message.setdefault('instructions', ACTOR_INSTRUCTIONS)
+            from .spark_rsi import hooks as _spark_rsi_hooks
+            _spark_rsi_hooks.maybe_enrich_actor_turn(home, request['task_id'], node, message)
             query = json.dumps(message, ensure_ascii=False)
         return await controller._turn(request['task_id'], query, request['turn'], request['session_id'],
                                       node_id=node, mcp_path=mcp)

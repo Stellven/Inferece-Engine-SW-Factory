@@ -152,3 +152,8 @@ def lab_python(module, arguments, *, readonly=(), writable=(), devices=(), timeo
                 detail = stderr.read(600).decode(errors='replace')
             raise RuntimeError(f'Isolated lab process failed: {detail[-600:].strip()}')
     return json.loads(result.stdout)
+
+
+def reclaim_spark_isolation(dispatch_db_path=None):
+    from .spark_rsi import hooks as _spark_rsi_hooks
+    return _spark_rsi_hooks.maybe_reclaim_spark_isolation(dispatch_db_path)

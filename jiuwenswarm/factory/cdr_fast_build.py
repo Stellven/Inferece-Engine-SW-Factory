@@ -129,7 +129,9 @@ def lookup_or_build_binary(
             if cached.parent.exists():
                 shutil.rmtree(cached.parent, ignore_errors=True)
             os.replace(stage_dir, cached.parent)
-        except Exception:
+        except Exception as exc:
+            from .spark_rsi import hooks as _spark_rsi_hooks
+            _spark_rsi_hooks.maybe_on_cdr_build_error(wt, str(getattr(exc, 'stderr', '') or exc))
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 

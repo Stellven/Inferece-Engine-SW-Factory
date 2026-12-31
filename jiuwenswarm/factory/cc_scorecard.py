@@ -300,7 +300,8 @@ def certified_receipts(store, target_profile, *, campaign_id=None, before=None):
         marker = json.loads(raw)
         wave, number = marker['wave_id'], marker['wave_number']
         if (marker['target_profile'] != target_profile or type(number) is not int or number < 1
-                or before is not None and number >= before or wave != f'gui-wave-{campaign}-iter{number}'):
+                or before is not None and number >= before
+                or wave not in {f'gui-wave-{campaign}-iter{number}', f'wave_{number}'}):
             continue
         evidence = verified_receipts(store, target_profile, wave)
         if (hashlib.sha256(encoded(evidence).encode()).hexdigest() == marker['dispatch_sha256']

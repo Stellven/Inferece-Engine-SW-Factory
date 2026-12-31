@@ -689,7 +689,11 @@ class ScopedStore:
                                                                             'cc_roi_repair_route', 'cc_profile_evidence_route',
                                                                             'cc_profile_release_offer', 'cc_managed_decode_profile',
                                                                             'cc_campaign_wave_commit', 'cc_lane_offer',
-                                                                            'cc_profile_gap_enrollment'}:
+                                                                            'cc_profile_gap_enrollment',
+                                                                            'rsi_broadcast_cmd', 'rsi_broadcast_ack', 'rsi_lineage_node',
+                                                                            'rsi_failure_diagnostic', 'rsi_verification_receipt',
+                                                                            'rsi_wave_slot_state', 'rsi_capsule_state',
+                                                                            'rsi_plan_patch_state', 'tactic_record'}:
             raise ScopeDenied('Observation fields are reserved for the host')
         self._check(task_id, write=True)
         return self._store.append_observation(task_id, record)

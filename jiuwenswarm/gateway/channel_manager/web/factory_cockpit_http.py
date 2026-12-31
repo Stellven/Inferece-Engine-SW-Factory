@@ -788,6 +788,21 @@ def attach_cockpit_routes(
         payload = await _read_optional_json(request, max_bytes=8192)
         return await call(resolved_service.rsi_orchestration, payload)
 
+    @app.get(PREFIX + '/rsi/blackboard')
+    async def cockpit_spark_rsi_blackboard(wave_id: str | None = None):
+        from jiuwenswarm.factory.spark_rsi.adapters.api_routes import handle_get_blackboard
+        return await call(handle_get_blackboard, cockpit_service=resolved_service, wave_id=wave_id)
+
+    @app.post(PREFIX + '/rsi/broadcast')
+    async def cockpit_spark_rsi_broadcast(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=16384)
+        from jiuwenswarm.factory.spark_rsi.adapters.api_routes import handle_post_broadcast
+        try:
+            return await asyncio.to_thread(handle_post_broadcast, payload, cockpit_service=resolved_service)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)[:300]) from None
+
     @app.get(PREFIX + '/slots')
     async def cockpit_slots():
         return await call(resolved_service.slots)

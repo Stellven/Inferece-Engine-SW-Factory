@@ -80,6 +80,88 @@ export interface LiveBenchmarkPoint {
   dimensions: Record<BenchmarkDimensionKey, BenchmarkDimensionScore>;
   driver: { loop: 'factory' | 'lab' | 'rsi'; label: string };
   rsi_driver: { diagnosis_key: string; summary: string } | null;
+  // Natural-unit physical fields (M3_MERGE_BACK_PLAN Sec 3.1)
+  node_id?: string | null;
+  parent_id?: string | null;
+  wave_id?: string | null;
+  capsule_id?: string | null;
+  l3_verdict?: string | null;
+  is_champion?: boolean;
+  decode_tok_s?: number | null;
+  prefill_tok_s?: number | null;
+  baseline_tok_s?: number | null;
+  speedup_ratio?: number | null;
+  ttft_ms?: number | null;
+  tpot_ms?: number | null;
+  peak_mem_mib?: number | null;
+  gsm8k_accuracy?: number | null;
+  gsm8k_drop_pp?: number | null;
+  gsm8k_cases?: number | null;
+  ci_low_pp?: number | null;
+  ci_high_pp?: number | null;
+  ppl?: number | null;
+  ppl_ratio?: number | null;
+  diff_sha256?: string | null;
+  binary_sha256?: string | null;
+  receipt_sha256?: string | null;
+}
+
+export interface GainAttributionStep {
+  step_index: number;
+  parent_id: string;
+  node_id: string;
+  wave_id: string;
+  capsule_id: string;
+  verdict: string;
+  parent_tok_s: number;
+  child_tok_s: number;
+  start_tok_s: number;
+  end_tok_s: number;
+  delta_tok_s: number;
+  step_ratio: number;
+  baseline_gain_pct: number;
+  share_pct: number | null;
+  is_regression_step: boolean;
+  delta_tpot_ms: number | null;
+  delta_ttft_ms: number | null;
+  gsm8k_accuracy: number | null;
+  gsm8k_drop_pp: number | null;
+  ppl: number | null;
+  ppl_ratio: number | null;
+  diff_sha256: string;
+  binary_sha256: string;
+  receipt_sha256: string;
+}
+
+export interface GainCapsuleRollup {
+  capsule_id: string;
+  winning_path_hops: number;
+  winning_path_delta_tok_s: number;
+  winning_path_share_pct: number;
+  dispatched_slots: number;
+  l1_passed: number;
+  l2_passed: number;
+  l3_passed: number;
+  max_step_delta_tok_s: number | null;
+  mean_step_delta_tok_s: number | null;
+  intercepted_regressions: number;
+  linked_tactic_ids: string[];
+}
+
+export interface GainAttributionPayload {
+  baseline_node_id: string | null;
+  baseline_tok_s: number | null;
+  target_node_id: string | null;
+  target_tok_s: number | null;
+  is_baseline_hold: boolean;
+  total_delta_tok_s: number;
+  total_speedup_ratio: number;
+  total_gain_pct: number;
+  additive_sum_delta_tok_s: number;
+  multiplicative_product_ratio: number;
+  conservation_ok: boolean;
+  steps: GainAttributionStep[];
+  capsule_rollup: GainCapsuleRollup[];
 }
 
 export interface LiveBenchmarkScorecard {
@@ -288,13 +370,6 @@ export interface CustodyExportResult {
   download_url: string;
 }
 
-export interface RsiRunEvidenceResponse {
-  status: CapabilityStatus;
-  source: string;
-  run_id: string;
-  evidence: Record<string, unknown>;
-}
-
 export interface SlotInvokeResponse {
   schema: string;
   slot_id: string;
@@ -334,6 +409,8 @@ export interface CockpitLineage {
   };
   timeline: CockpitLineageTimelineEvent[];
   anchors: string[];
+  primary_anchors?: string[];
+  spark_rsi_node?: Record<string, unknown>;
 }
 
 export interface KernelProfileSummary {
@@ -375,6 +452,10 @@ export interface CdrWaveCandidate {
   comparison_baseline: string | null;
   comparison_text: string;
   parity: boolean | null;
+  l3_verdict?: string | null;
+  gsm8k_accuracy?: number | null;
+  gsm8k_drop_pp?: number | null;
+  ppl?: number | null;
   stage1: boolean | null;
   screen_status?: string;
   screen_ok?: boolean | null;
@@ -887,12 +968,22 @@ export interface CockpitSnapshot {
       status: CapabilityStatus;
       autonomy_level: string;
       mode: string;
+      started?: boolean;
+      phase?: string;
+      active_wave_id?: string | null;
+      baseline_tok_s?: number | null;
+      champion_node_id?: string | null;
+      champion_tok_s?: number | null;
+      l3_pass_count?: number;
+      tactic_count?: number;
+      unacked_commands?: number;
       pending_approvals: number;
       codex_tokens_remaining: number | null;
       diagnosis_count: number;
     };
   };
   live_benchmark: LiveBenchmarkPayload;
+  gain_attribution?: GainAttributionPayload | null;
   loops: {
     factory: {
       status: CapabilityStatus;
@@ -929,8 +1020,13 @@ export interface CockpitSnapshot {
       degraded_reason: string | null;
       operator_configured: boolean;
       summary: Record<string, unknown>;
-      report_handoffs: Record<string, unknown>[];
-      diagnoses: Record<string, unknown>[];
+      report_handoffs?: Record<string, unknown>[];
+      diagnoses?: Record<string, unknown>[];
+      scorecards?: Record<string, unknown>[];
+      tactics?: Record<string, unknown>[];
+      receipts?: Record<string, unknown>[];
+      blackboard?: Record<string, unknown> | null;
+      gain_attribution?: GainAttributionPayload | null;
       raw_status?: Record<string, unknown> | null;
     };
   };
@@ -1031,6 +1127,7 @@ const kernelSummary = fields({
   measured_ai_ratio: nullable(number), achieved_bw_gb_s: nullable(number), launches_per_tok: nullable(number),
   top_kernels: list(fields(kernelTiming)),
 } satisfies FieldChecks<KernelProfileSummary>);
+const optionalNum = optional(nullable(number));
 const benchmarkPoint = fields({
   cycle: positive, dimensions, generation_label: string, tag: string, status: string, measured: boolean,
   delivery_id: optionalText, task_id: optionalText, run_id: optionalText, plan_id: optionalText,
@@ -1041,6 +1138,13 @@ const benchmarkPoint = fields({
   timestamp_iso: nullable(string), driver: fields({ loop: string, label: string }),
   rsi_driver: nullable(fields({ diagnosis_key: string, summary: string })),
   kernel_profile: optional(kernelSummary),
+  node_id: optionalText, parent_id: optionalText, wave_id: optionalText, capsule_id: optionalText,
+  l3_verdict: optionalText, is_champion: optional(boolean),
+  decode_tok_s: optionalNum, prefill_tok_s: optionalNum, baseline_tok_s: optionalNum, speedup_ratio: optionalNum,
+  ttft_ms: optionalNum, tpot_ms: optionalNum, peak_mem_mib: optionalNum,
+  gsm8k_accuracy: optionalNum, gsm8k_drop_pp: optionalNum, gsm8k_cases: optionalNum,
+  ci_low_pp: optionalNum, ci_high_pp: optionalNum, ppl: optionalNum, ppl_ratio: optionalNum,
+  diff_sha256: optionalText, binary_sha256: optionalText, receipt_sha256: optionalText,
 } satisfies FieldChecks<LiveBenchmarkPoint>);
 const stockComparison = fields({ row: rowIndex, candidate_id: string, gpu: nullable(gpu), decode_tok_s: positive, quant: optional(string) });
 const candidate = fields({
@@ -1051,7 +1155,9 @@ const candidate = fields({
   tier1_decode_tok_s: optional(number),
   ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
   comparison_baseline: nullable(string), comparison_text: string,
-  control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),
+  control: boolean, evaluated: boolean, parity: nullable(boolean),
+  l3_verdict: optionalText, gsm8k_accuracy: optionalNum, gsm8k_drop_pp: optionalNum, ppl: optionalNum,
+  stage1: nullable(boolean),
   screen_status: optional(string), screen_ok: optional(nullable(boolean)),
   eligible: boolean, is_pareto: boolean,
   benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
@@ -1183,9 +1289,17 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
       ),
     })(value.loops.lab)
     || !fields({ intents: recordList, plans: recordList, scheduler_runs: recordList })(value.loops.factory)
-    || !fields({ report_handoffs: recordList, diagnoses: recordList })(value.loops.rsi)
+    || !fields({
+      status: string,
+      source: optional(string),
+      summary: optional(isRecord),
+      report_handoffs: optional(recordList),
+      diagnoses: optional(recordList),
+      blackboard: optional(nullable(isRecord)),
+    })(value.loops.rsi)
     || !['deliveries', 'lineages', 'slots', 'connections'].every((key) => recordList(value[key]))
     || !optional(recordList)(value.backend_seams)
+    || !optional(nullable(isRecord))(value.gain_attribution)
     || !benchmark(value.live_benchmark)
     || !optional(cdrWaves)(value.cdr_waves)
     || !optional(continuousRuns)(value.continuous_runs)
@@ -1725,25 +1839,6 @@ export const cockpitApi = {
     return apiUrl(clean);
   },
 
-  postRsiOrchestration(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return fetchJson<Record<string, unknown>>('/api/factory/cockpit/rsi/orchestration', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-  },
-
-  getRsiStatus(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['rsi']> {
-    return fetchJson<CockpitSnapshot['loops']['rsi']>('/api/factory/cockpit/rsi/status', { signal });
-  },
-
-  getRsiRunEvidence(runId: string, signal?: AbortSignal): Promise<RsiRunEvidenceResponse> {
-    return fetchJson<RsiRunEvidenceResponse>(
-      `/api/factory/cockpit/rsi/run-evidence/${encodeURIComponent(runId)}`,
-      { signal },
-    );
-  },
-
   async invokeSlot(slotId: string, payload: Record<string, unknown> = {}): Promise<SlotInvokeResponse> {
     const resp = await fetch(apiUrl(`/api/factory/cockpit/slots/${encodeURIComponent(slotId)}/invoke`), {
       method: 'POST',
@@ -2252,5 +2347,15 @@ export const cockpitApi = {
     } catch {
       return { ok: false, status: 0, detail: 'Could not reach the Cockpit server to save routing.' };
     }
+  },
+
+  async getSparkRsiBlackboard(waveId?: string, signal?: AbortSignal) {
+    const { fetchSparkRsiBlackboard } = await import('./sparkRsi/sparkRsiApi');
+    return fetchSparkRsiBlackboard({ waveId, signal });
+  },
+
+  async broadcastSparkRsi(cmdType: 'PLAN_PATCH' | 'STOP_LOSS_FALLBACK' | 'HARD_STOP', idemKey: string, payload: Record<string, unknown> = {}) {
+    const { broadcastSparkRsiCommand } = await import('./sparkRsi/sparkRsiApi');
+    return broadcastSparkRsiCommand({ idem_key: idemKey, cmd_type: cmdType, payload });
   },
 };

@@ -2226,15 +2226,16 @@ def test_readonly_export_custody_sqlite_first_batch_progress_and_no_fabricated_d
 # PR #608 Review Item 6: --rsi-url "", _abandon_dispatch error surfacing, no :18768/studio-route.env
 # ---------------------------------------------------------------------------
 
-def test_cli_empty_rsi_url_does_not_fallback_to_19207(
+def test_cli_empty_rsi_url_does_not_fallback_to_legacy_daemon(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Passing --rsi-url "" to cockpit_tailnet_server.main() must keep rsi_url=''
-    and MUST NOT fall back to http://127.0.0.1:19207.
+    """Passing --rsi-url "" to cockpit_tailnet_server.main() wires SparkRsiBridgeAdapter
+    with an empty _resolved_url() and zero legacy HTTP daemon fallback.
     """
     import types
     import cockpit_tailnet_server
+    from jiuwenswarm.factory.cockpit_adapters import SparkRsiBridgeAdapter
 
     monkeypatch.delenv('RSI_COCKPIT_URL', raising=False)
     monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
@@ -2256,6 +2257,7 @@ def test_cli_empty_rsi_url_does_not_fallback_to_19207(
 
     app = captured['app']
     svc: FactoryCockpitService = app.state.factory_cockpit_service
+    assert isinstance(svc.rsi_adapter, SparkRsiBridgeAdapter)
     assert svc.rsi_adapter._resolved_url() == '', (
         f'Expected empty RSI URL on --rsi-url "", got {svc.rsi_adapter._resolved_url()!r}'
     )

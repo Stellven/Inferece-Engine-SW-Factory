@@ -57,9 +57,9 @@ export function ThreeLoopFlywheelCanvas({
   const ie1h = snapshot?.kpi.ie_per_hour.window_1h.ie_per_hour ?? 0;
   const labBlockedNow = Boolean(selectedPoint && selectedPoint.measured && !selectedPoint.guard_passed && s >= 4);
 
-  const rsiMode = safeRenderText(snapshot?.kpi?.rsi?.mode, 'Manual') || 'Manual';
-  const pendingApprovals = snapshot?.kpi?.rsi?.pending_approvals ?? 0;
-  const rsiAutonomy = safeRenderText(snapshot?.kpi?.rsi?.autonomy_level, 'A0') || 'A0';
+  const rsiMode = safeRenderText(snapshot?.kpi?.rsi?.phase ?? snapshot?.kpi?.rsi?.mode, 'IDLE') || 'IDLE';
+  const pendingApprovals = snapshot?.kpi?.rsi?.unacked_commands ?? snapshot?.kpi?.rsi?.pending_approvals ?? 0;
+  const rsiAutonomy = safeRenderText(snapshot?.kpi?.rsi?.autonomy_level, 'M3') || 'M3';
   const diagKey = selectedPoint?.rsi_driver?.diagnosis_key ?? null;
   const primaryHandoff = (selectedLineage?.rsi_handoffs?.[0] ?? null) as Record<string, unknown> | null;
   const handoffState = primaryHandoff?.state ? String(primaryHandoff.state) : null;
@@ -87,17 +87,17 @@ export function ThreeLoopFlywheelCanvas({
             : `Lab Agent executing isolated hardware verification on Spark GB10.`;
       case 5:
         return handoffState
-          ? `RSI Observer reconciled receipt → ${handoffState}${handoffReason ? `: ${handoffReason}` : '.'}`
-          : `Air-gapped RSI Observer (network_mode: none) reconciling sealed report receipts.`;
+          ? `Spark RSI Blackboard reconciled L3 receipt → ${handoffState}${handoffReason ? `: ${handoffReason}` : '.'}`
+          : `Spark RSI BlackboardProjector reading verified L3 receipts from factory.sqlite.`;
       case 6:
         return diagSummary
-          ? `RSI Orchestrator (${rsiMode}): ${diagSummary}`
+          ? `Spark RSI Tactics Ledger (${rsiMode}): ${diagSummary}`
           : diagKey
-            ? `RSI Orchestrator anchored diagnosis ${diagKey} to verified report evidence (${rsiMode} mode).`
-            : `RSI Orchestrator (${rsiAutonomy} · ${rsiMode}) monitoring Lab diagnosis inbox & opening gates.`;
+            ? `Spark RSI anchored hardware lesson ${diagKey} to verified lineage evidence.`
+            : `Spark RSI (${rsiAutonomy} · ${rsiMode}) updating CapsuleScorecard & Hardware Tactics Ledger.`;
       case 7:
       default:
-        return `RSI Iterator private screening (rsidemo.slice) & future A2–A4 writeback contract.`;
+        return `Deterministic Argmax Parent Selector & Outbox command bus dispatching next wave.`;
     }
   })();
 
@@ -435,11 +435,11 @@ export function ThreeLoopFlywheelCanvas({
             </text>
           </g>
 
-          {/* POD 3: RSI */}
-          <g className={`ck-pod-clickable ${p === 2 ? 'ck-active-glow-l3' : ''}`} onClick={() => onNavigate('rsi', 'deck')}>
+          {/* POD 3: SPARK RSI */}
+          <g className={`ck-pod-clickable ${p === 2 ? 'ck-active-glow-l3' : ''}`} onClick={() => onNavigate('rsi')}>
             <rect x="256" y="244" width="308" height="82" rx="13" fill="rgba(15,23,42,0.96)" stroke="#a855f7" strokeWidth={p === 2 ? 3 : 1.8} />
             <text x="272" y="264" fill="#e9d5ff" fontSize="10.8" fontWeight="800">
-              RSI · {rsiAutonomy} ({rsiMode.toUpperCase()})
+              SPARK RSI · {rsiAutonomy} ({rsiMode.toUpperCase()})
             </text>
             <text
               x="548"
@@ -449,26 +449,28 @@ export function ThreeLoopFlywheelCanvas({
               fontSize="9"
               fontWeight="800"
             >
-              {p === 2 ? `${stepObj.short.toUpperCase()} ●` : pendingApprovals > 0 ? `${pendingApprovals} PENDING` : 'RO SYNC'}
+              {p === 2 ? `${stepObj.short.toUpperCase()} ●` : pendingApprovals > 0 ? `${pendingApprovals} QUEUED` : 'CQRS LIVE'}
             </text>
             <text x="272" y="284" fontSize="10.4" fontWeight="750">
               <tspan fill={s === 5 ? '#d8b4fe' : completedStep >= 5 ? '#34d399' : '#94a3b8'}>
-                {s === 5 ? '▶ ' : ''}Observer
+                {s === 5 ? '▶ ' : ''}Blackboard
               </tspan>
               <tspan fill="#475569"> · </tspan>
               <tspan fill={s === 6 ? '#d8b4fe' : completedStep >= 6 ? '#34d399' : '#94a3b8'}>
-                {s === 6 ? '▶ ' : ''}Orchestrator
+                {s === 6 ? '▶ ' : ''}Tactics
               </tspan>
               <tspan fill="#475569"> · </tspan>
               <tspan fill={s === 7 ? '#d8b4fe' : '#94a3b8'}>
-                {s === 7 ? '▶ ' : ''}Iterator
+                {s === 7 ? '▶ ' : ''}Outbox
               </tspan>
             </text>
             <text x="272" y="302" fill="#cbd5e1" fontSize="9.6">
-              ● Diagnoses: {snapshot?.kpi.rsi.diagnosis_count ?? 0} · Handoffs: {String(snapshot?.loops.rsi.summary?.handoff_count ?? 0)}
+              ● L3 Survivors: {snapshot?.kpi.rsi.l3_pass_count ?? 0} · Tactics: {snapshot?.kpi.rsi.tactic_count ?? snapshot?.kpi.rsi.diagnosis_count ?? 0}
             </text>
             <text x="272" y="317" fill="#c4b5fd" fontSize="9" fontFamily="SF Mono,Menlo,monospace">
-              {diagKey ? `${diagKey}: anchored to verified report.json` : 'network_mode: none · zero-trust RO boundary'}
+              {snapshot?.kpi.rsi.champion_node_id
+                ? `Champion: ${snapshot.kpi.rsi.champion_node_id}`
+                : 'Baseline 9048bad8d · Outbox CQRS bus'}
             </text>
           </g>
         </svg>

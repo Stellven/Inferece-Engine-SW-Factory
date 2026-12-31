@@ -16,7 +16,7 @@ from jiuwenswarm.factory.cockpit_adapters import (
     ContinuousRunController,
     FactoryLoopAdapter,
     LabBridgeAdapter,
-    RsiBridgeAdapter,
+    SparkRsiBridgeAdapter,
 )
 
 DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
@@ -311,11 +311,11 @@ def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
         assert req['metrics']['ttft_ms'] == 136.0
         assert req['metrics']['peak_memory'] == 50115317760.0
 
-        # Aggregator must turn the synthesized Lab measurement into a real Roofline benchmark point
+        # Aggregator must turn the synthesized Lab measurement into a real benchmark point
         agg = CockpitAggregator(
             factory_adapter=FactoryLoopAdapter(),
             lab_adapter=lab,
-            rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=Path('/nonexistent-rsi-dir')),
+            rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=Path('/nonexistent-rsi-dir')),
         )
         snap = agg.snapshot()
         bench = snap['live_benchmark']
@@ -370,7 +370,10 @@ def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path
         assert payload['live_benchmark']['measured_count'] == 1
         assert payload['kpi']['lab']['status'] == 'live'
 
-        blocked = client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'})
+        blocked = client.post(
+            '/api/factory/cockpit/rsi/broadcast',
+            json={'idem_key': 'ro-check-1', 'cmd_type': 'HARD_STOP', 'payload': {'reason': 'read-only check'}},
+        )
         assert blocked.status_code == 403
         assert 'read-only' in blocked.json()['detail']
     finally:
@@ -378,122 +381,168 @@ def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path
         server.server_close()
 
 
-def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_path: Path):
-    import sqlite3
-
-    ops = tmp_path / 'rsi-ops'
-    (ops / 'orchestrator').mkdir(parents=True)
-    (ops / 'controller').mkdir(parents=True)
-    (ops / 'view').mkdir(parents=True)
-    (ops / 'view' / 'status.json').write_text(json.dumps({'at': '2026-12-09T20:00:00Z'}), encoding='utf-8')
-
-    handoff_db = ops / 'orchestrator' / 'report-handoff.sqlite'
-    con = sqlite3.connect(handoff_db)
-    con.execute('CREATE TABLE items (id TEXT, request_key TEXT, state TEXT, signature TEXT, details TEXT, changed INTEGER)')
-    con.execute(
-        'INSERT INTO items VALUES (?, ?, ?, ?, ?, ?)',
-        (
-            'report/aaa',
-            'rk-1',
-            'observed',
-            'sig',
-            json.dumps({
-                'request_id': 'labreq-bluezone-001',
-                'run_id': 'run-abc123',
-                'task_id': 'toronto-headroom-mxfp4',
-                'report_sha256': 'a' * 64,
-                'receipt_id': 'm2-report/' + 'b' * 64,
-                'receipt_sha256': 'c' * 64,
-                'case_id': 'd' * 64,
-                'improvement_status': 'proposed',
-                'engine_id': 'engine-a',
-                'improvement_proposal': {'change': 'Tune the decode batch size'},
-                'reason': 'Verified engine evidence is ready for improvement investigation',
-            }),
-            1796796447734,
-        ),
+def test_spark_rsi_bridge_projects_blackboard_handoffs_tactics_and_gain_read_only(tmp_path: Path):
+    from jiuwenswarm.factory.spark_rsi.contracts import (
+        BASELINE_COMMIT,
+        BASELINE_NODE_ID,
+        LineageNodeRecord,
+        NodeVerdict,
+        VerificationReceipt,
     )
-    con.commit()
-    con.close()
+    from jiuwenswarm.factory.spark_rsi.outbox import OutboxBus
+    from jiuwenswarm.factory.store import Store
 
-    journal_db = ops / 'controller' / 'journal.sqlite'
-    jcon = sqlite3.connect(journal_db)
-    jcon.execute('CREATE TABLE events (seq INTEGER, id TEXT, type TEXT, payload TEXT, previous_hash TEXT, event_hash TEXT)')
-    jcon.execute(
-        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
-        (
-            1,
-            'ev-1',
-            'lab_diagnosis_requested',
-            json.dumps({
-                'key': 'diag-key-01',
-                'request_id': 'labreq-bluezone-001',
-                'run_id': 'run-abc123',
-                'report_sha256': 'a' * 64,
-                'question': 'Smoke gate failure on Spark GB10',
-            }),
-            '0',
-            '1',
-        ),
+    spark_home = tmp_path / 'spark-home'
+    bus = OutboxBus(spark_home)
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id=BASELINE_NODE_ID,
+            parent_id=None,
+            wave_id='wave_0',
+            capsule_id='baseline',
+            commit_or_tree=BASELINE_COMMIT,
+            verdict=NodeVerdict.BASELINE.value,
+            scores={'speedup_ratio': 1.0, 'tok_s': 41.2},
+        )
     )
-    jcon.execute(
-        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
-        (
-            2,
-            'ev-2',
-            'orchestration_result',
-            json.dumps({
-                'key': 'diag-key-01',
-                'at': '2026-12-09T20:01:00Z',
-                'message': 'Root cause confirmed: candidate decode improved +45.8%',
-            }),
-            '1',
-            '2',
-        ),
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id='cand_w1_s0',
+            parent_id=BASELINE_NODE_ID,
+            wave_id='wave_1',
+            capsule_id='backend.build_quantized_matmul_kernel',
+            commit_or_tree='deadbeef1234',
+            verdict=NodeVerdict.L3_PASS.value,
+            scores={'speedup_ratio': 1.08, 'tok_s': 44.5},
+            diff_excerpt='+ // tuned SM121 mmvq load\n',
+        )
     )
-    jcon.commit()
-    jcon.close()
+    receipt = VerificationReceipt(
+        receipt_id='rec-w1-s0',
+        candidate_id='cand_w1_s0',
+        parent_id=BASELINE_NODE_ID,
+        wave_id='wave_1',
+        capsule_id='backend.build_quantized_matmul_kernel',
+        binary_sha256='b' * 64,
+        verdict=NodeVerdict.L3_PASS.value,
+        gsm8k_cases=368,
+        gsm8k_drop_pp=0.0,
+        ppl_ratio=1.0001,
+        candidate_tok_s=44.5,
+        parent_tok_s=41.2,
+        speedup_ratio=1.0801,
+        gsm8k_accuracy=0.8125,
+        ppl=6.41,
+        receipt_sha256='c' * 64,
+    )
+    bus.record_verification_receipt(receipt)
+    with Store(spark_home) as store:
+        store.create_task({'task_id': 'spark-tactics', 'objective': 'Record hardware tactic'})
+        store.append_observation(
+            'spark-tactics',
+            {
+                'obs_id': 'tactic:w1-mmvq',
+                'kind': 'tactic_record',
+                'host_run': {'by': 'tactics_ledger', 'module': 'jiuwenswarm.factory.tactics_ledger'},
+                'values': {
+                    'tactic_id': 'tac-w1-01',
+                    'polarity': 'DO',
+                    'capsule_id': 'backend.build_quantized_matmul_kernel',
+                    'outcome': 'promoted',
+                    'lesson': 'Coalesced int4 block loads improved decode tok/s by +8.0%.',
+                    'evidence_node_ids': ['cand_w1_s0'],
+                },
+            },
+        )
 
-    rsi = RsiBridgeAdapter(cockpit_url='', operations_dir=ops)
+    rsi = SparkRsiBridgeAdapter(spark_rsi_home=spark_home)
     st = rsi.get_status()
+    assert st['status'] == 'live'
+    assert st['source'] == 'spark_rsi_blackboard'
+    assert st['summary']['champion_node_id'] == 'cand_w1_s0'
+    assert st['summary']['champion_tok_s'] == 44.5
+    assert st['summary']['baseline_tok_s'] == 41.2
     assert len(st['report_handoffs']) == 1
-    assert st['report_handoffs'][0]['state'] == 'observed'
-    assert 'Verified engine evidence' in st['report_handoffs'][0]['reason']
     handoff = st['report_handoffs'][0]
     assert handoff['receipt_sha256'] == 'c' * 64
-    assert handoff['receipt_id'] == 'm2-report/' + 'b' * 64
-    assert handoff['case_id'] == 'd' * 64
-    assert handoff['engine_id'] == 'engine-a'
-    assert handoff['improvement_status'] == 'proposed'
-    assert handoff['improvement_proposal']['change'] == 'Tune the decode batch size'
-    assert handoff['updated_at'] == 1796796447.734
+    assert handoff['release_digest'] == 'b' * 64
+    assert handoff['candidate_id'] == 'cand_w1_s0'
+    assert handoff['candidate_tok_s'] == 44.5
     assert len(st['diagnoses']) == 1
-    assert st['diagnoses'][0]['request_id'] == 'labreq-bluezone-001'
-    assert st['diagnoses'][0]['status'] == 'completed'
-    assert '+45.8%' in st['diagnoses'][0]['summary']
+    assert st['diagnoses'][0]['diagnosis_key'] == 'tac-w1-01'
+    assert '+8.0%' in st['diagnoses'][0]['summary']
+    assert st['gain_attribution']['total_delta_tok_s'] == pytest.approx(3.3, abs=0.05)
 
 
-def test_rsi_bridge_recovers_only_legacy_receipt_digests_from_sqlite_ids(tmp_path):
-    import sqlite3
+def test_release_gate_reads_outbox_approval_from_factory_sqlite_read_only(tmp_path: Path):
+    import hashlib
+    from jiuwenswarm.factory.release_gate.contract import GateError
+    from jiuwenswarm.factory.release_gate.evidence import rsi_decision
+    from jiuwenswarm.factory.store import Store
 
-    (tmp_path / 'orchestrator').mkdir()
-    rows = [
-        ('report/' + 'a' * 64, {}, 'a' * 64),
-        ('b' * 64, {}, 'b' * 64),
-        ('report/' + 'c' * 64, {'receipt_sha256': 'd' * 64}, 'd' * 64),
-        ('report/' + 'e' * 64, {'receiptSha256': 'f' * 64}, 'f' * 64),
-        ('request/' + '1' * 64, {}, None),
-        ('gap/' + '2' * 64 + '/7', {}, None),
-        ('report/unverified', {}, None),
-    ]
-    with sqlite3.connect(tmp_path / 'orchestrator' / 'report-handoff.sqlite') as db:
-        db.execute('CREATE TABLE items (id TEXT PRIMARY KEY, state TEXT, details TEXT, changed INTEGER)')
-        db.executemany('INSERT INTO items VALUES (?, ?, ?, ?)', [
-            (item_id, 'observed', json.dumps(details), 1796796447734) for item_id, details, _ in rows
-        ])
-    db.close()
-    items = RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path)._read_handoff_items(tmp_path)
-    assert {item['id']: item['receipt_sha256'] for item in items} == {key: digest for key, _, digest in rows}
+    handoff_sha = 'a' * 64
+    m2_sha = '1' * 40
+    lb_sha = 'b' * 64
+    evidence = {
+        'campaign_id': 'crun-123456abcdef',
+        'wave_id': 'gui-wave-crun-123456abcdef-iter1',
+        'rsi_handoff_sha256': handoff_sha,
+        'identity': {'m2_sha': m2_sha},
+        'artifacts': {'leaderboard': lb_sha},
+    }
+    expected = {
+        'campaign_id': evidence['campaign_id'],
+        'wave_id': evidence['wave_id'],
+        'rsi_handoff_sha256': handoff_sha,
+        'm2_sha': m2_sha,
+        'leaderboard_sha256': lb_sha,
+    }
+    handoff_id = 'bluezone-release-handoff/' + handoff_sha
+    decision_id = 'bluezone-release-decision/' + handoff_sha
+    receipt_wire = json.dumps(
+        {'id': handoff_id, 'kind': 'rsi_release_handoff', 'values': expected},
+        sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+    ).encode()
+    receipt_sha = hashlib.sha256(receipt_wire).hexdigest()
+
+    with Store(tmp_path) as store:
+        store.create_task({'task_id': 'rg-task', 'objective': 'Release gate approval check'})
+        store.append_observation(
+            'rg-task',
+            {
+                'obs_id': handoff_id,
+                'kind': 'rsi_release_handoff',
+                'values': expected,
+            },
+        )
+        store.append_observation(
+            'rg-task',
+            {
+                'obs_id': decision_id,
+                'kind': 'rsi_release_decision',
+                'values': {**expected, 'verified_handoff': receipt_sha, 'disposition': 'accept_flat'},
+            },
+        )
+    db_file = tmp_path / 'factory.sqlite'
+    approved = rsi_decision(db_file, evidence)
+    assert approved is not None
+    assert approved['receipt_sha256'] == receipt_sha
+    assert approved['disposition'] == 'accept_flat'
+
+    # Missing handoff returns None
+    assert rsi_decision(db_file, {**evidence, 'rsi_handoff_sha256': 'f' * 64}) is None
+
+    # Tampered/forged decision payload raises GateError
+    bad_home = tmp_path / 'bad-rg'
+    bad_handoff_id = 'bluezone-release-handoff/' + ('e' * 64)
+    bad_decision_id = 'bluezone-release-decision/' + ('e' * 64)
+    bad_expected = {**expected, 'rsi_handoff_sha256': 'e' * 64}
+    with Store(bad_home) as bad_store:
+        bad_store.create_task({'task_id': 'rg-bad', 'objective': 'Forged approval'})
+        bad_store.append_observation('rg-bad', {'obs_id': bad_handoff_id, 'kind': 'rsi_release_handoff', 'values': bad_expected})
+        bad_store.append_observation('rg-bad', {'obs_id': bad_decision_id, 'kind': 'rsi_release_decision', 'values': {**bad_expected, 'verified_handoff': '0' * 64, 'disposition': 'accept_flat'}})
+    with pytest.raises(GateError):
+        rsi_decision(bad_home / 'factory.sqlite', {**evidence, 'rsi_handoff_sha256': 'e' * 64})
 
 
 def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
@@ -565,7 +614,7 @@ def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_p
     agg = CockpitAggregator(
         factory_adapter=factory,
         lab_adapter=LabBridgeAdapter(manager_url='', token=''),
-        rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path / 'missing-rsi'),
+        rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=tmp_path / 'missing-rsi'),
     )
     snap = agg.snapshot()
     cdr = snap.get('cdr_waves')

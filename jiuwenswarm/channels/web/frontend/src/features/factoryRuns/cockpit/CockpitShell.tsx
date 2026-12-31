@@ -13,7 +13,7 @@ import { LineageInspectorModal } from './LineageInspectorModal';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage, type BenchmarkFocusDim } from './LiveBenchmarkingPage';
 import { OptimizeMyModelView } from './OptimizeMyModelView';
-import { RsiControlDeckPanel } from './RsiControlDeckPanel';
+import { SparkRsiTabPanel } from './sparkRsi/SparkRsiTabPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
 import { ParallelRepoFactoryPanel } from './trackB/ParallelRepoFactoryPanel';
 import { computeRepoFactoryBenchmark, formatTrackBNavBadge } from './trackB/trackBApi';
@@ -44,7 +44,6 @@ import {
   type CockpitLoopTab,
   type HardwareProfileId,
   type LabSubTab,
-  type RsiSubTab,
 } from './cockpitModel';
 import { useCockpitSnapshot } from './useCockpitSnapshot';
 import './cockpit.css';
@@ -73,7 +72,6 @@ const VALID_BENCH_SUBS = new Set([
 ]);
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
-const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
 const VALID_CC_FACTORY_SUBS = new Set(['catalog', 'ingest', 'receipts']);
 
 export function CockpitShell({
@@ -126,17 +124,11 @@ export function CockpitShell({
       : 'split',
   );
   const [selectedLabRequestId, setSelectedLabRequestId] = useState<string | null>(null);
-  const [rsiSub, setRsiSub] = useState<RsiSubTab>(
-    initialLoop === 'rsi' && initialSub && VALID_RSI_SUBS.has(initialSub)
-      ? (initialSub as RsiSubTab)
-      : 'deck',
-  );
   const [ccFactorySub, setCcFactorySub] = useState<CcFactorySubTab>(
     initialLoop === 'cc_factory' && initialSub && VALID_CC_FACTORY_SUBS.has(initialSub)
       ? (initialSub as CcFactorySubTab)
       : 'catalog',
   );
-  const [rsiSettingsOpen, setRsiSettingsOpen] = useState<boolean>(false);
 
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
   const [resolvedTraceLineage, setResolvedTraceLineage] = useState<CockpitLineage | null>(null);
@@ -165,8 +157,6 @@ export function CockpitShell({
         setFactorySub(initialSub as FactorySubTab);
       } else if (initialLoop === 'lab' && VALID_LAB_SUBS.has(initialSub)) {
         setLabSub(initialSub as LabSubTab);
-      } else if (initialLoop === 'rsi' && VALID_RSI_SUBS.has(initialSub)) {
-        setRsiSub(initialSub as RsiSubTab);
       } else if (initialLoop === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(initialSub)) {
         setCcFactorySub(initialSub as CcFactorySubTab);
       }
@@ -189,16 +179,15 @@ export function CockpitShell({
           setFactorySub(nextSub as FactorySubTab);
         } else if (nextTab === 'lab' && VALID_LAB_SUBS.has(nextSub)) {
           setLabSub(nextSub as LabSubTab);
-        } else if (nextTab === 'rsi' && VALID_RSI_SUBS.has(nextSub)) {
-          setRsiSub(nextSub as RsiSubTab);
         } else if (nextTab === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(nextSub)) {
           setCcFactorySub(nextSub as CcFactorySubTab);
         }
       }
+      const cleanSub = nextTab === 'rsi' ? undefined : nextSub;
       const rawTrace = traceQuery.trim();
       const safeTrace = rawTrace && /^[A-Za-z0-9_.:-]{1,200}$/.test(rawTrace) ? rawTrace : undefined;
       const nextHash = cockpitHref(nextTab, {
-        sub: nextSub,
+        sub: cleanSub,
         trace: safeTrace,
       });
       if (window.location.hash !== nextHash) {
@@ -219,6 +208,12 @@ export function CockpitShell({
       const hitIdx = series.findIndex((pt) =>
         [
           pt.generation_label,
+          pt.node_id,
+          pt.parent_id,
+          pt.capsule_id,
+          pt.diff_sha256,
+          pt.binary_sha256,
+          pt.receipt_sha256,
           pt.task_id,
           pt.intent_run_id,
           pt.plan_id,
@@ -301,28 +296,45 @@ export function CockpitShell({
     return () => window.clearInterval(timer);
   }, [replayActive, replaySpeed, series.length]);
 
-  const handleTraceSubmit = useCallback(async () => {
-    const ref = traceQuery.trim();
-    if (!ref) {
-      setResolvedTraceLineage(null);
-      setLineageModalOpen(false);
-      return;
-    }
-    try {
-      const chain = await cockpitApi.getLineage(ref);
-      setResolvedTraceLineage(chain);
-      setLineageModalOpen(true);
-      showToast(`Located cross-loop lineage ${chain.lineage_id}`);
-    } catch {
-      setResolvedTraceLineage(null);
-      if (selectedLineage) {
-        setLineageModalOpen(true);
-        showToast(`Showing closest local lineage match for "${ref}"`);
-      } else {
-        showToast(`No cross-loop lineage found in backend for "${ref}"`);
+  const inspectLineageById = useCallback(
+    async (refRaw: string) => {
+      const ref = refRaw.trim();
+      if (!ref) {
+        setResolvedTraceLineage(null);
+        setLineageModalOpen(false);
+        return;
       }
-    }
-  }, [selectedLineage, showToast, traceQuery]);
+      setTraceQuery(ref);
+      try {
+        const chain = await cockpitApi.getLineage(ref);
+        setResolvedTraceLineage(chain);
+        setLineageModalOpen(true);
+        showToast(`Located cross-loop lineage ${chain.lineage_id}`);
+      } catch {
+        setResolvedTraceLineage(null);
+        const localHit = (snapshot?.lineages ?? []).find(
+          (ln) =>
+            ln.lineage_id.toLowerCase() === ref.toLowerCase() ||
+            (ln.anchors ?? []).some((a) => a.toLowerCase().includes(ref.toLowerCase())),
+        );
+        if (localHit) {
+          setResolvedTraceLineage(localHit);
+          setLineageModalOpen(true);
+          showToast(`Located lineage ${localHit.lineage_id}`);
+        } else if (selectedLineage) {
+          setLineageModalOpen(true);
+          showToast(`Showing closest local lineage match for "${ref}"`);
+        } else {
+          showToast(`No cross-loop lineage found in backend for "${ref}"`);
+        }
+      }
+    },
+    [selectedLineage, showToast, snapshot?.lineages],
+  );
+
+  const handleTraceSubmit = useCallback(async () => {
+    await inspectLineageById(traceQuery);
+  }, [inspectLineageById, traceQuery]);
 
   const handleOpenArtifact = useCallback(
     (kind: CockpitArtifactKind, pointOverride?: LiveBenchmarkPoint) => {
@@ -713,7 +725,7 @@ export function CockpitShell({
               </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
-              Log-Log Roofline · Throughput (／￣￣￣) &amp; TTFT Bound (＼＿＿＿) · Pareto + 4 Gates
+              Natural-Unit Physical Coordinates (tok/s · Speedup × · TTFT/TPOT ms · GSM8K/PPL · MiB) + Gain Waterfall
             </span>
           </>
         )}
@@ -781,46 +793,17 @@ export function CockpitShell({
         {tab === 'rsi' && (
           <>
             <div className="ck-sub-tabs">
-              <span className="ck-sub-label">Tier-2 Components:</span>
-              {(
-                [
-                  ['deck', 'RSI activity'],
-                  ['observer', '1. Observer & Factory Map'],
-                  ['orchestrator', '2. Orchestrator & Approvals'],
-                  ['iterator', '3. Iterator (A2–A4 Engine)'],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`ck-sub-btn ${rsiSub === id ? 'on-l3' : ''}`}
-                  data-testid={`factory-runs-rsi-subtab-${id}`}
-                  aria-pressed={rsiSub === id}
-                  onClick={() => {
-                    setRsiSub(id);
-                    navigate('rsi', id);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
+              <span className="ck-sub-label">M3 Spark RSI Blackboard:</span>
+              <span className="ck-pill ck-pill-l3 ck-mono">
+                Phase: {snapshot?.kpi.rsi.phase ?? snapshot?.kpi.rsi.mode ?? 'IDLE'}
+              </span>
+              <span className="ck-pill ck-pill-muted ck-mono">
+                Baseline 9048bad8d · {snapshot?.kpi.rsi.l3_pass_count ?? 0} L3 survivors
+              </span>
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
-              {rsiConnection === 'Synced' && typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number' && (
-                <span className="ck-mono">Budget {snapshot.kpi.rsi.codex_tokens_remaining.toLocaleString()} tokens</span>
-              )}
-              <button
-                type="button"
-                className="ck-btn ck-btn-ghost"
-                style={{ padding: '4px 10px', fontSize: 11 }}
-                onClick={() => setRsiSettingsOpen(true)}
-                disabled={!rsi || (rsi.status !== 'live' && rsi.status !== 'degraded_file_fallback')}
-                data-testid="cockpit-rsi-settings-btn"
-              >
-                <Settings size={11} aria-hidden />
-                <span>Settings</span>
-              </button>
-            </div>
+            <span className="ck-sub-meta ck-mono" style={{ color: '#6d28d9' }}>
+              Read-Only CQRS BlackboardProjector + Idempotent Outbox Bus (PLAN_PATCH · STOP_LOSS_FALLBACK · HARD_STOP)
+            </span>
           </>
         )}
 
@@ -1056,7 +1039,7 @@ export function CockpitShell({
             ) : (
               <CockpitErrorBoundary
                 scope={`Cockpit · ${tab}`}
-                resetKeys={[tab, benchSub, factorySub, labSub, rsiSub, ccFactorySub]}
+                resetKeys={[tab, benchSub, factorySub, labSub, ccFactorySub]}
                 onReset={() => void refresh()}
                 onNavigateHome={tab === 'overview' ? undefined : () => navigate('overview')}
               >
@@ -1114,6 +1097,7 @@ export function CockpitShell({
                       setManualStep(null);
                     }}
                     onOpenArtifact={handleOpenArtifact}
+                    onInspectLineage={(refId) => void inspectLineageById(refId)}
                     onOpenTrackB={() => navigate('track_b')}
                     onOpenWaveIntake={() => {
                       setFactorySub('intent');
@@ -1166,23 +1150,7 @@ export function CockpitShell({
                 )}
 
                 {tab === 'rsi' && (
-                  <RsiControlDeckPanel
-                    snapshot={snapshot}
-                    connection={rsiConnection}
-                    refreshError={error}
-                    subTab={rsiSub}
-                    settingsOpen={rsiSettingsOpen}
-                    onCloseSettings={() => setRsiSettingsOpen(false)}
-                    onOpenSettings={() => setRsiSettingsOpen(true)}
-                    onChangeSubTab={(next) => {
-                      setRsiSub(next);
-                      navigate('rsi', next);
-                    }}
-                    onOpenArtifact={handleOpenArtifact}
-                    onNavigate={navigate}
-                    onRefresh={refresh}
-                    onNotify={showToast}
-                  />
+                  <SparkRsiTabPanel onNotify={showToast} />
                 )}
               </CockpitErrorBoundary>
             ))}

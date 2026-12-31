@@ -1,15 +1,15 @@
-"""Day 1 tests for the unified 3-Loop Software Factory Cockpit BFF (/api/factory/cockpit/*).
+"""Tests for the unified 3-Loop Software Factory Cockpit BFF (/api/factory/cockpit/*).
 
 Covers:
-1. Full online aggregation (mock Lab :8790 + mock RSI :19207 + local Studio Factory services)
-2. Full offline graceful degradation (Mac / no Spark / no systemd environment)
-3. Partial file fallback (local Lab Mailbox directory + local RSI_OPERATIONS_DIR/view/*.json & sessions)
-4. Cross-loop lineage lookup across intent_id, plan_id, run_id, lab_request_id, release_digest, report_sha256
+1. Full online aggregation (Lab HTTP + Spark RSI Blackboard CQRS + Studio Factory services)
+2. Full offline graceful degradation (Mac / no Spark / uninitialized home)
+3. Partial fallback (local Lab Mailbox directory + Spark RSI HW_GATE_BLOCKED degraded state)
+4. Cross-loop lineage lookup across intent_id, plan_id, run_id, lab_request_id, release_digest, report_sha256, and Spark RSI anchors (9048bad8d, node_id, capsule_id, binary_sha256, receipt_sha256)
 5. Multi-delivery (C1..C3 -> deliver_1..3) IE/h calculation
 6. Custody export via real lab_report_custody.export_received_report() + archive download
-7. Extension slots registry (6 built-in slots, 501 contract descriptor, dynamic handler promotion)
+7. Extension slots registry (6 built-in slots including Spark RSI Outbox slots, 501 contract descriptor, dynamic handler promotion)
 8. Security: Origin enforcement on POST routes, path-traversal rejection, zero token/path leakage
-9. WebChannel gateway route wiring
+9. WebChannel gateway route wiring (/rsi/blackboard + /rsi/broadcast, zero legacy routes)
 """
 from __future__ import annotations
 
@@ -24,11 +24,12 @@ import time
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import (
     LabBridgeAdapter,
-    RsiBridgeAdapter,
+    SparkRsiBridgeAdapter,
     _extract_metrics_from_report,
 )
 from jiuwenswarm.factory.cockpit_schema import (
@@ -44,6 +45,16 @@ from jiuwenswarm.factory.cockpit_schema import (
     compute_ie_per_hour,
 )
 from jiuwenswarm.factory.cockpit_slots import SlotRegistry
+from jiuwenswarm.factory.spark_rsi.contracts import (
+    BASELINE_COMMIT,
+    BASELINE_NODE_ID,
+    LineageNodeRecord,
+    NodeVerdict,
+    OutboxAckStatus,
+    OutboxCommandType,
+    VerificationReceipt,
+)
+from jiuwenswarm.factory.spark_rsi.outbox import OutboxBus
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
     FactoryCockpitService,
@@ -56,7 +67,7 @@ from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
 # ---------------------------------------------------------------------------
 
 class _MockServer:
-    """Context-managed loopback ThreadingHTTPServer for mock :8790 / :19207."""
+    """Context-managed loopback ThreadingHTTPServer for mock Lab endpoints."""
 
     def __init__(self, handler_cls):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
@@ -109,61 +120,88 @@ def _start_mock_lab_server(token: str, req_id: str, package: dict, messages: lis
     return _MockServer(Handler), seen_headers
 
 
-def _start_mock_rsi_server(
-    operator_token: str,
-    status_payload: dict,
-    run_evidence: dict[str, dict],
+def _seed_spark_rsi_home(
+    spark_home: Path,
     *,
-    conflict_error: str | None = None,
-):
-    recorded_controls: list[dict] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            return
-
-        def _send(self, code: int, body: dict):
-            raw = json.dumps(body).encode('utf-8')
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_GET(self):  # noqa: N802
-            path = self.path.split('?')[0]
-            presented = self.headers.get('X-RSI-Operator')
-            authorized = presented == operator_token
-            if path == '/status.json':
-                if presented is not None and not authorized:
-                    return self._send(403, {'error': 'Operator session is invalid.'})
-                return self._send(200, status_payload)
-            if path.startswith('/operator/run-evidence/'):
-                if not authorized:
-                    return self._send(403, {'error': 'Operator access is required.'})
-                rid = path.rsplit('/', 1)[-1]
-                if rid in run_evidence:
-                    return self._send(200, run_evidence[rid])
-                return self._send(404, {'error': 'No current verified run source.'})
-            return self._send(404, {'error': 'Not found'})
-
-        def do_POST(self):  # noqa: N802
-            path = self.path.split('?')[0]
-            host = self.headers.get('Host')
-            origin = self.headers.get('Origin')
-            presented = self.headers.get('X-RSI-Operator')
-            if path != '/operator/orchestration':
-                return self._send(404, {'error': 'Not found'})
-            if presented != operator_token or origin != f'http://{host}':
-                return self._send(403, {'error': 'Operator access is required.'})
-            length = int(self.headers.get('Content-Length') or 0)
-            body = json.loads(self.rfile.read(length).decode('utf-8'))
-            recorded_controls.append({'origin': origin, 'body': body})
-            if conflict_error:
-                return self._send(409, {'ok': False, 'error': conflict_error})
-            return self._send(200, {'ok': True})
-
-    return _MockServer(Handler), recorded_controls
+    wave_id: str = 'wave_1',
+    candidate_id: str = 'cand_w1_s0',
+    capsule_id: str = 'backend.build_quantized_matmul_kernel',
+    binary_sha256: str = 'e' * 64,
+    receipt_sha256: str = 'f' * 64,
+) -> None:
+    """Seed a real Spark RSI SQLite Blackboard + Outbox state in ``spark_home``."""
+    spark_home.mkdir(parents=True, exist_ok=True)
+    bus = OutboxBus(spark_home)
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id=BASELINE_NODE_ID,
+            parent_id=None,
+            wave_id='wave_0',
+            capsule_id='baseline',
+            commit_or_tree=BASELINE_COMMIT,
+            verdict=NodeVerdict.BASELINE.value,
+            scores={'speedup_ratio': 1.0, 'tok_s': 41.2},
+        )
+    )
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id=candidate_id,
+            parent_id=BASELINE_NODE_ID,
+            wave_id=wave_id,
+            capsule_id=capsule_id,
+            commit_or_tree='deadbeef9048',
+            verdict=NodeVerdict.L3_PASS.value,
+            scores={'speedup_ratio': 1.092, 'tok_s': 45.0},
+            diff_excerpt='+ // SM121 coalesced mmvq load\n',
+        )
+    )
+    bus.record_verification_receipt(
+        VerificationReceipt(
+            receipt_id=f'rec-{candidate_id}',
+            candidate_id=candidate_id,
+            parent_id=BASELINE_NODE_ID,
+            wave_id=wave_id,
+            capsule_id=capsule_id,
+            binary_sha256=binary_sha256,
+            verdict=NodeVerdict.L3_PASS.value,
+            gsm8k_cases=368,
+            gsm8k_drop_pp=0.0,
+            ppl_ratio=1.0002,
+            candidate_tok_s=45.0,
+            parent_tok_s=41.2,
+            speedup_ratio=1.0922,
+            gsm8k_accuracy=0.8152,
+            ppl=6.40,
+            receipt_sha256=receipt_sha256,
+            ttft_ms=118.0,
+            tpot_ms=22.22,
+            peak_mem_mib=18432.0,
+        )
+    )
+    bus.publish(
+        idem_key='seed-plan-patch-1',
+        issuer='UI_COCKPIT_RSI_TAB',
+        cmd_type=OutboxCommandType.PLAN_PATCH.value,
+        payload={'capsule_id': capsule_id},
+    )
+    with Store(spark_home) as store:
+        store.create_task({'task_id': 'spark-tactics', 'objective': 'Seed hardware tactic'})
+        store.append_observation(
+            'spark-tactics',
+            {
+                'obs_id': 'tactic:seed-1',
+                'kind': 'tactic_record',
+                'host_run': {'by': 'tactics_ledger', 'module': 'jiuwenswarm.factory.tactics_ledger'},
+                'values': {
+                    'tactic_id': 'diag-001',
+                    'polarity': 'DO',
+                    'capsule_id': capsule_id,
+                    'outcome': 'promoted',
+                    'lesson': 'SM121 coalesced quantized block read raised decode throughput to 45.0 tok/s.',
+                    'evidence_node_ids': [candidate_id],
+                },
+            },
+        )
 
 
 class _StubIntentService:
@@ -416,46 +454,21 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
             'body': {'report_sha256': report_sha, 'question': 'Why did TTFT spike on cold run?'},
         },
     ]
-    rsi_status_doc = {
-        'autonomy_level': 'A1',
-        'mode': 'Manual',
-        'orchestration': {
-            'started': True,
-            'mode': 'Manual',
-            'allowance': {'remaining_tokens': 42000},
-            'pending_approvals': [{'key': 'diag-001', 'kind': 'fix'}],
-        },
-        'report_handoffs': [
-            {
-                'receipt_sha256': 'e' * 64,
-                'report_sha256': report_sha,
-                'request_id': req_id,
-                'run_id': run_id,
-                'state': 'assessed',
-                'updated_at': now,
-            },
-        ],
-        'diagnoses': [
-            {
-                'diagnosis_key': 'diag-001',
-                'request_id': req_id,
-                'report_sha256': report_sha,
-                'status': 'awaiting_approval',
-                'updated_at': now,
-            },
-        ],
-        'studio_devices': [{'name': 'spark-gb10', 'online': True}],
-        'debug_path': str(tmp_path / 'secret-host-dir'),
-    }
-
-    lab_server, lab_headers = _start_mock_lab_server(lab_token, req_id, package_doc, lab_messages, lab_diags)
-    rsi_server, rsi_controls = _start_mock_rsi_server(
-        rsi_token,
-        rsi_status_doc,
-        {run_id: {'run_id': run_id, 'events': [{'kind': 'observed', 'note': f'path={tmp_path}'}]}},
+    spark_home = tmp_path / 'spark-rsi-home'
+    spark_bin_sha = 'e' * 64
+    spark_rec_sha = 'f' * 64
+    _seed_spark_rsi_home(
+        spark_home,
+        wave_id='wave_1',
+        candidate_id='cand_w1_s0',
+        capsule_id='backend.build_quantized_matmul_kernel',
+        binary_sha256=spark_bin_sha,
+        receipt_sha256=spark_rec_sha,
     )
 
-    with lab_server, rsi_server:
+    lab_server, lab_headers = _start_mock_lab_server(lab_token, req_id, package_doc, lab_messages, lab_diags)
+
+    with lab_server:
         intent_svc = _StubIntentService(
             [{'id': intent_id, 'contract_id': task_id, 'state': 'succeeded', 'finished': now - 120}],
         )
@@ -479,9 +492,6 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
             })],
         )
 
-        token_file = tmp_path / 'rsi.env'
-        token_file.write_text(f'RSI_OPERATOR_TOKEN={rsi_token}\n', encoding='utf-8')
-
         app = FastAPI()
         attach_cockpit_routes(
             app,
@@ -493,9 +503,8 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
                 token=lab_token,
                 custody_export_root=tmp_path / 'custody-exports',
             ),
-            rsi_adapter=RsiBridgeAdapter(
-                cockpit_url=rsi_server.url,
-                operator_token_file=token_file,
+            rsi_adapter=SparkRsiBridgeAdapter(
+                spark_rsi_home=spark_home,
             ),
         )
         client = TestClient(app)
@@ -508,18 +517,23 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
         assert snap['loops']['factory']['status'] == CapabilityStatus.LIVE.value
         assert snap['loops']['lab']['status'] == CapabilityStatus.LIVE.value
         assert snap['loops']['rsi']['status'] == CapabilityStatus.LIVE.value
+        assert snap['loops']['rsi']['source'] == 'spark_rsi_blackboard'
         assert snap['kpi']['factory']['tlc_pass_rate'] == 1.0
         assert snap['kpi']['lab']['reported_valid_count'] == 1
         assert snap['kpi']['lab']['diagnosis_requests'] == 1
-        assert snap['kpi']['rsi']['autonomy_level'] == 'A1'
-        assert snap['kpi']['rsi']['pending_approvals'] == 1
-        assert snap['kpi']['rsi']['codex_tokens_remaining'] == 42000
+        assert snap['kpi']['rsi']['status'] == CapabilityStatus.LIVE.value
+        assert snap['kpi']['rsi']['autonomy_level'] == 'M3'
+        assert snap['kpi']['rsi']['champion_node_id'] == 'cand_w1_s0'
+        assert snap['kpi']['rsi']['champion_tok_s'] == 45.0
+        assert snap['kpi']['rsi']['l3_pass_count'] == 1
+        assert snap['kpi']['rsi']['unacked_commands'] == 1
+        assert snap['gain_attribution']['total_delta_tok_s'] == pytest.approx(3.8)
         assert len(snap['connections']) == 7
         assert len(snap['slots']) == 6
         assert snap['kpi']['ie_per_hour']['window_1h']['delivered_count'] >= 1
         assert any(h.get('Authorization') == f'Bearer {lab_token}' for h in lab_headers)
 
-        # 2. Cross-loop lineage lookup by every anchor type
+        # 2. Cross-loop lineage lookup by every M2 anchor AND Spark RSI anchor
         for ref in (intent_id, plan_id, run_id, req_id, release_digest[:12], report_sha):
             lin_resp = client.get(f'/api/factory/cockpit/lineage/{ref}')
             assert lin_resp.status_code == 200, f'Lineage lookup failed for {ref}'
@@ -529,9 +543,12 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
             assert lin['plan_id'] == plan_id
             assert lin['scheduler_run_id'] == run_id
             assert len(lin['lab_requests']) == 1
-            assert len(lin['rsi_handoffs']) == 1
-            assert len(lin['diagnoses']) == 1
-            assert len(lin['timeline']) >= 5
+            assert len(lin['timeline']) >= 3
+
+        for spark_ref in (BASELINE_COMMIT, 'cand_w1_s0', 'backend.build_quantized_matmul_kernel', spark_bin_sha[:12], spark_rec_sha):
+            s_lin = client.get(f'/api/factory/cockpit/lineage/{spark_ref}')
+            assert s_lin.status_code == 200, f'Spark RSI lineage lookup failed for {spark_ref}'
+            assert s_lin.json()['schema'] == SCHEMA_LINEAGE
 
         # 3. Lab requests list & detail (including rendered markdown)
         lab_list_resp = client.get('/api/factory/cockpit/lab/requests')
@@ -566,91 +583,75 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
             assert f'{req_id}/receipt.json' in names
             assert f'{req_id}/report.md' in names
 
-        # 5. RSI status, run evidence, and orchestration proxy
-        rsi_st_resp = client.get('/api/factory/cockpit/rsi/status')
-        assert rsi_st_resp.status_code == 200
-        assert rsi_st_resp.json()['operator_configured'] is True
+        # 5. Spark RSI Blackboard & Outbox Broadcast routes (and retired legacy routes return 404)
+        bb_resp = client.get('/api/factory/cockpit/rsi/blackboard')
+        assert bb_resp.status_code == 200
+        assert bb_resp.json()['block2_lineage']['champion_node_id'] == 'cand_w1_s0'
 
-        ev_resp = client.get(f'/api/factory/cockpit/rsi/run-evidence/{run_id}')
-        assert ev_resp.status_code == 200
-        assert ev_resp.json()['status'] == CapabilityStatus.LIVE.value
-
-        orch_payload = {
-            'action': 'reply',
-            'expected': None,
-            'key': 'diag-001',
-            'kind': 'fix',
-            'approval': 'f' * 64,
-            'text': 'approve',
-        }
-        orch_resp = client.post(
-            '/api/factory/cockpit/rsi/orchestration',
-            json=orch_payload,
+        bc_resp = client.post(
+            '/api/factory/cockpit/rsi/broadcast',
+            json={
+                'idem_key': 'ui-stop-loss-001',
+                'cmd_type': 'STOP_LOSS_FALLBACK',
+                'payload': {'capsule_id': 'backend.build_cuda_decode_optimizer'},
+            },
             headers=origin_headers,
         )
-        assert orch_resp.status_code == 200, orch_resp.text
-        assert orch_resp.json()['ok'] is True
-        assert len(rsi_controls) == 1
-        assert rsi_controls[0]['origin'] == rsi_server.url
-        assert rsi_controls[0]['body']['action'] == 'reply'
+        assert bc_resp.status_code == 200, bc_resp.text
+        assert bc_resp.json()['ok'] is True
+        assert bc_resp.json()['command']['cmd_type'] == 'STOP_LOSS_FALLBACK'
+
+        assert client.get('/api/factory/cockpit/rsi/status').status_code == 404
+        assert client.get(f'/api/factory/cockpit/rsi/run-evidence/{run_id}').status_code == 404
+        assert client.post('/api/factory/cockpit/rsi/orchestration', json={}, headers=origin_headers).status_code == 404
 
         # 6. Strict zero-leak check across all responses (tokens & host paths must NEVER appear)
-        for resp in (snap_resp, lab_list_resp, lab_detail_resp, export_resp, rsi_st_resp, ev_resp, orch_resp):
+        for resp in (snap_resp, lab_list_resp, lab_detail_resp, export_resp, bb_resp, bc_resp):
             body_text = resp.text
             assert lab_token not in body_text
             assert rsi_token not in body_text
             assert str(tmp_path) not in body_text
 
 
-def test_laptop_rsi_reads_published_status_only(monkeypatch):
-    base = 'https://factory.example/lab'
-    route = '/api/factory/cockpit/rsi/status'
-    upstream = {
-        'status': 'live', 'source': 'rsi_cockpit_http', 'degraded_reason': None, 'operator_configured': True,
-        'summary': {'diagnosis_count': 1, 'handoff_count': 0, 'pending_approvals': 0},
-        'diagnoses': [{'diagnosis_key': 'diag-1', 'summary': 'Decode stalled'}], 'report_handoffs': [],
-        'raw_status': {'plannerAdmissions': [{'summary': 'Reuse a tested plan'}]},
-    }
-    forwarded = []
-
-    def read(url, method, path, *, headers, timeout, max_bytes):
-        assert (url, method, path) == (base, 'GET', route)
-        assert headers == {'X-Factory-RSI-Read': '1'}
-        forwarded.append(headers)
-        return 200, upstream
-
-    monkeypatch.setenv('RSI_COCKPIT_READ_URL', base)
-    monkeypatch.setattr('jiuwenswarm.factory.cockpit_adapters._http_json', read)
+def test_spark_rsi_broadcast_validation_idempotency_and_hard_stop_immediate_ack(tmp_path):
+    spark_home = tmp_path / 'spark-broadcast-home'
+    _seed_spark_rsi_home(spark_home)
     app = FastAPI()
-    attach_cockpit_routes(app, rsi_adapter=RsiBridgeAdapter(cockpit_url='', operator_token='private-token'))
+    attach_cockpit_routes(app, rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=spark_home))
     client = TestClient(app)
-    for state, source in [('live', 'rsi_cockpit_http'), ('degraded_file_fallback', 'rsi_operations_dir'),
-                          ('degraded_offline', 'none')]:
-        upstream.update(status=state, source=source)
-        assert client.get(route).json() == {**upstream, 'operator_configured': False}
+    ok_origin = {'Origin': 'http://testserver'}
 
-    assert client.get(route, headers=forwarded[-1]).status_code == 508
-    assert client.get('/api/factory/cockpit/rsi/run-evidence/run-1').status_code == 403
-    assert client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'},
-                       headers={'Origin': 'http://testserver'}).status_code == 403
-    assert len(forwarded) == 3
+    # Duplicate idem_key is strictly idempotent (same cmd_seq)
+    p1 = client.post(
+        '/api/factory/cockpit/rsi/broadcast',
+        json={'idem_key': 'idem-pp-1', 'cmd_type': 'PLAN_PATCH', 'payload': {'capsule_id': 'backend.build_quantized_matmul_kernel'}},
+        headers=ok_origin,
+    )
+    p2 = client.post(
+        '/api/factory/cockpit/rsi/broadcast',
+        json={'idem_key': 'idem-pp-1', 'cmd_type': 'PLAN_PATCH', 'payload': {'capsule_id': 'backend.build_quantized_matmul_kernel'}},
+        headers=ok_origin,
+    )
+    assert p1.status_code == 200 and p2.status_code == 200
+    assert p1.json()['command']['cmd_seq'] == p2.json()['command']['cmd_seq']
 
-    upstream.update(status='live', source='rsi_cockpit_http', diagnoses=['invalid row'])
-    result = client.get(route).json()
-    assert result['status'] == 'degraded_offline' and result['diagnoses'] == []
-    assert 'invalid RSI status' in result['degraded_reason']
+    # Unauthorized command type from UI_COCKPIT_RSI_TAB is rejected with 400
+    bad_cmd = client.post(
+        '/api/factory/cockpit/rsi/broadcast',
+        json={'idem_key': 'idem-bad-1', 'cmd_type': 'PHASE_SWITCH', 'payload': {'to': 'PHASE_B'}},
+        headers=ok_origin,
+    )
+    assert bad_cmd.status_code == 400
 
-    def disconnected(*args, **kwargs):
-        raise TimeoutError
-
-    monkeypatch.setattr('jiuwenswarm.factory.cockpit_adapters._http_json', disconnected)
-    result = client.get(route).json()
-    assert result['status'] == 'degraded_offline' and not result['operator_configured']
-    assert 'RSI_COCKPIT_READ_URL' in result['degraded_reason']
-
-    monkeypatch.setenv('RSI_COCKPIT_READ_URL', '/')
-    result = RsiBridgeAdapter(cockpit_url='').get_status()
-    assert 'RSI_COCKPIT_READ_URL' in result['degraded_reason']
+    # HARD_STOP immediately polls controller Outbox and returns an immediate_ack
+    hs = client.post(
+        '/api/factory/cockpit/rsi/broadcast',
+        json={'idem_key': 'idem-hs-1', 'cmd_type': 'HARD_STOP', 'payload': {'reason': 'operator halt'}},
+        headers=ok_origin,
+    )
+    assert hs.status_code == 200
+    assert hs.json()['immediate_ack'] is not None
+    assert hs.json()['immediate_ack']['status'] == 'APPLIED'
 
 
 def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
@@ -660,14 +661,14 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
         'FACTORY_LAB_MAILBOX',
         'FACTORY_LAB_TOKEN',
         'FACTORY_LAB_TOKEN_FILE',
-        'RSI_COCKPIT_URL',
-        'RSI_OPERATOR_TOKEN',
-        'RSI_OPERATOR_TOKEN_FILE',
-        'RSI_OPERATIONS_DIR',
+        'SPARK_RSI_HOME',
+        'FACTORY_HOME',
     ):
         monkeypatch.delenv(var, raising=False)
 
-    # 1. Complete offline (Mac local dev with no Lab or RSI)
+    # 1. Complete offline (Mac local dev with no Lab and empty Spark RSI home)
+    empty_rsi_home = tmp_path / 'empty-rsi'
+    empty_rsi_home.mkdir()
     app_off = FastAPI()
     attach_cockpit_routes(
         app_off,
@@ -675,7 +676,7 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
         planner_service=_StubPlannerService([]),
         scheduler_service=_StubSchedulerService([], homes=[]),
         lab_adapter=LabBridgeAdapter(manager_url='http://127.0.0.1:1', timeout=0.3),
-        rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', timeout=0.3),
+        rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=empty_rsi_home),
     )
     client_off = TestClient(app_off)
     snap_off = client_off.get('/api/factory/cockpit/snapshot')
@@ -684,10 +685,9 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
     assert body_off['loops']['factory']['status'] == CapabilityStatus.LIVE.value
     assert body_off['loops']['lab']['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
     assert body_off['loops']['rsi']['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
-    assert client_off.get('/api/factory/cockpit/rsi/status').json()['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
     assert client_off.get('/api/factory/cockpit/lab/requests').json()['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
 
-    # 2. Partial file fallback: offline HTTP -> local Mailbox dir + local RSI_OPERATIONS_DIR/view/*.json
+    # 2. Partial fallback: offline Lab HTTP -> local Mailbox dir + Spark RSI HW_GATE_BLOCKED
     mb_dir = tmp_path / 'local-mailbox'
     mb = lab_mailbox.Mailbox(mb_dir)
     req_id = 'labreq-' + '2' * 24
@@ -699,16 +699,19 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
     })
     mb.post(req_id, 'factory', 'request', {'note': 'queued locally'})
 
-    rsi_ops = tmp_path / 'rsi-ops'
-    (rsi_ops / 'view').mkdir(parents=True)
-    (rsi_ops / 'sessions').mkdir(parents=True)
-    (rsi_ops / 'view' / 'status.json').write_text(
-        json.dumps({'autonomy_level': 'A1', 'mode': 'Manual', 'orchestration': {'started': True}}),
-        encoding='utf-8',
+    blocked_rsi_home = tmp_path / 'blocked-rsi-home'
+    blocked_bus = OutboxBus(blocked_rsi_home)
+    sw_cmd = blocked_bus.publish(
+        idem_key='hw-gate-check-1',
+        issuer='PY_CONTROLLER',
+        cmd_type=OutboxCommandType.PHASE_SWITCH.value,
+        payload={'to': 'PHASE_B', 'mem_available_gib': 82.0, 'active_gpu_procs': 1},
     )
-    (rsi_ops / 'sessions' / 'run-local.jsonl').write_text(
-        json.dumps({'event': 'diagnosis', 'finding': 'cached fallback'}) + '\n',
-        encoding='utf-8',
+    blocked_bus.ack(
+        sw_cmd.cmd_seq,
+        consumer='PY_CONTROLLER',
+        status=OutboxAckStatus.REJECTED.value,
+        detail='HW_GATE_BLOCKED: mem_available_gib 82.0 < 105.0',
     )
 
     app_fb = FastAPI()
@@ -718,7 +721,7 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
         planner_service=_StubPlannerService([]),
         scheduler_service=_StubSchedulerService([], homes=[]),
         lab_adapter=LabBridgeAdapter(manager_url='http://127.0.0.1:1', mailbox_dir=mb_dir, timeout=0.3),
-        rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', operations_dir=rsi_ops, timeout=0.3),
+        rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=blocked_rsi_home),
     )
     client_fb = TestClient(app_fb)
     snap_fb = client_fb.get('/api/factory/cockpit/snapshot').json()
@@ -726,12 +729,8 @@ def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
     assert snap_fb['loops']['lab']['source'] == 'local_mailbox'
     assert snap_fb['loops']['lab']['summary']['queue_depth'] == 1
     assert snap_fb['loops']['rsi']['status'] == CapabilityStatus.DEGRADED_FILE_FALLBACK.value
-    assert snap_fb['loops']['rsi']['source'] == 'rsi_operations_dir'
-
-    ev_fb = client_fb.get('/api/factory/cockpit/rsi/run-evidence/run-local')
-    assert ev_fb.status_code == 200
-    assert ev_fb.json()['status'] == CapabilityStatus.DEGRADED_FILE_FALLBACK.value
-    assert ev_fb.json()['evidence']['entries'][0]['finding'] == 'cached fallback'
+    assert snap_fb['loops']['rsi']['source'] == 'spark_rsi_blackboard'
+    assert 'HW_GATE_BLOCKED' in (snap_fb['loops']['rsi']['degraded_reason'] or '')
 
 
 def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
@@ -761,90 +760,85 @@ def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
 
     # Slots contract & dynamic promotion + security gates
     registry = SlotRegistry()
-    rsi_token = 'c' * 64
-    rsi_server, _ = _start_mock_rsi_server(
-        rsi_token,
-        {'autonomy_level': 'A1'},
-        {},
-        conflict_error='Mode changed. Refresh and retry.',
+    spark_home = tmp_path / 'slots-spark-home'
+    _seed_spark_rsi_home(spark_home)
+
+    app = FastAPI()
+    attach_cockpit_routes(
+        app,
+        slot_registry=registry,
+        lab_adapter=LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'missing'),
+        rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=spark_home),
     )
+    client = TestClient(app)
 
-    with rsi_server:
-        app = FastAPI()
-        attach_cockpit_routes(
-            app,
-            slot_registry=registry,
-            lab_adapter=LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'missing'),
-            rsi_adapter=RsiBridgeAdapter(cockpit_url=rsi_server.url, operator_token=rsi_token),
-        )
-        client = TestClient(app)
+    slots_resp = client.get('/api/factory/cockpit/slots')
+    assert slots_resp.status_code == 200
+    slots_body = slots_resp.json()
+    assert slots_body['schema'] == SCHEMA_SLOTS
+    assert slots_body['count'] == 6
+    expected_ids = {
+        'factory.multi_delivery_feed',
+        'lab.autonomous_daemon',
+        'lab.general_benchmark_validator',
+        'rsi.plan_patch',
+        'rsi.stop_loss_fallback',
+        'rsi.hard_stop',
+    }
+    assert {s['id'] for s in slots_body['slots']} == expected_ids
 
-        slots_resp = client.get('/api/factory/cockpit/slots')
-        assert slots_resp.status_code == 200
-        slots_body = slots_resp.json()
-        assert slots_body['schema'] == SCHEMA_SLOTS
-        assert slots_body['count'] == 6
-        expected_ids = {
-            'factory.multi_delivery_feed',
-            'lab.autonomous_daemon',
-            'lab.general_benchmark_validator',
-            'rsi.approved_fix_to_iteration',
-            'rsi.a2_a4_factory_writeback',
-            'rsi.diagnosis_reply_to_lab',
-        }
-        assert {s['id'] for s in slots_body['slots']} == expected_ids
+    ok_origin = {'Origin': 'http://127.0.0.1:5175'}
+    # Live invocation of Spark RSI Outbox slot works out of the box
+    live_pp = client.post(
+        '/api/factory/cockpit/slots/rsi.plan_patch/invoke',
+        json={'capsule_id': 'backend.build_quantized_matmul_kernel'},
+        headers=ok_origin,
+    )
+    assert live_pp.status_code == 200
+    assert live_pp.json()['implemented'] is True
+    assert live_pp.json()['result']['command']['cmd_type'] == 'PLAN_PATCH'
 
-        # Planned slot invocation returns standardized 501
-        ok_origin = {'Origin': 'http://127.0.0.1:5175'}
-        res_501 = client.post(
-            '/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke',
-            json={'action': 'create_child'},
-            headers=ok_origin,
-        )
-        assert res_501.status_code == 501
-        body_501 = res_501.json()
-        assert body_501['schema'] == SCHEMA_SLOT_RESULT
-        assert body_501['implemented'] is False
-        assert body_501['status'] == CapabilityStatus.PLANNED_SLOT.value
-        assert body_501['contract_schema'] == 'software-factory-rsi/factory-writeback/1'
-        assert len(body_501['prerequisites']) >= 1
+    # Demoting a slot to PLANNED_SLOT returns standardized 501 contract descriptor
+    registry.register_handler('rsi.plan_patch', None, status=CapabilityStatus.PLANNED_SLOT.value)
+    res_501 = client.post(
+        '/api/factory/cockpit/slots/rsi.plan_patch/invoke',
+        json={'action': 'create_child'},
+        headers=ok_origin,
+    )
+    assert res_501.status_code == 501
+    body_501 = res_501.json()
+    assert body_501['schema'] == SCHEMA_SLOT_RESULT
+    assert body_501['implemented'] is False
+    assert body_501['status'] == CapabilityStatus.PLANNED_SLOT.value
+    assert body_501['contract_schema'] == 'factory.spark-rsi-outbox/1'
+    assert len(body_501['prerequisites']) >= 1
 
-        # Unknown slot returns 404
-        assert client.post('/api/factory/cockpit/slots/unknown.slot/invoke', json={}, headers=ok_origin).status_code == 404
+    # Unknown slot returns 404
+    assert client.post('/api/factory/cockpit/slots/unknown.slot/invoke', json={}, headers=ok_origin).status_code == 404
 
-        # Promoting a slot dynamically makes it immediately invocable
-        registry.register_handler(
-            'factory.multi_delivery_feed',
-            lambda payload, _ctx: {'accepted_candidates': payload.get('candidates', [])},
-        )
-        res_200 = client.post(
-            '/api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
-            json={'candidates': ['C1', 'C2']},
-            headers=ok_origin,
-        )
-        assert res_200.status_code == 200
-        assert res_200.json()['implemented'] is True
-        assert res_200.json()['result']['accepted_candidates'] == ['C1', 'C2']
+    # Promoting a slot dynamically makes it immediately invocable
+    registry.register_handler(
+        'factory.multi_delivery_feed',
+        lambda payload, _ctx: {'accepted_candidates': payload.get('candidates', [])},
+    )
+    res_200 = client.post(
+        '/api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
+        json={'candidates': ['C1', 'C2']},
+        headers=ok_origin,
+    )
+    assert res_200.status_code == 200
+    assert res_200.json()['implemented'] is True
+    assert res_200.json()['result']['accepted_candidates'] == ['C1', 'C2']
 
-        # Upstream 409 conflict on RSI orchestration passes through without leaking token
-        conflict_resp = client.post(
-            '/api/factory/cockpit/rsi/orchestration',
-            json={'action': 'mode', 'expected': None, 'mode': 'Manual', 'modeVersion': 'v1'},
-            headers=ok_origin,
-        )
-        assert conflict_resp.status_code == 409
-        assert rsi_token not in conflict_resp.text
+    # Bad Origin rejected with 403 on all POST routes
+    bad_origin = {'Origin': 'https://evil.example'}
+    assert client.post('/api/factory/cockpit/slots/rsi.stop_loss_fallback/invoke', json={}, headers=bad_origin).status_code == 403
+    assert client.post('/api/factory/cockpit/rsi/broadcast', json={'idem_key': 'x', 'cmd_type': 'HARD_STOP'}, headers=bad_origin).status_code == 403
+    assert client.post('/api/factory/cockpit/lab/requests/labreq-1111111111111111/export-custody', headers=bad_origin).status_code == 403
 
-        # Bad Origin rejected with 403 on all POST routes
-        bad_origin = {'Origin': 'https://evil.example'}
-        assert client.post('/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke', json={}, headers=bad_origin).status_code == 403
-        assert client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'}, headers=bad_origin).status_code == 403
-        assert client.post('/api/factory/cockpit/lab/requests/labreq-1111111111111111/export-custody', headers=bad_origin).status_code == 403
-
-        # Invalid / path traversal IDs rejected
-        assert client.get('/api/factory/cockpit/lineage/..%2Fetc%2Fpasswd').status_code in {400, 404}
-        assert client.get('/api/factory/cockpit/lab/custody/..%2Fsecret/download').status_code in {400, 404}
-        assert client.get('/api/factory/cockpit/rsi/run-evidence/..%2Fsecret').status_code in {400, 404}
+    # Invalid / path traversal IDs rejected
+    assert client.get('/api/factory/cockpit/lineage/..%2Fetc%2Fpasswd').status_code in {400, 404}
+    assert client.get('/api/factory/cockpit/lab/custody/..%2Fsecret/download').status_code in {400, 404}
 
 
 def test_web_channel_app_mounts_cockpit_routes(monkeypatch):
@@ -866,13 +860,15 @@ def test_web_channel_app_mounts_cockpit_routes(monkeypatch):
         '/api/factory/cockpit/lab/requests/{req_id}',
         '/api/factory/cockpit/lab/requests/{req_id}/export-custody',
         '/api/factory/cockpit/lab/custody/{export_id}/download',
-        '/api/factory/cockpit/rsi/status',
-        '/api/factory/cockpit/rsi/run-evidence/{run_id}',
-        '/api/factory/cockpit/rsi/orchestration',
+        '/api/factory/cockpit/rsi/blackboard',
+        '/api/factory/cockpit/rsi/broadcast',
         '/api/factory/cockpit/slots',
         '/api/factory/cockpit/slots/{slot_id}/invoke',
     }
     assert expected <= paths
+    assert '/api/factory/cockpit/rsi/status' not in paths
+    assert '/api/factory/cockpit/rsi/orchestration' not in paths
+    assert '/api/factory/cockpit/rsi/run-evidence/{run_id}' not in paths
     assert isinstance(app.state.factory_cockpit_service, FactoryCockpitService)
 
 
@@ -1147,151 +1143,80 @@ def test_lab_bridge_role_split_fields_and_diagnosis_inbox(tmp_path: Path):
     assert bad_summary['invalid_count'] == 1
 
 
-def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp_path: Path):
-    """Day 4: verify RsiBridgeAdapter parses real :19207/status.json payloads, proxies approvals, and enforces token rules."""
-    rsi_token = 'b' * 64
-    approval_hash = 'c' * 64
-    received_controls: list[dict] = []
+def test_spark_rsi_bridge_status_transitions_idle_active_and_live_benchmark_projection(tmp_path: Path):
+    """Day 4: verify SparkRsiBridgeAdapter transitions (offline -> idle live -> active PHASE_B live)
+    and projects natural-unit Spark RSI series points into live_benchmark.series.
+    """
+    import sqlite3
 
-    class _RealRsiHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):  # noqa: A002
-            return
+    spark_home = tmp_path / 'spark-day4-home'
+    spark_home.mkdir()
+    adapter = SparkRsiBridgeAdapter(spark_rsi_home=spark_home)
+    assert adapter.get_status()['status'] == CapabilityStatus.DEGRADED_OFFLINE.value
 
-        def do_GET(self):  # noqa: N802
-            if self.path == '/status.json':
-                is_op = self.headers.get('X-RSI-Operator') == rsi_token
-                body = {
-                    'operator': is_op,
-                    'labDiagnosis': {'requested': 2, 'completed': 1},
-                    'observe': {
-                        'decision': 'Recommend diagnosis',
-                        'eligible': 1,
-                        'requested': 1,
-                        'diagnosis': 'The Lab Manager requested diagnosis. The orchestrator is waiting for Manual approval.',
-                    },
-                    'orchestration': {
-                        'state': 'Waiting for operator approval.',
-                        'mode': 'Manual',
-                        'started': True,
-                        'modeVersion': 'mv-42',
-                        'pending': {
-                            'kind': 'diagnosis',
-                            'key': 'diag-day4-001',
-                            'approval': approval_hash,
-                            'runId': 'run-day4-001',
-                            'message': 'Cold-start P99 spike linked to warm-up prefix eviction.',
-                            'evidence': ['7' * 64],
-                        },
-                        'logs': [{'at': '2026-12-09T10:15:00Z', 'message': 'Lab Manager requested a read-only diagnosis.'}],
-                    },
-                    'usage': {
-                        'level': 'A1',
-                        'ready': True,
-                        'allowance': {'id': 'al-1', 'active': True, 'tokens': 50000, 'used': 8200, 'expires': '2026-12-16T00:00:00Z'},
-                        'tokens': 8200,
-                        'modelCalls': 11,
-                        'workers': [{'role': 'Observer', 'count': 1}, {'role': 'Orchestrator', 'count': 1}],
-                    },
-                    'sources': {'observers': 2, 'polling': 2, 'studios': 1, 'monitoredRuns': 5, 'failedRuns': 1},
-                    'map': {'files': 48, 'findings': 12, 'gaps': 0, 'operations': 3, 'verified': 3},
-                    'reportHandoff': {'total': 2, 'counts': {'assessed': 1, 'observed': 1}},
-                    'operatorReportHandoff': {
-                        'items': [
-                            {
-                                'status': 'assessed',
-                                'runId': 'run-day4-001',
-                                'requestId': 'labreq-day4-1',
-                                'receiptSha256': '9' * 64,
-                                'reportSha256': '7' * 64,
-                            }
-                        ]
-                    },
-                }
-                raw = json.dumps(body).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-            self.send_response(404)
-            self.end_headers()
+    # Marker file transitions home to IDLE live
+    (spark_home / 'spark_rsi.enabled').write_text('1\n', encoding='utf-8')
+    st_idle = adapter.get_status()
+    assert st_idle['status'] == CapabilityStatus.LIVE.value
+    assert st_idle['summary']['started'] is False
+    assert st_idle['summary']['mode'] == 'IDLE'
 
-        def do_POST(self):  # noqa: N802
-            if self.path == '/operator/orchestration':
-                if self.headers.get('X-RSI-Operator') != rsi_token:
-                    self.send_response(403)
-                    self.end_headers()
-                    return
-                length = int(self.headers.get('Content-Length') or 0)
-                payload = json.loads(self.rfile.read(length).decode('utf-8'))
-                received_controls.append(payload)
-                raw = json.dumps({'ok': True, 'echo': payload['action']}).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
-            self.send_response(404)
-            self.end_headers()
-
-    with _MockServer(_RealRsiHandler) as srv:
-        adapter = RsiBridgeAdapter(cockpit_url=srv.url, operator_token=rsi_token)
-        status = adapter.get_status()
-        assert status['status'] == CapabilityStatus.LIVE.value
-        assert status['operator_configured'] is True
-        s = status['summary']
-        assert s['autonomy_level'] == 'A1'
-        assert s['mode'] == 'Manual'
-        assert s['mode_version'] == 'mv-42'
-        assert s['started'] is True
-        assert s['pending_approvals'] == 1
-        assert s['codex_tokens_total'] == 50000
-        assert s['codex_tokens_used'] == 8200
-        assert s['codex_tokens_remaining'] == 41800
-        assert s['model_calls'] == 11
-        assert s['active_workers'] == 2
-        assert s['handoff_count'] == 1
-        assert s['diagnosis_count'] == 2
-        assert s['polling_observers'] == 2
-        assert s['map_files'] == 48
-        assert len(status['report_handoffs']) == 1
-        assert rsi_token not in json.dumps(status)
-
-        # Proxy approve reply via FastAPI route with valid Origin
-        app = FastAPI()
-        attach_cockpit_routes(app, rsi_adapter=adapter)
-        client = TestClient(app)
-        ok_origin = {'Origin': 'http://testserver'}
-        resp = client.post(
-            '/api/factory/cockpit/rsi/orchestration',
-            json={
-                'action': 'reply',
-                'expected': 'mv-42',
-                'key': 'diag-day4-001',
-                'kind': 'diagnosis',
-                'approval': approval_hash,
-                'text': 'approve',
-            },
-            headers=ok_origin,
+    # Seeding L3 nodes + active spark-rsi-dispatch.sqlite lease transitions to started=True, mode='PHASE_B'
+    _seed_spark_rsi_home(spark_home)
+    dispatch_db = spark_home / 'spark-rsi-dispatch.sqlite'
+    with sqlite3.connect(dispatch_db) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                campaign_id TEXT NOT NULL,
+                wave_id TEXT NOT NULL,
+                target_profile TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                required_gpus INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                assigned_target TEXT,
+                assigned_gpus TEXT NOT NULL,
+                receipt TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                leased_at TEXT,
+                started_at TEXT,
+                finished_at TEXT
+            );
+            CREATE TABLE gpu_leases (
+                target_id TEXT NOT NULL,
+                gpu_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                PRIMARY KEY(target_id, gpu_id)
+            );
+            """
         )
-        assert resp.status_code == 200
-        assert resp.json()['ok'] is True
-        assert received_controls[-1]['action'] == 'reply'
-        assert received_controls[-1]['text'] == 'approve'
-        assert rsi_token not in resp.text
-
-        # Missing operator token returns 403 without reaching upstream
-        no_tok_app = FastAPI()
-        attach_cockpit_routes(no_tok_app, rsi_adapter=RsiBridgeAdapter(cockpit_url=srv.url, operator_token=''))
-        no_tok_client = TestClient(no_tok_app)
-        resp_403 = no_tok_client.post(
-            '/api/factory/cockpit/rsi/orchestration',
-            json={'action': 'start', 'expected': None, 'mode': 'Manual', 'modeVersion': 'mv-1', 'tokens': 50000, 'days': 7},
-            headers=ok_origin,
+        conn.execute(
+            "INSERT INTO jobs VALUES ('rsi-phase-b-w1','camp_1','wave_1','spark-gb10','qwen3',0,?,1,'running','spark-gb10','[\"0\"]',NULL,NULL,'now','now','now','now',NULL)",
+            (json.dumps({'pgid': 42420, 'phase': 'PHASE_B', 'mem_available_gib': 112.0, 'active_gpu_procs': 0, 'clear_out_passed': True}),),
         )
-        assert resp_403.status_code == 403
+        conn.execute("INSERT INTO gpu_leases VALUES ('spark-gb10', '0', 'rsi-phase-b-w1')")
+
+    st_active = adapter.get_status()
+    assert st_active['status'] == CapabilityStatus.LIVE.value
+    assert st_active['summary']['started'] is True
+    assert st_active['summary']['mode'] == 'PHASE_B'
+    assert st_active['summary']['phase'] == 'PHASE_B'
+
+    app = FastAPI()
+    attach_cockpit_routes(app, rsi_adapter=adapter, lab_adapter=LabBridgeAdapter(manager_url=''))
+    client = TestClient(app)
+    snap = client.get('/api/factory/cockpit/snapshot').json()
+    series = snap['live_benchmark']['series']
+    assert len(series) >= 2
+    champ_pt = next(pt for pt in series if pt.get('node_id') == 'cand_w1_s0')
+    assert champ_pt['decode_tok_s'] == 45.0
+    assert champ_pt['baseline_tok_s'] == 41.2
+    assert champ_pt['l3_verdict'] == 'L3_PASS'
 
 
 def test_day5_nspark_lab_gateway_19220_simulated_null_honesty_and_backend_seams(tmp_path: Path):
@@ -1466,7 +1391,7 @@ def test_day5_nspark_lab_gateway_19220_simulated_null_honesty_and_backend_seams(
             planner_service=_StubPlannerService([]),
             scheduler_service=_StubSchedulerService([], homes=[]),
             lab_adapter=LabBridgeAdapter(manager_url=gw.url, token=lab_token),
-            rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', timeout=0.2),
+            rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=tmp_path / 'empty-rsi-gw'),
         )
         client = TestClient(app)
         snap_resp = client.get('/api/factory/cockpit/snapshot')
@@ -1521,8 +1446,9 @@ def test_day5_nspark_lab_gateway_19220_simulated_null_honesty_and_backend_seams(
         assert seams['lab.gateway_targets_and_index']['status'] == 'live'
         assert seams['lab.gateway_targets_and_index']['wired'] is True
         assert seams['lab.sla_p99_and_parity_metrics']['wired'] is False  # p99 unmeasured -> honestly marked pending!
-        assert seams['rsi.approved_fix_to_iteration']['status'] == 'cli_only'
-        assert seams['rsi.a2_a4_factory_writeback']['status'] == 'planned_slot'
+        assert seams['rsi.plan_patch']['status'] == 'live'
+        assert seams['rsi.stop_loss_fallback']['status'] == 'live'
+        assert seams['rsi.hard_stop']['status'] == 'live'
 
         # Zero token or host filesystem path leak
         assert lab_token not in snap_resp.text
@@ -1665,7 +1591,7 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
                 rsi_token=rsi_token,
                 custody_export_root=tmp_path / 'custody',
             ),
-            rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path / 'missing-rsi'),
+            rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=tmp_path / 'spark-seams-home'),
             slot_registry=default_slot_registry(),
         )
         service.factory_adapter = _MultiDeliveryFactoryStub()
@@ -1673,20 +1599,20 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         client = TestClient(app)
         ok_origin = {'Origin': 'http://testserver'}
 
-        # Confirm default slot registry statuses: Slots 1/2/3/6 LIVE; Slots 4/5 untouched
+        # Confirm default slot registry statuses: all 6 slots (Factory, Lab, Spark RSI Outbox) are LIVE
         slots_resp = client.get('/api/factory/cockpit/slots').json()
         by_id = {s['id']: s for s in slots_resp['slots']}
         assert by_id['factory.multi_delivery_feed']['status'] == 'live'
         assert by_id['factory.multi_delivery_feed']['invocable'] is True
         assert by_id['lab.autonomous_daemon']['status'] == 'live'
         assert by_id['lab.general_benchmark_validator']['status'] == 'live'
-        assert by_id['rsi.diagnosis_reply_to_lab']['status'] == 'live'
-        assert by_id['rsi.approved_fix_to_iteration']['status'] == 'cli_only'
-        assert by_id['rsi.a2_a4_factory_writeback']['status'] == 'planned_slot'
+        assert by_id['rsi.plan_patch']['status'] == 'live'
+        assert by_id['rsi.stop_loss_fallback']['status'] == 'live'
+        assert by_id['rsi.hard_stop']['status'] == 'live'
 
-        # Slots 4 & 5 still return 501 (packages/software-factory-rsi/ untouched)
-        assert client.post('/api/factory/cockpit/slots/rsi.approved_fix_to_iteration/invoke', json={}, headers=ok_origin).status_code == 501
-        assert client.post('/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke', json={}, headers=ok_origin).status_code == 501
+        # Capability probe on Spark RSI Outbox slots with empty payload returns 200 capability descriptor
+        assert client.post('/api/factory/cockpit/slots/rsi.plan_patch/invoke', json={}, headers=ok_origin).status_code == 200
+        assert client.post('/api/factory/cockpit/slots/rsi.stop_loss_fallback/invoke', json={}, headers=ok_origin).status_code == 200
 
         # Slot 1: live multi-delivery feed + IE/h
         s1 = client.post(
@@ -1749,48 +1675,44 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         assert fail_checks['bit_exact_parity']['status'] == 'fail'
         assert fail_checks['p99_max_ms']['status'] == 'unmeasured'
 
-        # Slot 6: live scoped RSI diagnosis_advisory -> Lab thread reply
+        # Scoped LabBridgeAdapter diagnosis_advisory -> Lab thread reply (preserves report digest check)
+        from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import BridgeHttpError
+        import pytest
+
         before_thread = mb_factory.thread(req_id)
         assert before_thread['state'] == 'reported'
-        s6_bad_sha = client.post(
-            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
-            json={
-                'request_id': req_id,
-                'diagnosis_key': 'diag-173',
-                'report_sha256': '0' * 64,
-                'advisory': 'Forged digest must be rejected',
-            },
-            headers=ok_origin,
-        )
-        assert s6_bad_sha.status_code == 409
+        with pytest.raises(BridgeHttpError) as bad_sha_exc:
+            service.lab_adapter.post_diagnosis_advisory(
+                req_id,
+                diagnosis_key='diag-173',
+                report_sha256='0' * 64,
+                advisory='Forged digest must be rejected',
+            )
+        assert bad_sha_exc.value.status_code == 409
 
-        advisory_payload = {
-            'request_id': req_id,
-            'diagnosis_key': 'diag-173',
-            'report_sha256': report_env_sha,
-            'advisory': 'Pin KV page prefetch window to 64 to keep cold-start P99 under 16ms.',
-            'proposed_fix': 'Tune kv_prefetch_pages=64 in runtime_config.json',
-            'confidence': 0.92,
-        }
-        s6_ok = client.post(
-            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
-            json=advisory_payload,
-            headers=ok_origin,
+        posted_res = service.lab_adapter.post_diagnosis_advisory(
+            req_id,
+            diagnosis_key='diag-173',
+            report_sha256=report_env_sha,
+            advisory='Pin KV page prefetch window to 64 to keep cold-start P99 under 16ms.',
+            proposed_fix='Tune kv_prefetch_pages=64 in runtime_config.json',
+            confidence=0.92,
         )
-        assert s6_ok.status_code == 200
-        posted_msg = s6_ok.json()['result']['message']
+        posted_msg = posted_res['message']
         assert posted_msg['id'] == 'rsi-000001'
         assert posted_msg['sender'] == 'rsi'
         assert posted_msg['type'] == 'diagnosis_advisory'
 
         # Idempotent re-post returns the same message ID
-        s6_dup = client.post(
-            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
-            json=advisory_payload,
-            headers=ok_origin,
+        dup_res = service.lab_adapter.post_diagnosis_advisory(
+            req_id,
+            diagnosis_key='diag-173',
+            report_sha256=report_env_sha,
+            advisory='Pin KV page prefetch window to 64 to keep cold-start P99 under 16ms.',
+            proposed_fix='Tune kv_prefetch_pages=64 in runtime_config.json',
+            confidence=0.92,
         )
-        assert s6_dup.status_code == 200
-        assert s6_dup.json()['result']['message']['id'] == 'rsi-000001'
+        assert dup_res['message']['id'] == 'rsi-000001'
 
         # Lab thread state & verdict are NEVER mutated by RSI advisory
         after_thread = mb_factory.thread(req_id)
@@ -1798,14 +1720,21 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         assert lab_mailbox.diagnosis_report(after_thread)['body']['verdict'] == 'pass'
         assert len(lab_mailbox.diagnosis_advisories(after_thread)) == 1
 
-        # Snapshot surfaces all 5 Roofline dimensions, solid Slot 6 pipe, advisory_count, and ZERO token leakage
+        # Invoke Spark RSI Outbox PLAN_PATCH slot and verify snapshot connections + 5 dimensions
+        s4_ok = client.post(
+            '/api/factory/cockpit/slots/rsi.plan_patch/invoke',
+            json={'idem_key': 'seams-pp-173', 'capsule_id': 'backend.build_quantized_matmul_kernel'},
+            headers=ok_origin,
+        )
+        assert s4_ok.status_code == 200
+
         snap_resp = client.get('/api/factory/cockpit/snapshot')
         assert snap_resp.status_code == 200
         snap = snap_resp.json()
         conn_map = {c['id']: c for c in snap['connections']}
-        assert conn_map['rsi_diagnosis_reply_to_lab']['kind'] == 'solid'
-        assert conn_map['rsi_diagnosis_reply_to_lab']['status'] == 'live'
-        assert conn_map['rsi_diagnosis_reply_to_lab']['count'] == 1
+        assert conn_map['rsi_plan_patch_to_factory']['kind'] == 'solid'
+        assert conn_map['rsi_plan_patch_to_factory']['status'] == 'live'
+        assert conn_map['rsi_plan_patch_to_factory']['count'] == 1
 
         bench_pt = snap['live_benchmark']['series'][0]
         assert bench_pt['dimensions']['quality']['measured'] is True
@@ -1815,7 +1744,7 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         assert seams['lab.sla_p99_and_parity_metrics']['status'] == 'live'
         assert seams['lab.sla_p99_and_parity_metrics']['wired'] is True
         assert seams['factory.multi_delivery_feed']['wired'] is True
-        assert seams['rsi.diagnosis_reply_to_lab']['wired'] is True
+        assert seams['rsi.plan_patch']['wired'] is True
 
         # MeasurementIndex indexes p99_tail_latency_ms (p99) and bit_exact_parity via real Store sync
         from jiuwenswarm.factory.store import Store
@@ -1843,8 +1772,7 @@ def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_
         # Zero secret leak across snapshot & slot responses
         for secret in (factory_token, lab_token, rsi_token):
             assert secret not in snap_resp.text
-            assert secret not in s6_ok.text
-            assert secret not in s6_bad_sha.text
+            assert secret not in s4_ok.text
     finally:
         server.shutdown()
         server.server_close()
@@ -1906,7 +1834,7 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
         attach_cockpit_routes(
             app,
             lab_adapter=LabBridgeAdapter(manager_url=gw_url, token=gw_token),
-            rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+            rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=gw_url and Path('/nonexistent')),
             slot_registry=default_slot_registry(),
         )
         client = TestClient(app)
@@ -1939,7 +1867,7 @@ def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
         attach_cockpit_routes(
             off_app,
             lab_adapter=LabBridgeAdapter(manager_url='', token=''),
-            rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+            rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=Path('/nonexistent')),
             slot_registry=default_slot_registry(),
         )
         off_client = TestClient(off_app)
@@ -1971,7 +1899,7 @@ def test_continuous_runs_does_not_hijack_quant_or_kv_fields_into_fresh_bluezone(
     service = attach_cockpit_routes(
         app,
         lab_adapter=LabBridgeAdapter(manager_url='', token=''),
-        rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+        rsi_adapter=SparkRsiBridgeAdapter(spark_rsi_home=Path('/nonexistent')),
     )
     normal_start = Mock(return_value={'ok': True, 'route': 'continuous_run'})
     fresh_start = Mock(return_value={'ok': True, 'route': 'fresh_bluezone'})

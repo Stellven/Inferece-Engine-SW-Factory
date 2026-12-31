@@ -23,6 +23,7 @@ export function LineageInspectorModal({
   const primaryLab = (lineage.lab_requests?.[0] ?? null) as Record<string, unknown> | null;
   const primaryHandoff = (lineage.rsi_handoffs?.[0] ?? null) as Record<string, unknown> | null;
   const primaryDiag = (lineage.diagnoses?.[0] ?? null) as Record<string, unknown> | null;
+  const sparkNode = (lineage.spark_rsi_node ?? null) as Record<string, unknown> | null;
   const hasFutureLinks =
     (lineage.future_links?.child_intent_ids?.length ?? 0) > 0 ||
     (lineage.future_links?.admitted_cc_versions?.length ?? 0) > 0;
@@ -131,25 +132,39 @@ export function LineageInspectorModal({
           </div>
 
           <div className="ck-card" style={{ borderTop: '3px solid #7c3aed', padding: '10px 12px' }}>
-            <div style={{ fontSize: 11, fontWeight: 800, color: '#6d28d9', marginBottom: 6 }}>LOOP 3 · RSI EVOLUTION</div>
+            <div style={{ fontSize: 11, fontWeight: 800, color: '#6d28d9', marginBottom: 6 }}>LOOP 3 · SPARK RSI EVOLUTION</div>
             <div className="ck-kv-row">
-              <span>RO Receipt</span>
+              <span>L3 Receipt</span>
               <span className="ck-mono" style={{ fontSize: 11 }}>
-                {shortSha(String(primaryHandoff?.receipt_sha256 ?? primaryHandoff?.receiptSha256 ?? ''), 14)}
+                {shortSha(
+                  String(
+                    sparkNode?.receipt_sha256 ??
+                      primaryHandoff?.receipt_sha256 ??
+                      primaryHandoff?.receiptSha256 ??
+                      '',
+                  ),
+                  14,
+                )}
               </span>
             </div>
             <div className="ck-kv-row">
-              <span>Diagnosis</span>
+              <span>Diff / ELF</span>
               <span className="ck-mono" style={{ fontSize: 11 }}>
-                {String(primaryDiag?.diagnosis_key ?? primaryDiag?.key ?? ((lineage.diagnoses?.length ?? 0) > 0 ? 'linked' : 'none'))}
+                {sparkNode
+                  ? `${shortSha(String(sparkNode.diff_sha256 ?? ''), 8)} / ${shortSha(String(sparkNode.binary_sha256 ?? ''), 8)}`
+                  : String(primaryDiag?.diagnosis_key ?? primaryDiag?.key ?? ((lineage.diagnoses?.length ?? 0) > 0 ? 'linked' : 'none'))}
               </span>
             </div>
             <div className="ck-kv-row">
-              <span>A2–A4 Writeback</span>
-              {hasFutureLinks ? (
+              <span>Parent / Verdict</span>
+              {sparkNode ? (
+                <span className="ck-mono" style={{ fontSize: 10.5 }}>
+                  {String(sparkNode.parent_id ?? 'root')} → {String(sparkNode.verdict ?? '—')}
+                </span>
+              ) : hasFutureLinks ? (
                 <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>Linked</span>
               ) : (
-                <span className="ck-pill ck-pill-amber" style={{ fontSize: 9.5 }}>Pending Slot 5</span>
+                <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>Outbox Live</span>
               )}
             </div>
             <button
@@ -157,11 +172,11 @@ export function LineageInspectorModal({
               className="ck-btn ck-btn-ghost"
               style={{ width: '100%', marginTop: 8, padding: '5px 8px', fontSize: 11 }}
               onClick={() => {
-                onNavigate('rsi', 'deck');
+                onNavigate('rsi');
                 onClose();
               }}
             >
-              Jump to RSI Control Deck →
+              Jump to Spark RSI Blackboard →
             </button>
           </div>
         </div>

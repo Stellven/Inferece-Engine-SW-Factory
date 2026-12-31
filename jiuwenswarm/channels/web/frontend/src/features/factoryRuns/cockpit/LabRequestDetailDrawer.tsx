@@ -357,7 +357,7 @@ export function LabRequestDetailDrawer({
                   style={{ padding: '4px 10px', fontSize: 11 }}
                   onClick={() => {
                     onClose();
-                    onNavigate('rsi', 'orchestrator');
+                    onNavigate('rsi');
                   }}
                 >
                   Open in Loop 3 RSI →

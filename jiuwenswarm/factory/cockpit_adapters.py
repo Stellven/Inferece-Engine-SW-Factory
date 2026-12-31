@@ -4,8 +4,8 @@ Adapters strictly preserve process isolation and security boundaries:
 - ``FactoryLoopAdapter`` aggregates Loop 1 (Intent / Planner / Scheduler / Factory runs & multi-deliveries).
 - ``LabBridgeAdapter`` queries Loop 2 (:8790 Lab HTTP) with server-side Bearer auth, falling back to local
   ``FACTORY_LAB_MAILBOX`` directory and Factory SQLite observations; also wraps ``lab_report_custody`` export.
-- ``RsiBridgeAdapter`` proxies Loop 3 (:19207 RSI Cockpit) with server-side ``X-RSI-Operator`` injection,
-  falling back to read-only ``RSI_OPERATIONS_DIR/view/*.json`` or honest ``degraded_offline``.
+- ``SparkRsiBridgeAdapter`` projects Loop 3 M3 Spark RSI telemetry read-only via ``BlackboardProjector``
+  over ``factory.sqlite`` and ``spark-rsi-dispatch.sqlite``.
 - ``CockpitAggregator`` correlates all three loops into ``factory.cockpit-snapshot/1`` and cross-loop lineage.
 """
 from __future__ import annotations
@@ -53,15 +53,11 @@ from .telemetry import home_path
 
 SAFE_REF_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$')
 SAFE_EXPORT_ID = re.compile(r'^custody-[a-f0-9]{16,32}$')
-RSI_READ_HOP_HEADER = 'X-Factory-RSI-Read'
-RSI_STATUS_PATH = '/api/factory/cockpit/rsi/status'
-RSI_RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 SAFE_WAVE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|html|txt)$', re.IGNORECASE)
-ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
 
 _HOST_PATH_PATTERNS = (
-    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp|run/user/[0-9]+)/[^\s"\'`,;)}\]]+'),
+    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/(?:var|tmp)|var/(?:folders|tmp)|tmp|run/user/[0-9]+)/[^\s"\'`,;)}\]]+'),
     re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:\\(?:Users|Windows|Temp)\\[^\s"\'`,;)}\]]+'),
 )
 
@@ -4763,647 +4759,234 @@ class LabBridgeAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Loop 3: Software Factory RSI Bridge Adapter (:19207 HTTP -> view/*.json)
+# Loop 3: M3 Spark RSI Blackboard Adapter (Read-Only CQRS Projection)
 # ---------------------------------------------------------------------------
 
-class RsiBridgeAdapter:
-    """Server-side proxy for Loop 3 RSI Cockpit (:19207) with file fallback & token isolation."""
+class SparkRsiBridgeAdapter:
+    """Read-only Loop 3 adapter projecting M3 Spark RSI Blackboard state via BlackboardProjector.
+
+    Strictly delegates SQLite reads to ``jiuwenswarm.factory.spark_rsi.blackboard.BlackboardProjector``
+    (zero ``sqlite3.connect`` calls inside ``cockpit_adapters.py``).
+    """
 
     def __init__(
         self,
         *,
+        spark_rsi_home: str | Path | None = None,
+        extra_store_dirs: list[str | Path] | None = None,
         cockpit_url: str | None = None,
+        operations_dir: str | Path | None = None,
         operator_token: str | None = None,
         operator_token_file: str | Path | None = None,
-        operations_dir: str | Path | None = None,
         timeout: float = 4.0,
         control_timeout: float = 18.0,
     ):
-        self.read_url = (os.environ.get('RSI_COCKPIT_READ_URL') or '').strip()
-        self._explicit_url = cockpit_url
-        self._explicit_token = operator_token
-        self._explicit_token_file = Path(operator_token_file).expanduser() if operator_token_file else None
-        self._explicit_ops_dir = Path(operations_dir).expanduser() if operations_dir else None
+        self._explicit_home = Path(spark_rsi_home).expanduser() if spark_rsi_home is not None else None
+        self._extra_store_dirs = [Path(p).expanduser() for p in (extra_store_dirs or []) if str(p).strip()]
+        self._compat_url = (cockpit_url or '').strip() if cockpit_url is not None else ''
+        self._compat_ops_dir = Path(operations_dir).expanduser() if operations_dir is not None else None
+        self._operator_configured = operator_token != ''
         self.timeout = float(timeout)
         self.control_timeout = float(control_timeout)
 
     def _resolved_url(self) -> str:
-        if self._explicit_url is not None:
-            return self._explicit_url.strip().rstrip('/')
-        return (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207').strip().rstrip('/')
+        """Compatibility accessor verifying no legacy HTTP daemon URL is configured."""
+        return ''
 
-    def _resolved_token(self) -> str | None:
-        if self._explicit_token is not None:
-            return self._explicit_token.strip() or None
-        tok_file = self._explicit_token_file or (
-            Path(os.environ['RSI_OPERATOR_TOKEN_FILE']).expanduser()
-            if os.environ.get('RSI_OPERATOR_TOKEN_FILE') else None
-        )
-        if tok_file is not None:
-            try:
-                text = tok_file.read_text(encoding='utf-8').strip()
-                # Support either raw 64-hex token file or env file containing RSI_OPERATOR_TOKEN=...
-                for line in text.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith('RSI_OPERATOR_TOKEN='):
-                        return stripped.split('=', 1)[1].strip().strip('"\'') or None
-                return text or None
-            except OSError:
-                return None
-        return (os.environ.get('RSI_OPERATOR_TOKEN') or '').strip() or None
+    def resolved_home(self) -> Path:
+        """Resolve the active Spark RSI ``factory_home`` directory."""
+        from .spark_rsi.adapters.api_routes import resolve_spark_rsi_home
 
-    def _resolved_ops_dir(self) -> Path | None:
-        if self._explicit_ops_dir is not None:
-            return self._explicit_ops_dir
-        raw = (os.environ.get('RSI_OPERATIONS_DIR') or '').strip()
-        return Path(raw).expanduser() if raw else None
+        if self._explicit_home is not None:
+            return self._explicit_home.resolve()
+        env_home = (os.environ.get('SPARK_RSI_HOME') or os.environ.get('FACTORY_HOME') or '').strip()
+        if env_home:
+            return Path(env_home).expanduser().resolve()
+        for candidate in self._extra_store_dirs:
+            resolved = candidate.resolve()
+            if (
+                (resolved / 'factory.sqlite').is_file()
+                or (resolved / 'spark-rsi-dispatch.sqlite').is_file()
+                or (resolved / 'spark_rsi.enabled').is_file()
+            ):
+                return resolved
+        if self._compat_ops_dir is not None:
+            ops_resolved = self._compat_ops_dir.resolve()
+            if (
+                (ops_resolved / 'factory.sqlite').is_file()
+                or (ops_resolved / 'spark-rsi-dispatch.sqlite').is_file()
+                or (ops_resolved / 'spark_rsi.enabled').is_file()
+            ):
+                return ops_resolved
+        if self._extra_store_dirs:
+            return self._extra_store_dirs[0].resolve()
+        return resolve_spark_rsi_home(explicit_home=None)
 
     def secrets(self) -> tuple[str, ...]:
-        tok = self._resolved_token()
-        return (tok,) if tok else ()
-
-    @staticmethod
-    def _handoff_item(details: dict[str, Any], *, changed: Any = None) -> dict[str, Any]:
-        """Use the same receipt fields for the RSI HTTP and SQLite projections."""
-        def field(name: str, http_name: str) -> Any:
-            return details.get(name, details.get(http_name))
-
-        status = details.get('status') or details.get('state') or details.get('decision')
-        timestamp = parse_timestamp(changed if changed is not None else field('updated_at', 'updatedAt'))
-        if timestamp is not None and timestamp > 1e11:
-            timestamp /= 1000.0
-        return {
-            'id': details.get('id'),
-            'state': status,
-            'status': status,
-            'decision': status,
-            'reason': details.get('reason'),
-            'updated_at': timestamp,
-            'updated_at_iso': iso_utc(timestamp),
-            'run_id': field('run_id', 'runId'),
-            'request_id': field('request_id', 'requestId'),
-            'task_id': field('task_id', 'taskId'),
-            'package_id': field('package_id', 'packageId'),
-            'receipt_id': field('receipt_id', 'receiptId'),
-            'receipt_sha256': field('receipt_sha256', 'receiptSha256'),
-            'release_digest': field('release_digest', 'releaseDigest'),
-            'report_sha256': field('report_sha256', 'reportSha256'),
-            'comparison_refs': field('comparison_refs', 'comparisonRefs') or [],
-            'case_id': field('case_id', 'caseId'),
-            'engine_id': field('engine_id', 'engineId'),
-            'improvement_status': field('improvement_status', 'improvementStatus'),
-            'improvement_ref': field('improvement_ref', 'improvementRef'),
-            'improvement_proposal': field('improvement_proposal', 'improvementProposal'),
-            'evidence_request': field('evidence_request', 'evidenceRequest'),
-        }
-
-    def _summarize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
-        if not orch and isinstance(payload.get('worker'), dict):
-            orch = payload['worker']
-        usage = payload.get('usage') if isinstance(payload.get('usage'), dict) else {}
-        controller = payload.get('controller') if isinstance(payload.get('controller'), dict) else {}
-        allowance = (
-            usage.get('allowance')
-            if isinstance(usage.get('allowance'), dict) else
-            orch.get('allowance')
-            if isinstance(orch.get('allowance'), dict) else
-            controller.get('allowance')
-            if isinstance(controller.get('allowance'), dict) else
-            {}
-        )
-        budget = orch.get('budget') if isinstance(orch.get('budget'), dict) else {}
-
-        op_handoff = payload.get('operatorReportHandoff') if isinstance(payload.get('operatorReportHandoff'), dict) else {}
-        pub_handoff = payload.get('reportHandoff') if isinstance(payload.get('reportHandoff'), dict) else {}
-        handoffs = (
-            payload.get('report_handoffs')
-            or orch.get('report_handoffs')
-            or op_handoff.get('items')
-            or (orch.get('reportHandoff') or {}).get('items')
-            or []
-        )
-        if isinstance(handoffs, dict):
-            handoffs = list(handoffs.values())
-
-        diagnoses = payload.get('diagnoses') or orch.get('diagnoses') or payload.get('lab_diagnoses') or []
-        if isinstance(diagnoses, dict):
-            diagnoses = list(diagnoses.values())
-        lab_diag = payload.get('labDiagnosis') if isinstance(payload.get('labDiagnosis'), dict) else {}
-
-        approvals = payload.get('pending_approvals') or orch.get('pending_approvals') or []
-        if not approvals and isinstance(payload.get('proposals'), list):
-            approvals = [p for p in payload['proposals'] if str(p.get('status') or '').lower() in {'pending', 'awaiting_approval'}]
-        pending_obj = orch.get('pending') if isinstance(orch.get('pending'), dict) else None
-        if not approvals and pending_obj is not None:
-            approvals = [pending_obj]
-
-        devices = payload.get('devices') or payload.get('studio_devices') or []
-        if isinstance(devices, dict):
-            devices = list(devices.get('devices') or [])
-
-        autonomy = (
-            payload.get('autonomy_level')
-            or usage.get('level')
-            or controller.get('level')
-            or orch.get('autonomy_level')
-            or orch.get('level')
-            or ('A1' if orch.get('started') or orch.get('start') else 'A0')
-        )
-        mode = payload.get('mode') or orch.get('mode') or 'Manual'
-
-        tokens_total = allowance.get('tokens')
-        tokens_used = allowance.get('used') if 'used' in allowance else usage.get('tokens')
-        if 'remaining_tokens' in allowance:
-            tokens_rem = allowance.get('remaining_tokens')
-        elif 'remaining_tokens' in budget:
-            tokens_rem = budget.get('remaining_tokens')
-        elif isinstance(tokens_total, (int, float)) and isinstance(tokens_used, (int, float)):
-            tokens_rem = max(0, int(tokens_total - tokens_used))
-        else:
-            tokens_rem = tokens_total
-
-        handoff_total = (
-            len(handoffs)
-            if isinstance(handoffs, list) and handoffs else
-            int(pub_handoff.get('total') or 0)
-            if isinstance(pub_handoff.get('total'), (int, float)) else
-            (len(handoffs) if isinstance(handoffs, list) else int(handoffs or 0))
-        )
-        diag_total = max(
-            len(diagnoses) if isinstance(diagnoses, list) else int(diagnoses or 0),
-            int(lab_diag.get('requested') or 0) if isinstance(lab_diag.get('requested'), (int, float)) else 0,
-        )
-        workers_list = usage.get('workers') if isinstance(usage.get('workers'), list) else []
-        active_workers = sum(int(w.get('count') or 0) for w in workers_list if isinstance(w, dict))
-        sources = payload.get('sources') if isinstance(payload.get('sources'), dict) else {}
-        map_info = payload.get('map') if isinstance(payload.get('map'), dict) else {}
-        if not map_info and isinstance(payload.get('factory_map'), dict):
-            fm = payload['factory_map']
-            map_info = {'files': len(fm.get('files') or []) if isinstance(fm.get('files'), list) else fm.get('files')}
-
-        return {
-            'autonomy_level': str(autonomy),
-            'mode': str(mode),
-            'mode_version': orch.get('modeVersion') or orch.get('mode_version'),
-            'orchestration_state': orch.get('state'),
-            'started': bool(orch.get('started') or orch.get('start') or payload.get('started')),
-            'pending_approvals': len(approvals) if isinstance(approvals, list) else int(approvals or 0),
-            'codex_tokens_remaining': tokens_rem,
-            'codex_tokens_total': tokens_total,
-            'codex_tokens_used': tokens_used,
-            'model_calls': usage.get('modelCalls'),
-            'active_workers': active_workers,
-            'handoff_count': handoff_total,
-            'diagnosis_count': diag_total,
-            'online_devices': len(devices) if isinstance(devices, list) else 0,
-            'polling_observers': int(sources.get('polling') or 0),
-            'total_observers': int(sources.get('observers') or 0),
-            'monitored_runs': int(sources.get('monitoredRuns') or 0),
-            'map_files': map_info.get('files'),
-            'report_handoffs': [{**h, **self._handoff_item(h)} for h in handoffs if isinstance(h, dict)]
-            if isinstance(handoffs, list) else [],
-            'diagnoses': diagnoses if isinstance(diagnoses, list) else [],
-        }
-
-    def _read_ops_fallback(self, ops_dir: Path) -> dict[str, Any] | None:
-        if not ops_dir.is_dir():
-            return None
-        view_status = _read_json_file(ops_dir / 'view' / 'status.json')
-        view_map = _read_json_file(ops_dir / 'view' / 'map.json')
-        view_devices = _read_json_file(ops_dir / 'view' / 'studio-devices.json')
-        view_sources = _read_json_file(ops_dir / 'view' / 'report-sources.json')
-        worker = _read_json_file(ops_dir / 'orchestrator' / 'status.json')
-        triage = _read_json_file(ops_dir / 'triage' / 'context.json')
-        if all(x is None for x in (view_status, view_map, view_devices, view_sources, worker, triage)):
-            return None
-        merged: dict[str, Any] = {}
-        if isinstance(view_status, dict):
-            merged.update(view_status)
-        if isinstance(worker, dict):
-            merged['orchestration'] = worker
-        if isinstance(view_map, dict):
-            merged['factory_map'] = view_map
-        if view_devices is not None:
-            merged['studio_devices'] = view_devices
-        if isinstance(view_sources, dict):
-            merged['report_sources'] = view_sources
-        if isinstance(triage, dict):
-            merged['triage'] = triage
-        return merged
-
-    def _read_handoff_items(
-        self,
-        ops_dir: Path | None,
-        *,
-        db_errors: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Read verified report handoff items read-only from orchestrator/report-handoff.sqlite."""
-        if ops_dir is None:
-            return []
-        db_file = ops_dir / 'orchestrator' / 'report-handoff.sqlite'
-        if not db_file.is_file():
-            return []
-        items: list[dict[str, Any]] = []
-        try:
-            with _open_readonly_sqlite(db_file, row_factory=None) as con:
-                rows = con.execute(
-                    'SELECT id, state, changed, details FROM items ORDER BY changed DESC LIMIT 100'
-                ).fetchall()
-        except sqlite3.Error as exc:
-            if db_errors is not None:
-                db_errors.append({
-                    'db': 'report-handoff.sqlite',
-                    'error': type(exc).__name__,
-                    'reason': 'sqlite_unavailable',
-                })
-            return []
-
-        for row in rows:
-            item_id, state_val, changed_val, raw_details = row
-            details: dict[str, Any] = {}
-            if isinstance(raw_details, str) and raw_details.strip():
-                try:
-                    parsed = json.loads(raw_details)
-                    if isinstance(parsed, dict):
-                        details = parsed
-                except ValueError:
-                    pass
-            details.update(id=str(item_id), status=state_val)
-            item = self._handoff_item(details, changed=changed_val)
-            # Older report rows carried only the receipt digest in their key.
-            if not item['receipt_sha256']:
-                digest = item['id'].removeprefix('report/')
-                if lab_mailbox.SHA256.fullmatch(digest):
-                    item['receipt_sha256'] = digest
-            items.append(item)
-        return items
-
-    def _read_journal_events(
-        self,
-        ops_dir: Path | None,
-        *,
-        db_errors: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Read diagnosis requests/results & planner admissions read-only from controller/journal.sqlite."""
-        if ops_dir is None:
-            return [], []
-        db_file = ops_dir / 'controller' / 'journal.sqlite'
-        if not db_file.is_file():
-            return [], []
-        try:
-            with _open_readonly_sqlite(db_file, row_factory=None) as con:
-                rows = con.execute(
-                    "SELECT seq, type, payload FROM events "
-                    "WHERE type IN ('lab_diagnosis_requested', 'lab_diagnosis_handled', 'orchestration_result', 'planner_factory_activation') "
-                    "ORDER BY seq ASC"
-                ).fetchall()
-        except sqlite3.Error as exc:
-            if db_errors is not None:
-                db_errors.append({
-                    'db': 'journal.sqlite',
-                    'error': type(exc).__name__,
-                    'reason': 'sqlite_unavailable',
-                })
-            return [], []
-
-        by_key: dict[str, dict[str, Any]] = {}
-        admissions: list[dict[str, Any]] = []
-        for _seq, ev_type, raw_payload in rows:
-            try:
-                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
-            except ValueError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-
-            if ev_type == 'lab_diagnosis_requested':
-                key = str(payload.get('key') or payload.get('request_id') or f'seq-{_seq}')
-                by_key[key] = {
-                    'diagnosis_key': key,
-                    'status': 'requested',
-                    'request_id': payload.get('request_id'),
-                    'run_id': payload.get('run_id'),
-                    'report_sha256': payload.get('report_sha256'),
-                    'task_id': payload.get('task_id'),
-                    'summary': str(payload.get('question') or 'Lab diagnosis requested')[:280],
-                    'at': payload.get('at'),
-                    'updated_at': parse_timestamp(payload.get('at')),
-                }
-            elif ev_type in {'lab_diagnosis_handled', 'orchestration_result'}:
-                key = str(payload.get('key') or '')
-                msg = str(payload.get('message') or payload.get('finding') or '')
-                if key and key in by_key:
-                    by_key[key]['status'] = 'completed'
-                    if msg:
-                        by_key[key]['summary'] = msg[:280]
-                    if payload.get('at'):
-                        by_key[key]['at'] = payload.get('at')
-                        by_key[key]['updated_at'] = parse_timestamp(payload.get('at'))
-                elif key:
-                    by_key[key] = {
-                        'diagnosis_key': key,
-                        'status': 'completed',
-                        'request_id': payload.get('request_id'),
-                        'run_id': payload.get('run_id'),
-                        'report_sha256': payload.get('report_sha256'),
-                        'task_id': payload.get('task_id'),
-                        'summary': (msg or 'RSI diagnosis completed')[:280],
-                        'at': payload.get('at'),
-                        'updated_at': parse_timestamp(payload.get('at')),
-                    }
-            elif ev_type == 'planner_factory_activation' and payload.get('action') == 'admit':
-                ev = payload.get('evidence') if isinstance(payload.get('evidence'), dict) else {}
-                admissions.append({
-                    'action': 'admit',
-                    'version': str(ev.get('candidate_sha256') or payload.get('version') or ''),
-                    'attempt_id': ev.get('attempt_id'),
-                    'workload': ev.get('workload') or payload.get('workload'),
-                })
-
-        diagnoses = list(reversed(list(by_key.values())))
-        return diagnoses, admissions
-
-    @staticmethod
-    def _extract_diagnoses_from_status(payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """Extract public diagnosis & planner-admission timeline events from :19207 status.json."""
-        entries: list[dict[str, Any]] = []
-        for adm in payload.get('plannerAdmissions') or []:
-            if not isinstance(adm, dict):
-                continue
-            entries.append({
-                'diagnosis_key': f"planner-admission/{str(adm.get('version') or '')[:12]}",
-                'status': 'admitted',
-                'task_id': adm.get('workload'),
-                'summary': f"Admitted RSI planner gen {adm.get('generation', 1)} ({str(adm.get('version') or '')[:12]})",
-                'receipt_sha256': adm.get('receipt'),
-            })
-        orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
-        for idx, entry in enumerate(orch.get('logs') or []):
-            if not isinstance(entry, dict):
-                continue
-            msg = str(entry.get('message') or '')
-            if 'diagnos' not in msg.lower() and str(entry.get('stage') or '').lower() not in {'promote', 'change', 'critic'}:
-                continue
-            entries.append({
-                'diagnosis_key': str(entry.get('id') or f'rsi-log-{idx}'),
-                'status': str(entry.get('level') or entry.get('stage') or 'recorded').lower(),
-                'summary': msg,
-                'at': entry.get('at'),
-                'updated_at': parse_timestamp(entry.get('at')),
-            })
-        return entries
-
-    def _published_status(self) -> dict[str, Any]:
-        """Read the Loop 3 projection from a Factory Cockpit without operator credentials."""
-        parsed = urlsplit(self.read_url)
-        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.query or parsed.fragment or parsed.port == 0):
-            raise ValueError('Invalid RSI_COCKPIT_READ_URL')
-        code, body = _http_json(self.read_url, 'GET', RSI_STATUS_PATH, headers={RSI_READ_HOP_HEADER: '1'},
-                                timeout=self.timeout, max_bytes=4 * 1024 * 1024)
-        if code != 200:
-            raise BridgeHttpError(code, f'Upstream Factory Cockpit returned HTTP {code} for RSI status.')
-
-        # The published representation is already a Loop 3 envelope, not a native /status.json.
-        invalid = BridgeHttpError(502, 'Upstream Factory Cockpit returned an invalid RSI status.')
-        if not isinstance(body, dict) or not isinstance(body.get('summary'), dict):
-            raise invalid
-        status = body.get('status')
-        if status not in ('live', 'degraded_file_fallback', 'degraded_offline') or not isinstance(body.get('source'), str):
-            raise invalid
-        for records in (body.get('diagnoses'), body.get('report_handoffs'), body.get('admissions', [])):
-            if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
-                raise invalid
-        for key in ('handoff_count', 'diagnosis_count', 'pending_approvals'):
-            count = body['summary'].get(key)
-            if count is not None and (type(count) is not int or count < 0):
-                raise invalid
-        if body.get('raw_status') is not None and not isinstance(body['raw_status'], dict):
-            raise invalid
-        if body.get('degraded_reason') is not None and not isinstance(body['degraded_reason'], str):
-            raise invalid
-        fields = ('status', 'source', 'degraded_reason', 'summary', 'report_handoffs', 'diagnoses',
-                  'admissions', 'raw_status')
-        published = {key: body[key] for key in fields if key in body}
-        return public_cockpit_value({**published, 'operator_configured': False}, extra_secrets=self.secrets())
+        return ()
 
     def get_status(self) -> dict[str, Any]:
-        if self.read_url:
-            try:
-                return self._published_status()
-            except BridgeHttpError as exc:
-                return self._offline_status(exc.message)
-            except (ValueError, OSError, http.client.HTTPException):
-                return self._offline_status('Cannot read upstream RSI status. Check RSI_COCKPIT_READ_URL and the connection.')
+        from .spark_rsi.adapters.m2_store import load_spark_capsule_specs
+        from .spark_rsi.blackboard import BlackboardProjector
 
-        url = self._resolved_url()
-        token = self._resolved_token()
-        ops_dir = self._resolved_ops_dir()
-        degraded_reason: str | None = None
+        home = self.resolved_home()
+        dispatch_env = (os.environ.get('SPARK_RSI_DISPATCH_DB') or '').strip()
+        worker_env = (os.environ.get('SPARK_RSI_WORKER_LOG') or '').strip()
+        use_env_overrides = self._explicit_home is None and bool(
+            (os.environ.get('SPARK_RSI_HOME') or os.environ.get('FACTORY_HOME') or '').strip()
+        )
+        projector = BlackboardProjector(
+            home,
+            dispatch_db_path=Path(dispatch_env) if (use_env_overrides and dispatch_env) else None,
+            worker_log_path=Path(worker_env) if (use_env_overrides and worker_env) else None,
+            capsule_specs=load_spark_capsule_specs(),
+        )
+        bb_dict = projector.project().to_dict()
+        b1 = bb_dict.get('block1_hw_phase') or {}
+        b2 = bb_dict.get('block2_lineage') or {}
+        b3 = bb_dict.get('block3_wave') or {}
+        b4 = bb_dict.get('block4_knowledge') or {}
+        b5 = bb_dict.get('block5_outbox') or {}
+        receipts = list(bb_dict.get('receipts') or [])
+        nodes = list(b2.get('nodes') or [])
+        tactics = list(b4.get('tactics') or [])
+        scorecards = list(b4.get('scorecards') or [])
+        commands = list(b5.get('commands') or [])
 
-        if url:
-            headers = {'X-RSI-Operator': token} if token else {}
-            try:
-                code, body = _http_json(url, 'GET', '/status.json', headers=headers, timeout=self.timeout)
-                if code == 200 and isinstance(body, dict):
-                    db_errors: list[dict[str, Any]] = []
-                    summary = self._summarize_payload(body)
-                    handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir, db_errors=db_errors)
-                    journal_diags, journal_admissions = self._read_journal_events(ops_dir, db_errors=db_errors)
-                    status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
-                    seen_dkeys: set[str] = set()
-                    diagnoses: list[dict[str, Any]] = []
-                    for dg in (*journal_diags, *status_diags):
-                        dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
-                        if dkey and dkey in seen_dkeys:
-                            continue
-                        if dkey:
-                            seen_dkeys.add(dkey)
-                        diagnoses.append(dg)
-                    summary_meta = {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}}
-                    if handoffs and not summary_meta.get('handoff_count'):
-                        summary_meta['handoff_count'] = len(handoffs)
-                    return public_cockpit_value(
-                        {
-                            'status': CapabilityStatus.LIVE.value,
-                            'source': 'rsi_cockpit_http',
-                            'degraded_reason': None,
-                            'operator_configured': bool(token),
-                            'summary': summary_meta,
-                            'report_handoffs': handoffs,
-                            'diagnoses': diagnoses,
-                            'admissions': journal_admissions,
-                            'raw_status': body,
-                            **({'db_unavailable': db_errors} if db_errors else {}),
-                        },
-                        extra_secrets=self.secrets(),
-                    )
-                degraded_reason = f'RSI cockpit returned HTTP {code}'
-            except Exception as exc:  # noqa: BLE001
-                degraded_reason = f'RSI cockpit unreachable: {type(exc).__name__}'
-
-        if ops_dir is not None:
-            fallback_data = self._read_ops_fallback(ops_dir)
-            if fallback_data is not None:
-                db_errors_fb: list[dict[str, Any]] = []
-                summary = self._summarize_payload(fallback_data)
-                handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir, db_errors=db_errors_fb)
-                journal_diags, journal_admissions = self._read_journal_events(ops_dir, db_errors=db_errors_fb)
-                status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
-                seen_dkeys2: set[str] = set()
-                diagnoses = []
-                for dg in (*journal_diags, *status_diags):
-                    dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
-                    if dkey and dkey in seen_dkeys2:
-                        continue
-                    if dkey:
-                        seen_dkeys2.add(dkey)
-                    diagnoses.append(dg)
-                return public_cockpit_value(
-                    {
-                        'status': CapabilityStatus.DEGRADED_FILE_FALLBACK.value,
-                        'source': 'rsi_operations_dir',
-                        'degraded_reason': degraded_reason or 'RSI HTTP offline; reading local view/*.json snapshots.',
-                        'operator_configured': bool(token),
-                        'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
-                        'report_handoffs': handoffs,
-                        'diagnoses': diagnoses,
-                        'admissions': journal_admissions,
-                        'raw_status': fallback_data,
-                        **({'db_unavailable': db_errors_fb} if db_errors_fb else {}),
-                    },
-                    extra_secrets=self.secrets(),
-                )
-
-        return self._offline_status(
-            degraded_reason or 'RSI cockpit service is offline and RSI_OPERATIONS_DIR is not available.',
-            operator_configured=bool(token),
+        phase = str(b1.get('phase') or 'IDLE')
+        hw_gate_blocked = bool(b1.get('hw_gate_blocked'))
+        has_active_lease = bool(b1.get('lease_job_id')) or phase in {'PHASE_A', 'PHASE_B'}
+        has_spark_activity = bool(
+            nodes
+            or b2.get('baseline_node_id')
+            or receipts
+            or tactics
+            or commands
+            or b3.get('slots')
+            or (home / 'spark_rsi.enabled').is_file()
         )
 
-    def _offline_status(self, reason: str, *, operator_configured: bool = False) -> dict[str, Any]:
-        return public_cockpit_value(
-            {
-                'status': CapabilityStatus.DEGRADED_OFFLINE.value,
-                'source': 'none',
-                'degraded_reason': reason,
-                'operator_configured': operator_configured,
-                'summary': {
-                    'autonomy_level': 'A0',
-                    'mode': 'Manual',
-                    'started': False,
-                    'pending_approvals': 0,
-                    'codex_tokens_remaining': None,
-                    'handoff_count': 0,
-                    'diagnosis_count': 0,
-                    'online_devices': 0,
-                },
-                'report_handoffs': [],
-                'diagnoses': [],
-                'raw_status': None,
-            },
-            extra_secrets=self.secrets(),
+        if hw_gate_blocked:
+            status = CapabilityStatus.DEGRADED_FILE_FALLBACK.value
+            source = 'spark_rsi_blackboard'
+            degraded_reason: str | None = str(b1.get('alert') or 'HW_GATE_BLOCKED')
+            started = False
+            mode = 'HW_GATE_BLOCKED'
+        elif has_active_lease:
+            status = CapabilityStatus.LIVE.value
+            source = 'spark_rsi_blackboard'
+            degraded_reason = None
+            started = True
+            mode = phase
+        elif has_spark_activity:
+            status = CapabilityStatus.LIVE.value
+            source = 'spark_rsi_blackboard'
+            degraded_reason = None
+            started = False
+            mode = 'STOPPED' if phase == 'STOPPED' else 'IDLE'
+        else:
+            status = CapabilityStatus.DEGRADED_OFFLINE.value
+            source = 'none'
+            degraded_reason = 'Spark RSI home has no recorded baseline, lineage observations, or spark_rsi.enabled marker.'
+            started = False
+            mode = 'IDLE'
+
+        handoffs: list[dict[str, Any]] = []
+        for rec in receipts:
+            if not isinstance(rec, dict):
+                continue
+            cand_id = str(rec.get('candidate_id') or '')
+            rec_sha = str(rec.get('receipt_sha256') or '')
+            ts = parse_timestamp(rec.get('created_at'))
+            handoffs.append({
+                'id': rec.get('receipt_id') or f'l3-{cand_id}',
+                'state': rec.get('verdict') or 'L3_PASS',
+                'status': rec.get('verdict') or 'L3_PASS',
+                'decision': rec.get('verdict') or 'L3_PASS',
+                'candidate_id': cand_id,
+                'node_id': cand_id,
+                'parent_id': rec.get('parent_id'),
+                'wave_id': rec.get('wave_id'),
+                'run_id': rec.get('wave_id'),
+                'task_id': f"spark_rsi:{rec.get('wave_id')}" if rec.get('wave_id') else None,
+                'capsule_id': rec.get('capsule_id'),
+                'receipt_id': rec.get('receipt_id'),
+                'receipt_sha256': rec_sha,
+                'report_sha256': rec_sha or rec.get('binary_sha256'),
+                'release_digest': rec.get('binary_sha256'),
+                'gsm8k_accuracy': rec.get('gsm8k_accuracy'),
+                'gsm8k_drop_pp': rec.get('gsm8k_drop_pp'),
+                'ppl': rec.get('ppl'),
+                'ppl_ratio': rec.get('ppl_ratio'),
+                'candidate_tok_s': rec.get('candidate_tok_s'),
+                'speedup_ratio': rec.get('speedup_ratio'),
+                'updated_at': ts,
+                'updated_at_iso': iso_utc(ts),
+            })
+
+        diagnoses: list[dict[str, Any]] = []
+        for tac in tactics:
+            if not isinstance(tac, dict):
+                continue
+            tid = str(tac.get('tactic_id') or '')
+            ts = parse_timestamp(tac.get('created_at'))
+            diagnoses.append({
+                'diagnosis_key': tid,
+                'tactic_id': tid,
+                'status': str(tac.get('polarity') or tac.get('outcome') or 'recorded').lower(),
+                'polarity': tac.get('polarity'),
+                'capsule_id': tac.get('capsule_id'),
+                'evidence_node_ids': list(tac.get('evidence_node_ids') or []),
+                'summary': str(tac.get('lesson') or tac.get('hypothesis') or '')[:280],
+                'updated_at': ts,
+            })
+
+        l3_pass_count = sum(1 for n in nodes if isinstance(n, dict) and n.get('verdict') == 'L3_PASS')
+        stop_loss_count = sum(
+            1 for sc in scorecards
+            if isinstance(sc, dict) and (sc.get('fallback_cpp_active') or int(sc.get('consecutive_cu_failures') or 0) >= 3)
         )
+        unacked = int(b5.get('unacked_count') or 0)
 
-    def get_run_evidence(self, run_id: str) -> dict[str, Any]:
-        if self.read_url:
-            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
-        if not RSI_RUN_ID.fullmatch(run_id or '') or '..' in run_id or '/' in run_id or '\\' in run_id:
-            raise BridgeHttpError(400, 'Invalid RSI run_id')
-
-        url = self._resolved_url()
-        token = self._resolved_token()
-        if url:
-            headers = {'X-RSI-Operator': token} if token else {}
-            try:
-                code, body = _http_json(
-                    url, 'GET', f'/operator/run-evidence/{run_id}',
-                    headers=headers, timeout=self.timeout,
-                )
-                if code == 200:
-                    return public_cockpit_value(
-                        {
-                            'status': CapabilityStatus.LIVE.value,
-                            'source': 'rsi_cockpit_http',
-                            'run_id': run_id,
-                            'evidence': body,
-                        },
-                        extra_secrets=self.secrets(),
-                    )
-                if code in {403, 404, 503}:
-                    err_msg = body.get('error') if isinstance(body, dict) else f'RSI returned HTTP {code}'
-                    raise BridgeHttpError(code, str(err_msg or f'RSI returned HTTP {code}'))
-            except BridgeHttpError:
-                raise
-            except Exception:  # noqa: BLE001
-                pass
-
-        ops_dir = self._resolved_ops_dir()
-        if ops_dir is not None:
-            sessions_dir = (ops_dir / 'sessions').resolve()
-            if sessions_dir.is_dir():
-                candidate = (sessions_dir / f'{run_id}.jsonl').resolve()
-                if candidate.parent == sessions_dir and candidate.is_file():
-                    entries = []
-                    for line in candidate.read_text(encoding='utf-8', errors='replace').splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entries.append(json.loads(line))
-                        except ValueError:
-                            entries.append({'raw': line})
-                    return public_cockpit_value(
-                        {
-                            'status': CapabilityStatus.DEGRADED_FILE_FALLBACK.value,
-                            'source': 'rsi_sessions_jsonl',
-                            'run_id': run_id,
-                            'evidence': {'entries': entries},
-                        },
-                        extra_secrets=self.secrets(),
-                    )
-
-        raise BridgeHttpError(404, f'No RSI run evidence found for {run_id}')
-
-    def post_orchestration(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.read_url:
-            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
-        if not isinstance(payload, dict):
-            raise BridgeHttpError(400, 'Expected a JSON object for RSI orchestration')
-        action = payload.get('action')
-        if action not in ALLOWED_ORCHESTRATION_ACTIONS:
-            raise BridgeHttpError(400, f'Unsupported RSI orchestration action: {action!r}')
-
-        token = self._resolved_token()
-        if not token:
-            raise BridgeHttpError(403, 'RSI operator token is not configured on the Studio server.')
-
-        url = self._resolved_url()
-        if not url:
-            raise BridgeHttpError(503, 'RSI_COCKPIT_URL is not configured.')
-
-        parsed = urlsplit(url)
-        origin = f'{parsed.scheme}://{parsed.netloc}'
-        headers = {
-            'X-RSI-Operator': token,
-            'Origin': origin,
+        summary = {
+            'autonomy_level': 'M3' if status != CapabilityStatus.DEGRADED_OFFLINE.value else 'IDLE',
+            'mode': mode,
+            'phase': phase,
+            'started': started,
+            'active_wave_id': b3.get('wave_id'),
+            'baseline_commit': b2.get('baseline_commit'),
+            'baseline_node_id': b2.get('baseline_node_id'),
+            'baseline_tok_s': b2.get('baseline_tok_s'),
+            'champion_node_id': b2.get('champion_node_id'),
+            'champion_tok_s': b2.get('champion_tok_s'),
+            'node_count': len(nodes),
+            'l3_pass_count': l3_pass_count,
+            'tactic_count': len(tactics),
+            'outbox_command_count': len(commands),
+            'unacked_commands': unacked,
+            'stop_loss_count': stop_loss_count,
+            'consecutive_zero_l3_waves': int(b2.get('consecutive_zero_l3_waves') or 0),
+            'pending_approvals': unacked,
+            'codex_tokens_remaining': None,
+            'handoff_count': len(handoffs),
+            'diagnosis_count': len(diagnoses),
+            'online_devices': 1 if status == CapabilityStatus.LIVE.value else 0,
         }
-        try:
-            code, body = _http_json(
-                url, 'POST', '/operator/orchestration',
-                headers=headers, body=payload, timeout=self.control_timeout,
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise BridgeHttpError(503, f'RSI cockpit unreachable: {type(exc).__name__}') from None
 
-        clean_body = public_cockpit_value(body, extra_secrets=self.secrets())
-        if code != 200:
-            err_msg = clean_body.get('error') if isinstance(clean_body, dict) else f'RSI orchestration failed ({code})'
-            raise BridgeHttpError(code, str(err_msg or f'RSI orchestration failed ({code})'), payload=clean_body if isinstance(clean_body, dict) else None)
-        return public_cockpit_value(
-            {'ok': True, 'action': action, 'upstream': clean_body},
-            extra_secrets=self.secrets(),
-        )
+        return public_cockpit_value({
+            'status': status,
+            'source': source,
+            'degraded_reason': degraded_reason,
+            'operator_configured': self._operator_configured,
+            'summary': summary,
+            'report_handoffs': handoffs,
+            'diagnoses': diagnoses,
+            'scorecards': scorecards,
+            'tactics': tactics,
+            'receipts': receipts,
+            'blackboard': bb_dict,
+            'gain_attribution': bb_dict.get('gain_breakdown'),
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -6737,7 +6320,7 @@ class CockpitAggregator:
         *,
         factory_adapter: FactoryLoopAdapter,
         lab_adapter: LabBridgeAdapter,
-        rsi_adapter: RsiBridgeAdapter,
+        rsi_adapter: SparkRsiBridgeAdapter,
         slot_registry: SlotRegistry | None = None,
         continuous_controller: ContinuousRunController | None = None,
         deployment_context: dict[str, Any] | None = None,
@@ -6972,6 +6555,143 @@ class CockpitAggregator:
                           and (not lr.get('run_id') or d.get('run_id') == lr['run_id'])]
             lineages.append(_attach_rsi_and_build(lrid, None, None, None, chain_dels, [lr]))
 
+        # Pass 5: Spark RSI Lineage Nodes & Verification Receipts (9048bad8d -> waves -> champion)
+        spark_bb = rsi_data.get('blackboard') if isinstance(rsi_data.get('blackboard'), dict) else {}
+        spark_b2 = spark_bb.get('block2_lineage') if isinstance(spark_bb.get('block2_lineage'), dict) else {}
+        spark_nodes = [n for n in (spark_b2.get('nodes') or []) if isinstance(n, dict) and n.get('node_id')]
+        spark_receipts = {
+            str(r.get('candidate_id')): r
+            for r in (rsi_data.get('receipts') or spark_bb.get('receipts') or [])
+            if isinstance(r, dict) and r.get('candidate_id')
+        }
+        spark_champion_id = str(spark_b2.get('champion_node_id') or '')
+        existing_del_ids = {str(d.get('delivery_id') or '') for d in deliveries}
+        spark_nodes_by_id = {str(n['node_id']): n for n in spark_nodes}
+
+        # Sort champion & newest nodes first so capsule_id searches resolve to active/winning lineage
+        ordered_spark_nodes = sorted(
+            spark_nodes,
+            key=lambda n: (
+                str(n.get('node_id')) == spark_champion_id,
+                str(n.get('verdict')) == 'L3_PASS',
+                float(n.get('created_at') or 0.0),
+            ),
+            reverse=True,
+        )
+
+        for snode in ordered_spark_nodes:
+            nid = str(snode['node_id'])
+            verdict = str(snode.get('verdict') or '')
+            scores = snode.get('scores') if isinstance(snode.get('scores'), dict) else {}
+            flags = snode.get('flags') if isinstance(snode.get('flags'), dict) else {}
+            rec = spark_receipts.get(nid) or {}
+            rec_sha = str(rec.get('receipt_sha256') or '')
+            bin_sha = str(snode.get('binary_sha256') or rec.get('binary_sha256') or '')
+            diff_sha = str(snode.get('diff_sha256') or '')
+            capsule_id = str(snode.get('capsule_id') or '')
+            wave_id = str(snode.get('wave_id') or '')
+            tok_s = scores.get('tok_s')
+
+            s_del_list: list[dict[str, Any]] = []
+            if verdict != 'BASELINE' and not flags.get('l0_pruned') and not flags.get('l1_pruned'):
+                del_id = f'spark_rsi:{nid}'
+                s_del = build_delivery_record(
+                    delivery_id=del_id,
+                    node_id=nid,
+                    candidate_id=nid,
+                    task_id=f'spark_rsi:{wave_id}' if wave_id else 'spark_rsi',
+                    run_id=wave_id or None,
+                    plan_id=capsule_id or None,
+                    delivered_at=snode.get('created_at'),
+                    release_digest=bin_sha or diff_sha or None,
+                    lab_request_id=f'spark-l3:{nid}' if rec_sha else f'spark-l2:{nid}',
+                    lab_state='reported',
+                    report_sha256=rec_sha or bin_sha or None,
+                    verdict='accepted' if verdict == 'L3_PASS' else 'rejected',
+                    valid=True if (verdict in {'L3_PASS', 'L3_FAIL'} or isinstance(tok_s, (int, float))) else None,
+                    metrics=dict(scores),
+                    winner=(nid == spark_champion_id and verdict == 'L3_PASS'),
+                )
+                s_del_list.append(s_del)
+                if del_id not in existing_del_ids:
+                    deliveries.append(s_del)
+                    existing_del_ids.add(del_id)
+
+            # Trace ancestor chain from baseline_9048bad8d -> ... -> nid for timeline & anchors
+            anc_chain: list[dict[str, Any]] = []
+            cur_n: dict[str, Any] | None = snode
+            seen_anc: set[str] = set()
+            while cur_n is not None and str(cur_n.get('node_id') or '') not in seen_anc:
+                cid_cur = str(cur_n['node_id'])
+                seen_anc.add(cid_cur)
+                anc_chain.append(cur_n)
+                pid_cur = str(cur_n.get('parent_id') or '')
+                cur_n = spark_nodes_by_id.get(pid_cur) if pid_cur else None
+            anc_chain.reverse()
+
+            s_timeline: list[dict[str, Any]] = []
+            for hop_n in anc_chain:
+                hn_id = str(hop_n.get('node_id') or '')
+                hn_verdict = str(hop_n.get('verdict') or '')
+                hn_tok = (hop_n.get('scores') or {}).get('tok_s') if isinstance(hop_n.get('scores'), dict) else None
+                tok_txt = f' ({float(hn_tok):.2f} tok/s)' if isinstance(hn_tok, (int, float)) else ''
+                s_timeline.append({
+                    'loop': 'factory' if hn_verdict == 'BASELINE' else 'rsi',
+                    'stage': 'baseline' if hn_verdict == 'BASELINE' else str(hop_n.get('wave_id') or 'evolution'),
+                    'event': f"{hn_id} · {hn_verdict}{tok_txt}",
+                    'ref_id': str(hop_n.get('diff_sha256') or hop_n.get('binary_sha256') or hn_id),
+                    'timestamp': parse_timestamp(hop_n.get('created_at')),
+                })
+            if rec:
+                s_timeline.append({
+                    'loop': 'lab',
+                    'stage': 'l3_oracle',
+                    'event': f"L3 Quality Receipt · {rec.get('verdict')} (drop {rec.get('gsm8k_drop_pp')}pp, PPL× {rec.get('ppl_ratio')})",
+                    'ref_id': rec_sha or str(rec.get('receipt_id') or nid),
+                    'timestamp': parse_timestamp(rec.get('created_at')),
+                })
+
+            matched_handoffs = [
+                h for h in rsi_handoffs
+                if isinstance(h, dict) and str(h.get('candidate_id') or h.get('node_id') or '') == nid
+            ]
+            matched_diags = [
+                dg for dg in rsi_diagnoses
+                if isinstance(dg, dict) and nid in (dg.get('evidence_node_ids') or [])
+            ]
+            extra_anchors = [str(spark_b2.get('baseline_commit') or '9048bad8d')]
+            if capsule_id and '.' in capsule_id:
+                extra_anchors.append(capsule_id.split('.')[-1])
+                extra_anchors.append(capsule_id.split('.')[-1].removeprefix('build_'))
+
+            enriched_node = {
+                **snode,
+                **({'receipt_sha256': rec_sha} if rec_sha else {}),
+            }
+            lineages.append(
+                build_lineage_chain(
+                    lineage_id=nid,
+                    plan={'id': capsule_id, 'state': verdict} if capsule_id else None,
+                    scheduler_run={'run_id': wave_id, 'task_id': f'spark_rsi:{wave_id}', 'created_at': snode.get('created_at')} if wave_id else None,
+                    deliveries=s_del_list,
+                    lab_requests=(
+                        [{
+                            'request_id': f'spark-l3:{nid}',
+                            'state': 'reported',
+                            'outcome': 'completed' if verdict == 'L3_PASS' else 'failed',
+                            'report_sha256': rec_sha or bin_sha,
+                            'target_id': 'spark-gb10',
+                        }]
+                        if (rec or bin_sha) else []
+                    ),
+                    rsi_handoffs=matched_handoffs,
+                    diagnoses=matched_diags,
+                    timeline=s_timeline,
+                    extra_anchors=extra_anchors,
+                    spark_rsi_node=enriched_node,
+                )
+            )
+
         return deliveries, lineages
 
     def snapshot(self, *, now_ts: float | None = None) -> dict[str, Any]:
@@ -7026,10 +6746,28 @@ class CockpitAggregator:
 
         needle = ref_id.strip()
         needle_l = needle.lower()
+        # Pass 1: exact lineage_id match
+        for chain in lineages:
+            if str(chain.get('lineage_id') or '').lower() == needle_l:
+                return public_cockpit_value(chain, extra_secrets=self._all_secrets())
+        # Pass 2: exact primary anchor match (node_id, binary_sha256, diff_sha256, receipt_sha256, baseline commit)
+        for chain in lineages:
+            primaries = [str(a) for a in (chain.get('primary_anchors') or []) if a]
+            if any(a.lower() == needle_l for a in primaries):
+                return public_cockpit_value(chain, extra_secrets=self._all_secrets())
+        # Pass 3: exact full anchor match (capsule_id, parent_id, wave_id, etc.)
         for chain in lineages:
             anchors = [str(a) for a in (chain.get('anchors') or []) if a]
-            if needle in anchors or any(a.lower() == needle_l for a in anchors):
+            if any(a.lower() == needle_l for a in anchors):
                 return public_cockpit_value(chain, extra_secrets=self._all_secrets())
-            if len(needle) >= 6 and any(a.lower().startswith(needle_l) or needle_l in a.lower() for a in anchors):
-                return public_cockpit_value(chain, extra_secrets=self._all_secrets())
+        # Pass 4: prefix / substring match (>= 6 chars), preferring primary anchors before secondary anchors
+        if len(needle) >= 6:
+            for chain in lineages:
+                primaries = [str(a) for a in (chain.get('primary_anchors') or []) if a]
+                if any(a.lower().startswith(needle_l) or needle_l in a.lower() for a in primaries):
+                    return public_cockpit_value(chain, extra_secrets=self._all_secrets())
+            for chain in lineages:
+                anchors = [str(a) for a in (chain.get('anchors') or []) if a]
+                if any(a.lower().startswith(needle_l) or needle_l in a.lower() for a in anchors):
+                    return public_cockpit_value(chain, extra_secrets=self._all_secrets())
         return None

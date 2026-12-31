@@ -1,6 +1,6 @@
 """Offline Cockpit admission and deterministic Factory agent replay."""
 
-from test_cockpit_tailnet_server import create_cockpit_app
+from deploy.factory.cockpit_tailnet_server import create_cockpit_app
 from fastapi.testclient import TestClient
 import pytest
 

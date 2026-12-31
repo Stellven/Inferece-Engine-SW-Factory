@@ -45,7 +45,7 @@ def cockpit_client(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from deploy.factory.cockpit_tailnet_server import create_cockpit_app
-    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController, LabBridgeAdapter, RsiBridgeAdapter
+    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController, LabBridgeAdapter, SparkRsiBridgeAdapter
 
     wave = tmp_path / "fixture-wave"
     wave.mkdir()
@@ -65,7 +65,7 @@ def cockpit_client(tmp_path, monkeypatch):
     monkeypatch.setattr(LabBridgeAdapter, "collect", lambda *args, **kwargs: {
         "status": "live", "source": "UX fixture", "summary": {}, "requests": [],
     })
-    monkeypatch.setattr(RsiBridgeAdapter, "get_status", lambda _: {
+    monkeypatch.setattr(SparkRsiBridgeAdapter, "get_status", lambda _: {
         "status": "live", "source": "UX fixture", "summary": {}, "diagnoses": [],
         "report_handoffs": [],
     })

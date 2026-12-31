@@ -251,18 +251,18 @@ export function LineageRelayDrawer({
           </div>
         </div>
 
-        {/* Row 5: RSI Observer RO Handoff */}
+        {/* Row 5: Spark RSI Blackboard Receipt */}
         <div
           className={`ck-lineage-item ${rowCls(5, 5, 2, isMatch(receiptSha))}`}
-          onClick={() => onNavigate('rsi', 'observer')}
+          onClick={() => onNavigate('rsi')}
         >
           <span className="ck-lin-badge" style={{ background: '#f5f3ff', color: '#6d28d9' }}>
-            RSI OBS
+            RSI L3
           </span>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
               <span>
-                <strong>{receiptSha ? 'Observer Report Handoff' : 'Observer RO Report Sync'}</strong>
+                <strong>{receiptSha ? 'L3 Verification Receipt' : 'Blackboard Receipt Sync'}</strong>
                 {receiptSha ? (
                   <>
                     {' '}
@@ -290,29 +290,29 @@ export function LineageRelayDrawer({
             </div>
             <div style={{ color: '#64748b' }}>
               {receiptSha
-                ? 'Air-gapped RO verified & reconciled (compareSealedArms)'
-                : `RSI Observer (${snapshot?.kpi.rsi.status ?? 'offline'}) awaiting report receipt`}
+                ? '368-case GSM8K + PPL oracle receipt projected on Blackboard'
+                : `Spark RSI (${snapshot?.kpi.rsi.mode ?? 'IDLE'}) awaiting L3 verification receipt`}
             </div>
           </div>
         </div>
 
-        {/* Row 6: RSI Orchestrator / Iterator */}
+        {/* Row 6: Spark RSI Tactics & Outbox */}
         <div
           className={`ck-lineage-item ${rowCls(6, 7, 2, isMatch(diagKey))}`}
-          onClick={() => onNavigate('rsi', s === 7 ? 'iterator' : 'orchestrator')}
+          onClick={() => onNavigate('rsi')}
         >
           <span className="ck-lin-badge" style={{ background: '#f5f3ff', color: '#6d28d9' }}>
-            {s === 7 ? 'RSI ITER' : 'RSI ORCH'}
+            {s === 7 ? 'OUTBOX' : 'TACTICS'}
           </span>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
               <span>
                 <strong>
                   {diagKey
-                    ? `Diagnosis Linked (${diagKey})`
+                    ? `Tactic Linked (${diagKey})`
                     : s === 7
-                      ? 'Iterator & A2–A4 Slots'
-                      : 'Diagnosis & Next-Gen Iteration'}
+                      ? 'Argmax Selector & Outbox'
+                      : 'Tactics Ledger & Scorecard'}
                 </strong>
               </span>
               <button
@@ -324,13 +324,13 @@ export function LineageRelayDrawer({
                 }}
               >
                 <FileText size={10} aria-hidden />
-                <span>{s === 7 ? 'slots.json' : 'diagnosis.json'}</span>
+                <span>{s === 7 ? 'outbox.json' : 'tactics.json'}</span>
               </button>
             </div>
             <div style={{ color: diagKey ? '#6d28d9' : '#94a3b8', fontWeight: diagKey ? 650 : 500 }}>
               {diagKey
-                ? selectedPoint?.rsi_driver?.summary ?? 'Grounded diagnosis linked to Lab report'
-                : `Autonomy ${snapshot?.kpi.rsi.autonomy_level ?? 'A0'} · ${snapshot?.kpi.rsi.mode ?? 'Manual'} governance`}
+                ? selectedPoint?.rsi_driver?.summary ?? 'Hardware lesson anchored to verified node'
+                : `Spark RSI ${snapshot?.kpi.rsi.phase ?? snapshot?.kpi.rsi.mode ?? 'IDLE'} · ${snapshot?.kpi.rsi.tactic_count ?? snapshot?.kpi.rsi.diagnosis_count ?? 0} tactics`}
             </div>
           </div>
         </div>
@@ -352,15 +352,15 @@ export function LineageRelayDrawer({
             }}
           >
             <span style={{ fontSize: 11, color: '#4c1d95' }}>
-              <strong>{pendingApprovals} RSI Proposal{pendingApprovals > 1 ? 's' : ''} Pending</strong> in Orchestrator
+              <strong>{pendingApprovals} Outbox Command{pendingApprovals > 1 ? 's' : ''} Unacked</strong>
             </span>
             <button
               type="button"
               className="ck-btn ck-btn-l3"
               style={{ padding: '4px 10px', fontSize: 10.5 }}
-              onClick={() => onNavigate('rsi', 'orchestrator')}
+              onClick={() => onNavigate('rsi')}
             >
-              Review →
+              Inspect →
             </button>
           </div>
         )}
@@ -371,7 +371,7 @@ export function LineageRelayDrawer({
           <button type="button" className="ck-btn ck-btn-l2" style={{ flex: 1 }} onClick={() => onNavigate('lab', 'split')}>
             Lab
           </button>
-          <button type="button" className="ck-btn ck-btn-l3" style={{ flex: 1 }} onClick={() => onNavigate('rsi', 'deck')}>
+          <button type="button" className="ck-btn ck-btn-l3" style={{ flex: 1 }} onClick={() => onNavigate('rsi')}>
             RSI
           </button>
         </div>

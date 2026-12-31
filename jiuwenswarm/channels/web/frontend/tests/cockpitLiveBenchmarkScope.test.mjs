@@ -246,8 +246,8 @@ test('LiveBenchmarkingPage renders LFM2.5-24B-A2B and Qwen3-14B-Custom observati
   const decodeCard = container.querySelector('[data-testid="scorecard-decode"]');
   assert.match(decodeCard?.textContent ?? '', /284\.50 tok\/s/, 'decode scorecard must show LFM2.5-24B-A2B throughput instead of hiding it');
 
-  const thrSvg = container.querySelector('[data-testid="throughput-roofline-svg"]');
-  assert.equal(thrSvg?.querySelectorAll('[data-roofline-marker]').length, 1, 'Roofline SVG must plot LFM2.5-24B-A2B candidate');
+  const thrSvg = container.querySelector('[data-testid="natural-throughput-svg"]');
+  assert.equal(thrSvg?.querySelectorAll('[data-natural-marker]').length, 1, 'Natural Throughput SVG must plot LFM2.5-24B-A2B candidate');
 
   const modelSelect = container.querySelector('[data-testid="factory-runs-benchmark-model-select"]');
   assert.ok(modelSelect, 'Model scope selector should render for multi-model switching');
@@ -265,7 +265,7 @@ test('LiveBenchmarkingPage renders LFM2.5-24B-A2B and Qwen3-14B-Custom observati
     nativeSelectSetter.call(modelSelect, '*');
     modelSelect.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
   });
-  assert.equal(thrSvg?.querySelectorAll('[data-roofline-marker]').length, 2, 'selecting All models must plot both LFM2.5 and Qwen3 candidates');
+  assert.equal(thrSvg?.querySelectorAll('[data-natural-marker]').length, 2, 'selecting All models must plot both LFM2.5 and Qwen3 candidates');
 
   await act(async () => {
     root.unmount();

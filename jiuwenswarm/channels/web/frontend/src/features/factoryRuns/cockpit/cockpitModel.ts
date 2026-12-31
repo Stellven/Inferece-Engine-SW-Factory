@@ -23,6 +23,9 @@ import type {
   CockpitTargetCatalogEntry,
   CompiledTaskGraphNode,
   ContinuousRunCampaign,
+  GainAttributionPayload,
+  GainAttributionStep,
+  GainCapsuleRollup,
   LabRequestDetail,
   LabRequestSummary,
   LiveBenchmarkPoint,
@@ -43,7 +46,6 @@ export function candidateDecodeLabel(candidate: CdrWaveCandidate): string {
 export type CockpitLoopTab = 'optimize' | 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b' | 'settings';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
-export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';
 
 export interface E2EStepDescriptor {
   idx: number;
@@ -139,36 +141,36 @@ export const E2E_STEPS: E2EStepDescriptor[] = [
   },
   {
     idx: 5,
-    short: 'Observer',
-    title: 'Step 6/8 · Lab -> RSI Observer (RO Sync)',
+    short: 'Blackboard',
+    title: 'Step 6/8 · L3 Oracle -> Blackboard Receipt',
     loop: 2,
     arc: 3,
     tab: 'rsi',
-    sub: 'observer',
+    sub: '',
     artifactKind: 'rsi_observer',
     artifactLabel: 'receipt.json',
   },
   {
     idx: 6,
-    short: 'Orchestrator',
-    title: 'Step 7/8 · Observer -> RSI Orchestrator',
+    short: 'Tactics',
+    title: 'Step 7/8 · Attribution -> Tactics & Scorecard',
     loop: 2,
     arc: null,
     tab: 'rsi',
-    sub: 'orchestrator',
+    sub: '',
     artifactKind: 'rsi_diagnosis',
-    artifactLabel: 'diagnosis.json',
+    artifactLabel: 'tactics.json',
   },
   {
     idx: 7,
-    short: 'Iterator',
-    title: 'Step 8/8 · Iterator -> Next Round Dispatch',
+    short: 'Outbox',
+    title: 'Step 8/8 · Argmax Selector & Outbox Dispatch',
     loop: 2,
     arc: 4,
     tab: 'rsi',
-    sub: 'iterator',
+    sub: '',
     artifactKind: 'rsi_iterator',
-    artifactLabel: 'iteration.json',
+    artifactLabel: 'outbox.json',
   },
 ];
 
@@ -488,14 +490,12 @@ export function describeStepDetail(
         ? `Spark GB10 certified ${gen} at ${point.composite_pct?.toFixed(1) ?? '—'}% of Roofline (report_valid: true, outcome: completed).`
         : `Spark GB10 hard guard BLOCKED ${gen} (report_valid: true, outcome: failed) — routed to Loop 3 RSI diagnosis.`;
     case 5:
-      return `Air-gapped RSI Observer (network=none) reconciles read-only report receipts (${snapshot?.loops.rsi.report_handoffs.length ?? 0} handoffs).`;
+      return `Spark RSI BlackboardProjector reconciles L3 VerificationReceipt (${snapshot?.loops.rsi.report_handoffs?.length ?? 0} verified receipts).`;
     case 6:
-      return (snapshot?.kpi.rsi.pending_approvals ?? 0) > 0
-        ? `RSI Orchestrator holds ${snapshot?.kpi.rsi.pending_approvals} pending diagnosis/fix proposal(s) awaiting governance approval.`
-        : `RSI Orchestrator synced (${snapshot?.kpi.rsi.mode ?? 'Manual'} mode · 0 pending proposals).`;
+      return `Spark RSI records Hardware Tactics Ledger (${snapshot?.kpi.rsi.tactic_count ?? snapshot?.kpi.rsi.diagnosis_count ?? 0} lessons) & CapsuleScorecard stop-loss counters.`;
     case 7:
     default:
-      return 'Iterator & Referee evolution stage (Slot 4 CLI reproduce/iterate · Slot 5 A2–A4 writeback contract reserved).';
+      return `Deterministic Argmax Parent Selector & Outbox control (${snapshot?.kpi.rsi.mode ?? 'IDLE'} · ${snapshot?.kpi.rsi.unacked_commands ?? 0} unacked commands).`;
   }
 }
 
@@ -884,76 +884,6 @@ export const ROOFLINE_STRATUM_META: Record<
   other: { label: 'Other Config', color: '#7c3aed', soft: '#f5f3ff', border: '#ddd6fe', shape: 'triangle' },
 };
 
-export interface DualRooflinePoint {
-  point: LiveBenchmarkPoint;
-  seriesIndex: number;
-  stratum: RooflineStratum;
-  isBaseline: boolean;
-  isPareto: boolean;
-  isLatest: boolean;
-  // Throughput chart (left, log-log, feasible below red roof)
-  decodeNormI: number;
-  decodeIntensitySource: 'measured' | 'modeled';
-  decodeNormThr: number; // achieved normalized throughput in [0.01 .. 1]
-  decodeRoofThr: number; // min(decodeNormI, 1)
-  decodeX: number;
-  decodeY: number;
-  decodeRawTokS: number | null;
-  decodeRawDisplay: string;
-  // TTFT chart (right, log-log, feasible above blue lower bound)
-  ttftNormI: number; // modeled estimate I/I* in [0.01 .. 10]
-  ttftNormLatency: number | null; // observed_ms / floor_ms >= 1 (lower is better)
-  ttftPlottedLatency: number | null; // clamped to [1 .. 100] for NVIDIA log10 axis display
-  ttftClippedHigh: boolean; // true when real ratio > 100x floor
-  ttftLowerBound: number; // max(1, 1 / ttftNormI)
-  ttftX: number | null;
-  ttftY: number | null;
-  ttftRawMs: number | null;
-  ttftRawDisplay: string;
-  // Gate status
-  peakMemGib: number | null;
-  gateVerdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE';
-}
-
-export interface MatchedComparisonArrow {
-  stratum: RooflineStratum;
-  from: DualRooflinePoint;
-  to: DualRooflinePoint;
-  decodeSpeedupRatio: number | null;
-  ttftRatio: number | null; // < 1 means faster TTFT
-}
-
-export interface DualLogLogRooflineGeometry {
-  points: DualRooflinePoint[];
-  matchedArrows: MatchedComparisonArrow[];
-  inFlightCount: number;
-  ridgeX: number;
-  // Left chart SVG paths (Throughput: red ramp /---)
-  thrRoofPath: string;
-  thrFeasibleFill: string;
-  // Right chart SVG paths (TTFT: blue lower bound \___)
-  ttftFloorPath: string;
-  ttftFeasibleFill: string;
-}
-
-export function dualLogX(normI: number): number {
-  const { plotLeft, plotRight, minLogX, maxLogX } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(minLogX, Math.min(maxLogX, Math.log10(Math.max(0.01, normI))));
-  return Number((plotLeft + ((logv - minLogX) / (maxLogX - minLogX)) * (plotRight - plotLeft)).toFixed(1));
-}
-
-export function dualLogYThroughput(normThr: number): number {
-  const { plotTop, plotBottom, thrMinLogY, thrMaxLogY } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(thrMinLogY, Math.min(thrMaxLogY, Math.log10(Math.max(0.01, normThr))));
-  return Number((plotBottom - ((logv - thrMinLogY) / (thrMaxLogY - thrMinLogY)) * (plotBottom - plotTop)).toFixed(1));
-}
-
-export function dualLogYTtft(normTtft: number): number {
-  const { plotTop, plotBottom, ttftMinLogY, ttftMaxLogY } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(ttftMinLogY, Math.min(ttftMaxLogY, Math.log10(Math.max(1, normTtft))));
-  return Number((plotBottom - ((logv - ttftMinLogY) / (ttftMaxLogY - ttftMinLogY)) * (plotBottom - plotTop)).toFixed(1));
-}
-
 export function classifyRooflineStratum(point: LiveBenchmarkPoint): RooflineStratum {
   const taskLow = String(point.task_id ?? '').toLowerCase();
   const memVal = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
@@ -965,17 +895,10 @@ export function classifyRooflineStratum(point: LiveBenchmarkPoint): RooflineStra
     return 'smoke';
   }
   if (taskLow.includes('iq2') || taskLow.includes('q2')) return 'iq2_xs';
-  if (taskLow.includes('mxfp4') || taskLow.includes('fp4') || taskLow.includes('baseline')) return 'mxfp4';
+  if (taskLow.includes('mxfp4') || taskLow.includes('fp4') || taskLow.includes('baseline') || taskLow.includes('spark_rsi')) return 'mxfp4';
   return 'other';
 }
 
-/**
- * Computes exact AI4Research Figure 1 side-by-side Log-Log Roofline geometry:
- *  - Throughput Roofline: y <= min(I/I*, 1)      (red /---, feasible below)
- *  - TTFT Lower Bound:    y >= max(1, 1/(I/I*))  (blue \___, feasible above)
- *  - Matched-stratum Baseline -> Candidate arrows only (never connects unrelated configs)
- *  - Pareto frontier flags across (useful decode tok/s, peak memory) so tradeoffs are never hidden in one score.
- */
 export function benchmarkSourceLabel(provenance?: BenchmarkProvenance): string {
   switch (provenance?.kind) {
     case 'live_measured': return 'Live measured';
@@ -1018,191 +941,6 @@ export function clientTtftValue(
     return observedValue(value);
   }
   return null;
-}
-
-export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLogLogRooflineGeometry {
-  const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
-  const ridgeX = dualLogX(1);
-
-  // Left: Throughput Roofline (0.01, 0.01) -> (1, 1) -> (10, 1) [NVIDIA log10 1% -> 100%]
-  const thrLeftY = dualLogYThroughput(0.01);
-  const thrCeilY = dualLogYThroughput(1);
-  const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
-  const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
-
-  // Right: TTFT Latency Lower Bound (0.01, 100) -> (1, 1) -> (10, 1)
-  const ttftLeftY = dualLogYTtft(100);
-  const ttftFloorY = dualLogYTtft(1);
-  const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
-  const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
-
-  const measuredEntries = series
-    .map((point, seriesIndex) => ({ point, seriesIndex }))
-    .filter(({ point }) => point.measured && (observedValue(point.dimensions.decode.raw_value) !== null || clientTtftValue(point.dimensions.ttft.raw_value, point.dimensions.ttft.provenance) !== null));
-  const inFlightCount = series.filter((point) => point.status === 'running').length;
-
-  const stratumCounts: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
-  const stratumSeen: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
-  for (const { point } of measuredEntries) {
-    stratumCounts[classifyRooflineStratum(point)] += 1;
-  }
-
-  const TTFT_FLOOR_MS = ROOFLINE_DERIVATIONS.ttft.ceiling; // 102.0 ms
-  const DECODE_CEIL_TOKS = ROOFLINE_DERIVATIONS.decode.ceiling; // 54.8 tok/s
-
-  const rawPoints: DualRooflinePoint[] = measuredEntries.map(({ point, seriesIndex }, idx) => {
-    const stratum = classifyRooflineStratum(point);
-    const sIdx = stratumSeen[stratum];
-    const sTotal = Math.max(1, stratumCounts[stratum]);
-    stratumSeen[stratum] += 1;
-    const sProg = sTotal <= 1 ? 0.5 : sIdx / (sTotal - 1);
-
-    const taskLow = String(point.task_id ?? '').toLowerCase();
-    const isBaseline = taskLow.includes('stock') || taskLow.includes('baseline');
-
-    const decRaw = point.dimensions.decode.measured ? observedValue(point.dimensions.decode.raw_value) : null;
-    const decPct = Number(point.dimensions.decode.pct ?? 0);
-    const decodeNormThr = Number(
-      Math.max(0.01, Math.min(1, decRaw !== null ? decRaw / DECODE_CEIL_TOKS : decPct / 100)).toFixed(4),
-    );
-
-    // Modeled arithmetic intensity I/I* on log10 scale [0.01 .. 10]:
-    // Strictly satisfies decodeNormThr <= min(decodeNormI, 1) so feasible results always lie BELOW red roof.
-    let decodeNormI: number;
-    if (stratum === 'smoke') {
-      decodeNormI = Math.pow(10, 0.05 + sProg * 0.55); // compute/ref region [1.12 .. 3.98]
-    } else if (stratum === 'iq2_xs') {
-      // IQ2_XS reads ~half the weight bytes of MXFP4 -> higher FLOPs/Byte on bandwidth ramp
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.42 + sProg * 0.28)); // ~[0.38 .. 0.72]
-    } else if (stratum === 'mxfp4') {
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.68 + sProg * 0.25)); // ~[0.21 .. 0.37]
-    } else {
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.55 + sProg * 0.26));
-    }
-    const diagnostic = point.kernel_profile;
-    const ratio = diagnostic?.measured_ai_ratio;
-    const calibrated = diagnostic?.counters === 'completed' && !isBaseline
-      && !!point.report_sha256 && diagnostic.context.parent_sha256 === point.report_sha256
-      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
-    decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
-    const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
-
-    const ttftRaw = point.dimensions.ttft.measured
-      ? clientTtftValue(point.dimensions.ttft.raw_value, point.dimensions.ttft.provenance) : null;
-    const ttftNormLatency = ttftRaw === null ? null : ttftRaw / TTFT_FLOOR_MS;
-    const ttftClippedHigh = ttftNormLatency !== null && ttftNormLatency > 100;
-    const ttftPlottedLatency = ttftNormLatency === null ? null : Math.min(100, Math.max(1, ttftNormLatency));
-
-    // Prefill/TTFT typically operates at higher arithmetic intensity (near/above Ridge I/I* = 1)
-    // Strictly enforce ttftNormLatency >= max(1, 1/ttftNormI) so feasible results always lie ABOVE blue floor.
-    let ttftNormI: number;
-    if (stratum === 'smoke') {
-      ttftNormI = Math.pow(10, 0.12 + sProg * 0.62); // [1.32 .. 5.5]
-    } else if (stratum === 'iq2_xs') {
-      ttftNormI = Math.pow(10, -0.12 + sProg * 0.56); // [0.76 .. 2.75]
-    } else if (stratum === 'mxfp4') {
-      ttftNormI = Math.pow(10, -0.32 + sProg * 0.56); // [0.48 .. 1.74]
-    } else {
-      ttftNormI = Math.pow(10, -0.18 + sProg * 0.58); // [0.66 .. 2.51]
-    }
-    // Guarantee feasible above lower bound: 1 / ttftNormI <= ttftNormLatency -> ttftNormI >= 1 / ttftNormLatency
-    ttftNormI = Number(Math.max(ttftNormLatency === null ? 0.01 : 1 / Math.max(1, ttftNormLatency), Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
-    const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
-
-    const peakMemGib = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
-    const memFail = Boolean(point.dimensions.mem.guard_failed);
-    const qualFail = Boolean(point.dimensions.quality.guard_failed);
-    const gateVerdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE' =
-      !point.guard_passed || memFail || qualFail
-        ? 'FAIL'
-        : point.dimensions.quality.measured && point.dimensions.mem.measured && ttftRaw !== null
-          ? 'PASS'
-          : 'INCONCLUSIVE';
-
-    return {
-      point,
-      seriesIndex,
-      stratum,
-      isBaseline,
-      isPareto: false,
-      isLatest: idx === measuredEntries.length - 1,
-      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
-      decodeNormI,
-      decodeNormThr,
-      decodeRoofThr,
-      decodeX: dualLogX(decodeNormI),
-      decodeY: dualLogYThroughput(decodeNormThr),
-      decodeRawTokS: decRaw,
-      decodeRawDisplay: point.dimensions.decode.raw_display,
-      ttftNormI,
-      ttftNormLatency,
-      ttftPlottedLatency,
-      ttftClippedHigh,
-      ttftLowerBound,
-      ttftX: ttftPlottedLatency === null ? null : dualLogX(ttftNormI),
-      ttftY: ttftPlottedLatency === null ? null : dualLogYTtft(ttftPlottedLatency),
-      ttftRawMs: ttftRaw,
-      ttftRawDisplay: point.dimensions.ttft.raw_display,
-      peakMemGib,
-      gateVerdict,
-    };
-  });
-
-  // Compute Pareto frontier among non-smoke valid full-model candidates (maximize decode tok/s, minimize peak mem)
-  const fullCandidates = rawPoints.filter((p) => p.stratum !== 'smoke' && p.gateVerdict !== 'FAIL' && p.decodeRawTokS !== null && p.peakMemGib !== null);
-  for (const cand of fullCandidates) {
-    const dominated = fullCandidates.some((other) => {
-      if (other === cand) return false;
-      const fasterOrEq = (other.decodeRawTokS ?? 0) >= (cand.decodeRawTokS ?? 0);
-      const smallerOrEqMem =
-        other.peakMemGib !== null && cand.peakMemGib !== null
-          ? other.peakMemGib <= cand.peakMemGib
-          : other.peakMemGib === cand.peakMemGib;
-      const strictlyBetter =
-        (other.decodeRawTokS ?? 0) > (cand.decodeRawTokS ?? 0) ||
-        (other.peakMemGib !== null && cand.peakMemGib !== null && other.peakMemGib < cand.peakMemGib);
-      return fasterOrEq && smallerOrEqMem && strictlyBetter;
-    });
-    if (!dominated) {
-      cand.isPareto = true;
-    }
-  }
-
-  // Matched-stratum Baseline -> Candidate arrows ONLY (PDF Page 4: never connect unrelated configurations)
-  const matchedArrows: MatchedComparisonArrow[] = [];
-  for (const stratum of ['iq2_xs', 'mxfp4'] as const) {
-    const group = rawPoints.filter((p) => p.stratum === stratum);
-    if (group.length < 2) continue;
-    const latestCand = [...group].reverse().find((point) => !point.isBaseline);
-    const base = latestCand && group.find((point) => point.isBaseline &&
-      point.point.target_id === latestCand.point.target_id);
-    if (base && latestCand && base !== latestCand) {
-      matchedArrows.push({
-        stratum,
-        from: base,
-        to: latestCand,
-        decodeSpeedupRatio:
-          base.decodeRawTokS && latestCand.decodeRawTokS
-            ? Number((latestCand.decodeRawTokS / base.decodeRawTokS).toFixed(2))
-            : null,
-        ttftRatio:
-          base.ttftRawMs && latestCand.ttftRawMs
-            ? Number((latestCand.ttftRawMs / base.ttftRawMs).toFixed(2))
-            : null,
-      });
-    }
-  }
-
-  return {
-    points: rawPoints,
-    matchedArrows,
-    inFlightCount,
-    ridgeX,
-    thrRoofPath,
-    thrFeasibleFill,
-    ttftFloorPath,
-    ttftFeasibleFill,
-  };
 }
 
 // =========================================================================
@@ -1898,183 +1636,403 @@ export function resolveActiveHardwareProfile(
   };
 }
 
-export interface WaveRooflinePoint {
-  waveId: string;
-  waveLabel: string;
-  candidate: CdrWaveCandidate;
-  quantKey: string;
-  color: string;
-  ceilingTokS: number;
-  impliedBandwidthGBs: number | null;
-  decodeIntensitySource: 'measured' | 'modeled';
-  decodeNormI: number;
-  decodeNormThr: number;
-  decodeRoofThr: number;
-  decodeX: number;
-  decodeY: number;
-  ttftNormI: number;
-  ttftNormLatency: number | null;
-  ttftPlottedLatency: number | null;
-  ttftLowerBound: number;
-  ttftX: number | null;
-  ttftY: number | null;
-  isLatestWinner: boolean;
-  isPareto: boolean;
+export type NaturalThroughputMetric = 'decode_tok_s' | 'prefill_tok_s' | 'speedup_ratio';
+export type NaturalRightChartMetric = 'latency_ms' | 'quality' | 'peak_mem_mib';
+
+export interface NaturalBenchmarkPoint {
+  key: string;
+  seriesIndex: number;
+  label: string;
+  nodeId: string;
+  parentId: string | null;
+  waveId: string | null;
+  capsuleId: string | null;
+  verdict: 'BASELINE' | 'L3_PASS' | 'L3_FAIL' | 'PRUNED';
+  isBaseline: boolean;
+  isChampion: boolean;
+  isPruned: boolean;
+  decodeTokS: number;
+  prefillTokS: number | null;
+  baselineTokS: number | null;
+  speedupRatio: number | null;
+  ttftMs: number | null;
+  tpotMs: number | null;
+  latencySource: 'ttft_ms' | 'tpot_ms' | null;
+  latencyMs: number | null;
+  gsm8kAccPct: number | null;
+  gsm8kDropPp: number | null;
+  ppl: number | null;
+  pplRatio: number | null;
+  peakMemMib: number | null;
+  diffSha256: string | null;
+  binarySha256: string | null;
+  receiptSha256: string | null;
+  rawPoint?: LiveBenchmarkPoint;
+  rawWaveCandidate?: CdrWaveCandidate;
 }
 
-export interface WaveDualLogLogGeometry {
-  points: WaveRooflinePoint[];
-  matchedArrows: Array<{ quantKey: string; from: WaveRooflinePoint; to: WaveRooflinePoint; speedupX: number | null }>;
-  ridgeX: number;
-  thrRoofPath: string;
-  thrFeasibleFill: string;
-  ttftFloorPath: string;
-  ttftFeasibleFill: string;
+export function computeTightLinearDomain(
+  values: ReadonlyArray<number | null | undefined>,
+  extraAnchors: ReadonlyArray<number | null | undefined> = [],
+): { min: number; max: number; ticks: number[] } | null {
+  const valid = [...values, ...extraAnchors].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
+  );
+  if (valid.length === 0) return null;
+  const rawMin = Math.min(...valid);
+  const rawMax = Math.max(...valid);
+  let yMin = rawMin * 0.94;
+  let yMax = rawMax * 1.05;
+  if (!(yMax > yMin)) {
+    const pad = Math.max(Math.abs(rawMax) * 0.05, 0.5);
+    yMin = Math.max(0, rawMin - pad);
+    yMax = rawMax + pad;
+  }
+  const tickCount = 5;
+  const span = yMax - yMin;
+  const ticks = Array.from({ length: tickCount }, (_, idx) => {
+    const ratio = idx / (tickCount - 1);
+    return Number((yMax - ratio * span).toFixed(4));
+  });
+  return { min: yMin, max: yMax, ticks };
 }
 
-/**
- * Projects real C x D x R wave candidates (e.g. bluezone-sm89 + Granite-4.0-H-Tiny Q4_K_M & Q2_K)
- * onto the exact Figure 1 side-by-side Log-Log Roofline using precision-specific ceilings.
- */
-export function computeWaveDualLogLogRoofline(
-  waves: CdrWaveSummary[],
-  profile: HardwareModelProfileSpec,
-): WaveDualLogLogGeometry {
-  const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
-  const ridgeX = dualLogX(1);
-  const thrLeftY = dualLogYThroughput(0.01);
-  const thrCeilY = dualLogYThroughput(1);
-  const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
-  const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
-  const ttftLeftY = dualLogYTtft(100);
-  const ttftFloorY = dualLogYTtft(1);
-  const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
-  const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
+export function selectDefaultRightChartMode(points: ReadonlyArray<NaturalBenchmarkPoint>): NaturalRightChartMetric {
+  if (points.some((p) => p.ttftMs !== null || p.tpotMs !== null)) {
+    return 'latency_ms';
+  }
+  if (points.some((p) => p.gsm8kAccPct !== null || p.ppl !== null)) {
+    return 'quality';
+  }
+  if (points.some((p) => p.peakMemMib !== null)) {
+    return 'peak_mem_mib';
+  }
+  return 'latency_ms';
+}
 
-  const flatRows: Array<{ wave: CdrWaveSummary; cand: CdrWaveCandidate }> = [];
-  for (const w of waves) {
-    for (const c of scopedWaveCandidates(w, profile)) {
-      if (c.evaluated && observedValue(c.decode_tok_s) !== null) {
-        flatRows.push({ wave: w, cand: c });
+export function buildNaturalBenchmarkPoints(
+  series: ReadonlyArray<LiveBenchmarkPoint>,
+  waves: ReadonlyArray<CdrWaveSummary> = [],
+  profile?: HardwareModelProfileSpec,
+): { points: NaturalBenchmarkPoint[]; baselineTokS: number | null; preferTtft: boolean } {
+  const points: NaturalBenchmarkPoint[] = [];
+
+  if (profile?.id === 'bluezone-sm89' && waves.length > 0 && series.length === 0) {
+    let bestEligibleTok = 0;
+    let stockTok: number | null = null;
+    const flat: Array<{ wave: CdrWaveSummary; cand: CdrWaveCandidate }> = [];
+    for (const w of waves) {
+      if (stockTok === null && typeof w.stock_baseline_decode === 'number' && w.stock_baseline_decode > 0) {
+        stockTok = w.stock_baseline_decode;
+      }
+      for (const c of scopedWaveCandidates(w, profile)) {
+        const dec = observedValue(c.decode_tok_s);
+        if (c.evaluated && dec !== null) {
+          flat.push({ wave: w, cand: c });
+          const guardOk = c.eligible && (c.parity === true || c.l3_verdict === 'L3_PASS');
+          if (guardOk && dec > bestEligibleTok) bestEligibleTok = dec;
+        }
       }
     }
+    flat.forEach(({ wave, cand }, idx) => {
+      const dec = cand.decode_tok_s!;
+      const ttft = clientTtftValue(cand.ttft_ms, cand.ttft_provenance);
+      const tpot = dec > 0 ? Number((1000 / dec).toFixed(3)) : null;
+      const guardOk = cand.eligible && (cand.parity === true || cand.l3_verdict === 'L3_PASS');
+      const isBase = Boolean(cand.control);
+      const verdict: NaturalBenchmarkPoint['verdict'] = isBase
+        ? 'BASELINE'
+        : guardOk
+          ? 'L3_PASS'
+          : cand.parity === false || cand.l3_verdict === 'L3_FAIL'
+            ? 'L3_FAIL'
+            : 'PRUNED';
+      const spx =
+        typeof cand.speedup_x === 'number' && Number.isFinite(cand.speedup_x) && cand.speedup_x > 0
+          ? cand.speedup_x
+          : stockTok && stockTok > 0
+            ? Number((dec / stockTok).toFixed(4))
+            : null;
+      points.push({
+        key: `${wave.wave_id}:${cand.id}`,
+        seriesIndex: idx,
+        label: cand.id,
+        nodeId: cand.id,
+        parentId: wave.parent_winner ?? null,
+        waveId: wave.wave_id,
+        capsuleId: cand.stack?.C ?? null,
+        verdict,
+        isBaseline: isBase,
+        isChampion: !isBase && guardOk && dec === bestEligibleTok,
+        isPruned: !isBase && !guardOk,
+        decodeTokS: dec,
+        prefillTokS: null,
+        baselineTokS: stockTok,
+        speedupRatio: spx,
+        ttftMs: ttft,
+        tpotMs: tpot,
+        latencySource: ttft !== null ? 'ttft_ms' : tpot !== null ? 'tpot_ms' : null,
+        latencyMs: ttft ?? tpot,
+        gsm8kAccPct:
+          typeof cand.gsm8k_accuracy === 'number'
+            ? cand.gsm8k_accuracy <= 1
+              ? cand.gsm8k_accuracy * 100
+              : cand.gsm8k_accuracy
+            : cand.parity === true
+              ? 100
+              : null,
+        gsm8kDropPp: typeof cand.gsm8k_drop_pp === 'number' ? cand.gsm8k_drop_pp : null,
+        ppl: typeof cand.ppl === 'number' ? cand.ppl : null,
+        pplRatio: null,
+        peakMemMib: typeof cand.vram_peak_mib === 'number' && cand.vram_peak_mib > 0 ? cand.vram_peak_mib : null,
+        diffSha256: null,
+        binarySha256: null,
+        receiptSha256: cand.benchmark_provenance?.report_sha256 ?? null,
+        rawWaveCandidate: cand,
+      });
+    });
+    const preferTtft = points.some((p) => p.ttftMs !== null);
+    return { points, baselineTokS: stockTok, preferTtft };
   }
 
-  const quantTotals: Record<string, number> = {};
-  const quantSeen: Record<string, number> = {};
-  for (const { cand } of flatRows) {
-    const q = (cand.quant || 'Q4_K_M').toUpperCase();
-    quantTotals[q] = (quantTotals[q] ?? 0) + 1;
-  }
-
-  let bestEligibleDecode = 0;
-  for (const { cand } of flatRows) {
-    if (cand.eligible && (cand.decode_tok_s ?? 0) > bestEligibleDecode) {
-      bestEligibleDecode = cand.decode_tok_s ?? 0;
+  let detectedBaseTok: number | null = null;
+  let bestPassTok = 0;
+  const measuredRows: Array<{ pt: LiveBenchmarkPoint; seriesIndex: number; dec: number }> = [];
+  series.forEach((pt, seriesIndex) => {
+    if (!pt.measured) return;
+    const dec = observedValue(pt.decode_tok_s ?? pt.dimensions.decode.raw_value);
+    if (dec === null) return;
+    if (detectedBaseTok === null && typeof pt.baseline_tok_s === 'number' && pt.baseline_tok_s > 0) {
+      detectedBaseTok = pt.baseline_tok_s;
     }
+    const isBase =
+      pt.status === 'baseline' ||
+      pt.l3_verdict === 'BASELINE' ||
+      String(pt.node_id ?? '').includes('baseline') ||
+      String(pt.task_id ?? '').toLowerCase().includes('baseline');
+    if (isBase && detectedBaseTok === null) {
+      detectedBaseTok = dec;
+    }
+    const passed = isBase || pt.l3_verdict === 'L3_PASS' || pt.guard_passed;
+    if (passed && dec > bestPassTok) {
+      bestPassTok = dec;
+    }
+    measuredRows.push({ pt, seriesIndex, dec });
+  });
+  if (detectedBaseTok === null && measuredRows.length > 0) {
+    detectedBaseTok = measuredRows[0].dec;
   }
 
-  const points: WaveRooflinePoint[] = flatRows.map(({ wave, cand }) => {
-    const q = (cand.quant || 'Q4_K_M').toUpperCase();
-    const qSpec = resolveQuantCeiling(profile, q);
-    const qIdx = quantSeen[q] ?? 0;
-    const qTot = Math.max(1, quantTotals[q] ?? 1);
-    quantSeen[q] = qIdx + 1;
-    const prog = qTot <= 1 ? 0.5 : qIdx / (qTot - 1);
+  const anyStreamTtft = measuredRows.some(({ pt }) => {
+    const direct = observedValue(pt.ttft_ms);
+    if (direct !== null) return true;
+    return pt.dimensions.ttft.measured && clientTtftValue(pt.dimensions.ttft.raw_value, pt.dimensions.ttft.provenance) !== null;
+  });
 
-    const decodeTokS = cand.decode_tok_s!;
-    const ceilingTokS = qSpec.ceilingTokS;
-    const decodeNormThr = Number(Math.max(0.01, Math.min(1, decodeTokS / ceilingTokS)).toFixed(4));
-    const impliedBandwidthGBs = Number((decodeTokS * qSpec.estActiveWeightGB).toFixed(1));
+  for (const { pt, seriesIndex, dec } of measuredRows) {
+    const isBase =
+      pt.status === 'baseline' ||
+      pt.l3_verdict === 'BASELINE' ||
+      pt.node_id === 'baseline_9048bad8d';
+    const verdictRaw = String(pt.l3_verdict ?? '').toUpperCase();
+    const verdict: NaturalBenchmarkPoint['verdict'] = isBase
+      ? 'BASELINE'
+      : verdictRaw === 'L3_PASS' || (verdictRaw === '' && pt.guard_passed)
+        ? 'L3_PASS'
+        : verdictRaw === 'L3_FAIL' || !pt.guard_passed
+          ? 'L3_FAIL'
+          : 'PRUNED';
+    const isChamp =
+      typeof pt.is_champion === 'boolean'
+        ? pt.is_champion
+        : verdict === 'L3_PASS' && dec === bestPassTok && measuredRows.length > 1;
+    const ttft =
+      observedValue(pt.ttft_ms) ??
+      (pt.dimensions.ttft.measured
+        ? clientTtftValue(pt.dimensions.ttft.raw_value, pt.dimensions.ttft.provenance)
+        : null);
+    const tpot = observedValue(pt.tpot_ms) ?? (dec > 0 ? Number((1000 / dec).toFixed(3)) : null);
+    const memMib =
+      observedValue(pt.peak_mem_mib) ??
+      (pt.dimensions.mem.measured && typeof pt.dimensions.mem.raw_value === 'number' && pt.dimensions.mem.raw_value > 0
+        ? Number((pt.dimensions.mem.raw_value * 1024).toFixed(1))
+        : null);
+    const spx =
+      observedValue(pt.speedup_ratio) ??
+      (detectedBaseTok && detectedBaseTok > 0 ? Number((dec / detectedBaseTok).toFixed(4)) : null);
+    const rawAcc = typeof pt.gsm8k_accuracy === 'number' && Number.isFinite(pt.gsm8k_accuracy) ? pt.gsm8k_accuracy : null;
+    const accPct = rawAcc !== null ? (rawAcc <= 1 ? Number((rawAcc * 100).toFixed(2)) : Number(rawAcc.toFixed(2))) : null;
 
-    // Modeled arithmetic intensity on NVIDIA log10 bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
-    const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -0.40 : -0.62;
-    const diagnostic = cand.kernel_profile;
-    const ratio = diagnostic?.measured_ai_ratio;
-    const calibrated = diagnostic?.counters === 'completed'
-      && diagnostic.context.candidate_id === cand.id
-      && diagnostic.context.target_profile === wave.target_profile
-      && wave.target_profile === profile.id && cand.eligible && !cand.control
-      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
-    const estimate = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
-    const decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, estimate)).toFixed(3));
-    const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
+    points.push({
+      key: String(pt.node_id ?? pt.delivery_id ?? `cycle-${pt.cycle}`),
+      seriesIndex,
+      label: pt.generation_label,
+      nodeId: String(pt.node_id ?? pt.delivery_id ?? pt.generation_label),
+      parentId: pt.parent_id ?? null,
+      waveId: pt.wave_id ?? pt.run_id ?? null,
+      capsuleId: pt.capsule_id ?? pt.plan_id ?? null,
+      verdict,
+      isBaseline: isBase,
+      isChampion: isChamp,
+      isPruned: !isBase && verdict !== 'L3_PASS',
+      decodeTokS: dec,
+      prefillTokS: observedValue(pt.prefill_tok_s),
+      baselineTokS: detectedBaseTok,
+      speedupRatio: spx,
+      ttftMs: ttft,
+      tpotMs: tpot,
+      latencySource: anyStreamTtft && ttft !== null ? 'ttft_ms' : tpot !== null ? 'tpot_ms' : null,
+      latencyMs: anyStreamTtft && ttft !== null ? ttft : tpot,
+      gsm8kAccPct: accPct,
+      gsm8kDropPp: typeof pt.gsm8k_drop_pp === 'number' && Number.isFinite(pt.gsm8k_drop_pp) ? pt.gsm8k_drop_pp : null,
+      ppl: observedValue(pt.ppl),
+      pplRatio: observedValue(pt.ppl_ratio),
+      peakMemMib: memMib,
+      diffSha256: pt.diff_sha256 ?? null,
+      binarySha256: pt.binary_sha256 ?? pt.release_digest ?? null,
+      receiptSha256: pt.receipt_sha256 ?? pt.report_sha256 ?? null,
+      rawPoint: pt,
+    });
+  }
 
-    const ttftRaw = clientTtftValue(cand.ttft_ms, cand.ttft_provenance);
-    const ttftNormLatency = ttftRaw === null ? null : ttftRaw / profile.ttftFloorMs;
-    const ttftPlottedLatency = ttftNormLatency === null ? null : Math.min(100, Math.max(1, ttftNormLatency));
-    const baseTtftLogI = q.includes('Q2') || q.includes('IQ2') ? 0.05 : -0.14;
-    let ttftNormI = Math.pow(10, baseTtftLogI + prog * 0.50);
-    ttftNormI = Number(Math.max(ttftNormLatency === null ? 0.01 : 1 / Math.max(1, ttftNormLatency), Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
-    const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
+  return { points, baselineTokS: detectedBaseTok, preferTtft: anyStreamTtft };
+}
 
+export function computeLineageGainWaterfall(
+  baseAttribution: GainAttributionPayload | null | undefined,
+  points: ReadonlyArray<NaturalBenchmarkPoint>,
+  targetNodeId?: string | null,
+): GainAttributionPayload | null {
+  if (!targetNodeId || (baseAttribution && baseAttribution.target_node_id === targetNodeId)) {
+    if (baseAttribution) return baseAttribution;
+  }
+  if (points.length === 0) return baseAttribution ?? null;
+
+  const byId = new Map<string, NaturalBenchmarkPoint>();
+  for (const pt of points) {
+    byId.set(pt.nodeId, pt);
+  }
+  const basePt =
+    byId.get('baseline_9048bad8d') ??
+    points.find((p) => p.isBaseline) ??
+    points[0];
+
+  const targetPt =
+    (targetNodeId ? byId.get(targetNodeId) : undefined) ??
+    points.find((p) => p.isChampion) ??
+    [...points]
+      .filter((p) => p.isBaseline || p.verdict === 'L3_PASS')
+      .sort((a, b) => b.decodeTokS - a.decodeTokS)[0] ??
+    basePt;
+
+  const chainRev: NaturalBenchmarkPoint[] = [];
+  const seen = new Set<string>();
+  let cur: NaturalBenchmarkPoint | undefined = targetPt;
+  while (cur && !seen.has(cur.nodeId)) {
+    seen.add(cur.nodeId);
+    chainRev.push(cur);
+    if (cur.nodeId === basePt.nodeId || !cur.parentId) break;
+    cur = byId.get(cur.parentId);
+  }
+  if (chainRev.length > 0 && chainRev[chainRev.length - 1].nodeId !== basePt.nodeId) {
+    chainRev.push(basePt);
+  }
+  const chain = chainRev.reverse();
+  const f0 = chain[0].decodeTokS;
+  const fm = chain[chain.length - 1].decodeTokS;
+  const totalDelta = chain.length > 1 ? fm - f0 : 0;
+  const totalRatio = chain.length > 1 && f0 > 0 ? fm / f0 : 1;
+  const totalGainPct = chain.length > 1 && f0 > 0 ? ((fm - f0) / f0) * 100 : 0;
+
+  const steps: GainAttributionStep[] = [];
+  let sumDelta = 0;
+  let prodRatio = 1;
+  const capDelta = new Map<string, number>();
+  const capHops = new Map<string, number>();
+
+  for (let idx = 1; idx < chain.length; idx += 1) {
+    const prev = chain[idx - 1];
+    const curr = chain[idx];
+    const dF = curr.decodeTokS - prev.decodeTokS;
+    const rJ = prev.decodeTokS > 0 ? curr.decodeTokS / prev.decodeTokS : 1;
+    const basePct = f0 > 0 ? (dF / f0) * 100 : 0;
+    const sharePct = totalDelta > 0 ? (dF / totalDelta) * 100 : totalDelta === 0 ? 0 : null;
+    sumDelta += dF;
+    prodRatio *= rJ;
+    const cid = curr.capsuleId ?? 'unknown';
+    capDelta.set(cid, (capDelta.get(cid) ?? 0) + dF);
+    capHops.set(cid, (capHops.get(cid) ?? 0) + 1);
+
+    steps.push({
+      step_index: idx,
+      parent_id: prev.nodeId,
+      node_id: curr.nodeId,
+      wave_id: curr.waveId ?? '',
+      capsule_id: cid,
+      verdict: curr.verdict,
+      parent_tok_s: prev.decodeTokS,
+      child_tok_s: curr.decodeTokS,
+      start_tok_s: prev.decodeTokS,
+      end_tok_s: curr.decodeTokS,
+      delta_tok_s: dF,
+      step_ratio: rJ,
+      baseline_gain_pct: basePct,
+      share_pct: sharePct,
+      is_regression_step: dF < 0,
+      delta_tpot_ms: curr.tpotMs !== null && prev.tpotMs !== null ? curr.tpotMs - prev.tpotMs : null,
+      delta_ttft_ms: curr.ttftMs !== null && prev.ttftMs !== null ? curr.ttftMs - prev.ttftMs : null,
+      gsm8k_accuracy: curr.gsm8kAccPct,
+      gsm8k_drop_pp: curr.gsm8kDropPp,
+      ppl: curr.ppl,
+      ppl_ratio: curr.pplRatio,
+      diff_sha256: curr.diffSha256 ?? '',
+      binary_sha256: curr.binarySha256 ?? '',
+      receipt_sha256: curr.receiptSha256 ?? '',
+    });
+  }
+
+  const baseRollup = baseAttribution?.capsule_rollup ?? [];
+  const seenCaps = new Set<string>(baseRollup.map((r) => r.capsule_id));
+  for (const k of capDelta.keys()) seenCaps.add(k);
+
+  const capsuleRollup: GainCapsuleRollup[] = [...seenCaps].map((cid) => {
+    const existing = baseRollup.find((r) => r.capsule_id === cid);
+    const wDelta = capDelta.get(cid) ?? 0;
+    const wShare = totalDelta > 0 ? (wDelta / totalDelta) * 100 : 0;
+    const cPts = points.filter((p) => p.capsuleId === cid);
     return {
-      waveId: wave.wave_id,
-      waveLabel: wave.label,
-      candidate: cand,
-      quantKey: q,
-      color: qSpec.color,
-      ceilingTokS,
-      impliedBandwidthGBs,
-      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
-      decodeNormI,
-      decodeNormThr,
-      decodeRoofThr,
-      decodeX: dualLogX(decodeNormI),
-      decodeY: dualLogYThroughput(decodeNormThr),
-      ttftNormI,
-      ttftNormLatency,
-      ttftPlottedLatency,
-      ttftLowerBound,
-      ttftX: ttftPlottedLatency === null ? null : dualLogX(ttftNormI),
-      ttftY: ttftPlottedLatency === null ? null : dualLogYTtft(ttftPlottedLatency),
-      isLatestWinner: cand.eligible && decodeTokS === bestEligibleDecode,
-      isPareto: false,
+      capsule_id: cid,
+      winning_path_hops: capHops.get(cid) ?? 0,
+      winning_path_delta_tok_s: wDelta,
+      winning_path_share_pct: wShare,
+      dispatched_slots: existing?.dispatched_slots ?? cPts.length,
+      l1_passed: existing?.l1_passed ?? cPts.length,
+      l2_passed: existing?.l2_passed ?? cPts.filter((p) => p.verdict === 'L3_PASS' || p.verdict === 'L3_FAIL').length,
+      l3_passed: existing?.l3_passed ?? cPts.filter((p) => p.verdict === 'L3_PASS').length,
+      max_step_delta_tok_s: existing?.max_step_delta_tok_s ?? null,
+      mean_step_delta_tok_s: existing?.mean_step_delta_tok_s ?? null,
+      intercepted_regressions: existing?.intercepted_regressions ?? cPts.filter((p) => p.isPruned).length,
+      linked_tactic_ids: existing?.linked_tactic_ids ?? [],
     };
   });
 
-  // Matched-quant Stock Control -> Best Eligible Candidate arrow per precision stratum
-  const matchedArrows: Array<{ quantKey: string; from: WaveRooflinePoint; to: WaveRooflinePoint; speedupX: number | null }> = [];
-  for (const q of Object.keys(quantTotals)) {
-    const group = points.filter((p) => p.quantKey === q);
-    const frontier = group
-      .filter(({ candidate }) => candidate.eligible && candidate.vram_peak_mib !== null)
-      .sort((a, b) => a.candidate.vram_peak_mib! - b.candidate.vram_peak_mib! ||
-        b.candidate.decode_tok_s! - a.candidate.decode_tok_s!);
-    let peakDecode = 0;
-    for (const point of frontier) {
-      const decode = point.candidate.decode_tok_s!;
-      if (decode > peakDecode) {
-        point.isPareto = true;
-        peakDecode = decode;
-      }
-    }
-
-    const best = group
-      .filter((p) => p.candidate.eligible && !p.candidate.control)
-      .sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
-    if (!best) continue;
-    const comparison = best.candidate.stock_comparison;
-    const ctrl = comparison && group.find((p) => p.waveId === best.waveId &&
-      p.candidate.benchmark_provenance?.row === comparison.row && p.candidate.source === best.candidate.source &&
-      p.candidate.id === comparison.candidate_id);
-    if (ctrl && ctrl !== best) {
-      const speedupX =
-        ctrl.candidate.decode_tok_s && best.candidate.decode_tok_s
-          ? Number((best.candidate.decode_tok_s / ctrl.candidate.decode_tok_s).toFixed(3))
-          : null;
-      matchedArrows.push({ quantKey: q, from: ctrl, to: best, speedupX });
-    }
-  }
+  const conservationOk =
+    Math.abs(sumDelta - totalDelta) <= 1e-6 && Math.abs(prodRatio - totalRatio) <= 1e-6;
 
   return {
-    points,
-    matchedArrows,
-    ridgeX,
-    thrRoofPath,
-    thrFeasibleFill,
-    ttftFloorPath,
-    ttftFeasibleFill,
+    baseline_node_id: basePt.nodeId,
+    baseline_tok_s: f0,
+    target_node_id: targetPt.nodeId,
+    target_tok_s: fm,
+    is_baseline_hold: steps.length === 0 || targetPt.nodeId === basePt.nodeId,
+    total_delta_tok_s: totalDelta,
+    total_speedup_ratio: totalRatio,
+    total_gain_pct: totalGainPct,
+    additive_sum_delta_tok_s: sumDelta,
+    multiplicative_product_ratio: prodRatio,
+    conservation_ok: conservationOk,
+    steps,
+    capsule_rollup: capsuleRollup,
   };
 }
 
@@ -2352,7 +2310,7 @@ export const RSI_CONTROL_NODES: RsiControlNode[] = [
     y: 194,
     w: 92,
     tier: 'a2_a4_evolution',
-    role: 'Private cross-build screening inside rsidemo.slice (CLI / Slot 4)',
+    role: 'Private cross-build screening inside factory-lab.slice (CLI / Slot 4)',
     defaultDetail: 'Shared kernel cgroup cap (14 CPUs / 32 GB RAM); distinct Critic LLM reviews every unified diff.',
   },
   {
@@ -2465,291 +2423,12 @@ export function rsiConnectionLabel(
   if (poll.error) return status ? 'Last snapshot' : 'Unavailable';
   if (!status) return poll.loading ? 'Checking' : 'Unavailable';
   if (status === 'live') return poll.paused ? 'Paused' : 'Synced';
-  if (status === 'degraded_file_fallback') return 'Saved snapshot';
-  if (status === 'degraded_offline') return 'Offline';
+  if (status === 'degraded_file_fallback') return 'Gate Alert';
+  if (status === 'degraded_offline') return 'Standby';
   return 'Unavailable';
 }
 
 export type RsiConnectionLabel = ReturnType<typeof rsiConnectionLabel>;
-
-const publishedText = (value: unknown) => typeof value === 'string' ? value.trim() : '';
-
-export function rsiPublishedEvidence(rsi: CockpitSnapshot['loops']['rsi'] | undefined) {
-  const diagnoses = (rsi?.diagnoses ?? []).flatMap((row) => {
-    const text = publishedText(row.finding) || publishedText(row.summary) || publishedText(row.message);
-    if (!text) return [];
-    return [{
-      key: publishedText(row.diagnosis_key) || publishedText(row.key),
-      run: publishedText(row.run_id) || publishedText(row.runId),
-      status: publishedText(row.status).replace(/[_-]/g, ' '),
-      text,
-    }];
-  });
-  const admissions = rsi?.raw_status?.plannerAdmissions;
-  const findings = (Array.isArray(admissions) ? admissions : []).flatMap((admission) => {
-    const tests: Array<{ run?: unknown; candidatePassed?: unknown } | null> =
-      Array.isArray(admission?.tests) ? admission.tests : [];
-    const change = publishedText(admission?.summary?.change);
-    let result = publishedText(admission?.summary?.tests);
-    // Older receipts carry per-run checks without the prose summary.
-    const compared = tests.filter((test) => publishedText(test?.run) && (result || typeof test?.candidatePassed === 'boolean'));
-    const runs = [...new Set(compared.map((test) => publishedText(test?.run)))];
-    if (runs.length < 2) return [];
-    if (!result) {
-      const passed = compared.filter((test) => test?.candidatePassed === true).length;
-      result = `The candidate planner passed ${passed} of ${compared.length} recorded workload checks.`;
-    }
-    return [{ key: publishedText(admission.receipt) || publishedText(admission.version), change, result, runs }];
-  });
-  const lab = rsi?.raw_status?.labDiagnosis as { requested?: unknown; completed?: unknown } | null | undefined;
-  const hasDiagnoses = [rsi?.summary?.diagnosis_count, lab?.requested, lab?.completed].some(
-    (count) => typeof count === 'number' && count > 0,
-  );
-  const diagnosesEmpty = rsi?.diagnoses?.length === 0 && !hasDiagnoses;
-  const admissionsEmpty = Array.isArray(admissions) && admissions.length === 0;
-  return { diagnoses, findings, diagnosesEmpty, admissionsEmpty };
-}
-
-export function extractRsiDeckModel(snapshot: CockpitSnapshot | null, current = true): RsiDeckModel {
-  const rsi = snapshot?.loops.rsi;
-  const sum = (rsi?.summary ?? {}) as Record<string, unknown>;
-  const raw = (rsi?.raw_status ?? {}) as Record<string, unknown>;
-  const orch = (raw.orchestration && typeof raw.orchestration === 'object'
-    ? raw.orchestration
-    : {}) as Record<string, unknown>;
-  const usage = (raw.usage && typeof raw.usage === 'object' ? raw.usage : {}) as Record<string, unknown>;
-  const allowance = (usage.allowance && typeof usage.allowance === 'object'
-    ? usage.allowance
-    : {}) as Record<string, unknown>;
-  const observe = (raw.observe && typeof raw.observe === 'object' ? raw.observe : {}) as Record<string, unknown>;
-  const sources = (raw.sources && typeof raw.sources === 'object' ? raw.sources : {}) as Record<string, unknown>;
-  const mapObj = (raw.map && typeof raw.map === 'object' ? raw.map : {}) as Record<string, unknown>;
-  const opSources = (raw.operatorSources && typeof raw.operatorSources === 'object'
-    ? raw.operatorSources
-    : {}) as Record<string, unknown>;
-  const opMap = (opSources.map && typeof opSources.map === 'object' ? opSources.map : {}) as Record<string, unknown>;
-  const resources = (raw.resources && typeof raw.resources === 'object'
-    ? raw.resources
-    : {}) as Record<string, unknown>;
-
-  const autonomyLevel = String(snapshot?.kpi.rsi.autonomy_level ?? sum.autonomy_level ?? 'A0');
-  const rawMode = String(snapshot?.kpi.rsi.mode ?? sum.mode ?? 'Manual');
-  const mode: 'Manual' | 'Autonomous' = rawMode === 'Autonomous' ? 'Autonomous' : 'Manual';
-  const modeVersion =
-    typeof sum.mode_version === 'string'
-      ? sum.mode_version
-      : typeof orch.modeVersion === 'string'
-        ? orch.modeVersion
-        : null;
-
-  const tokensTotal =
-    typeof sum.codex_tokens_total === 'number'
-      ? sum.codex_tokens_total
-      : typeof allowance.tokens === 'number'
-        ? allowance.tokens
-        : null;
-  const tokensUsed =
-    typeof sum.codex_tokens_used === 'number'
-      ? sum.codex_tokens_used
-      : typeof allowance.used === 'number'
-        ? allowance.used
-        : typeof usage.tokens === 'number'
-          ? usage.tokens
-          : null;
-  const tokensRemaining =
-    typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number'
-      ? snapshot.kpi.rsi.codex_tokens_remaining
-      : typeof sum.codex_tokens_remaining === 'number'
-        ? sum.codex_tokens_remaining
-        : null;
-
-  // Normalize pending proposals from orchestration.pending, raw.pending_approvals, or diagnoses
-  const pendingProposals: RsiProposalItem[] = [];
-  const seenKeys = new Set<string>();
-  const pushProposal = (item: Record<string, unknown>) => {
-    const key = String(item.key ?? item.diagnosis_key ?? item.id ?? '');
-    if (!key || seenKeys.has(key)) return;
-    seenKeys.add(key);
-    const approval = typeof item.approval === 'string' && /^[a-f0-9]{64}$/.test(item.approval) ? item.approval : null;
-    const rawKind = String(item.kind ?? 'diagnosis').toLowerCase();
-    const kind: 'diagnosis' | 'fix' = rawKind === 'fix' ? 'fix' : 'diagnosis';
-    const evidence = Array.isArray(item.evidence)
-      ? item.evidence.map((e) => (typeof e === 'string' ? e : String((e as Record<string, unknown>)?.sha256 ?? ''))).filter(Boolean)
-      : item.report_sha256
-        ? [String(item.report_sha256)]
-        : [];
-    pendingProposals.push({
-      key,
-      kind,
-      approval,
-      runId: item.runId ? String(item.runId) : item.run_id ? String(item.run_id) : null,
-      requestId: item.requestId ? String(item.requestId) : item.request_id ? String(item.request_id) : null,
-      message: String(item.message ?? item.summary ?? item.finding ?? 'Read-only diagnosis proposal awaiting operator review.'),
-      evidence,
-      status: String(item.status ?? 'pending'),
-      canAct: Boolean(current && approval && rsi?.operator_configured && rsi?.status === 'live'),
-    });
-  };
-
-  if (orch.pending && typeof orch.pending === 'object') {
-    pushProposal(orch.pending as Record<string, unknown>);
-  }
-  for (const listCandidate of [raw.pending_approvals, raw.proposals]) {
-    if (Array.isArray(listCandidate)) {
-      for (const p of listCandidate) {
-        if (p && typeof p === 'object') pushProposal(p as Record<string, unknown>);
-      }
-    }
-  }
-  for (const dg of rsi?.diagnoses ?? []) {
-    const st = String(dg.status ?? 'pending').toLowerCase();
-    if (st === 'pending' || st === 'awaiting_approval') {
-      pushProposal(dg);
-    }
-  }
-
-  // Normalize report handoffs
-  const handoffs: RsiHandoffRow[] = (rsi?.report_handoffs ?? []).map((h, idx) => ({
-    requestId: String(h.requestId ?? h.request_id ?? `handoff-${idx + 1}`),
-    runId: String(h.runId ?? h.run_id ?? '—'),
-    receiptSha256: String(h.receiptSha256 ?? h.receipt_sha256 ?? ''),
-    reportSha256: String(h.reportSha256 ?? h.report_sha256 ?? ''),
-    status: String(h.status ?? h.decision ?? h.state ?? 'observed'),
-    reason: String(h.reason ?? ''),
-  }));
-
-  // Normalize activity logs from operatorEvents or orchestration.logs
-  const activityLogs: RsiActivityItem[] = [];
-  if (Array.isArray(raw.operatorEvents) && raw.operatorEvents.length > 0) {
-    for (const ev of raw.operatorEvents.slice(0, 20)) {
-      if (!ev || typeof ev !== 'object') continue;
-      const obj = ev as Record<string, unknown>;
-      activityLogs.push({
-        id: String(obj.id ?? activityLogs.length),
-        at: String(obj.at ?? ''),
-        tag: String(obj.level ?? obj.stage ?? 'EVENT').toUpperCase(),
-        agent: String(obj.agent ?? 'RSI'),
-        message: String(obj.message ?? ''),
-        runId: obj.runId ? String(obj.runId) : null,
-      });
-    }
-  } else if (Array.isArray(orch.logs)) {
-    for (const [idx, lg] of (orch.logs as unknown[]).slice(0, 20).entries()) {
-      if (!lg || typeof lg !== 'object') continue;
-      const obj = lg as Record<string, unknown>;
-      activityLogs.push({
-        id: `log-${idx}`,
-        at: String(obj.at ?? ''),
-        tag: String(obj.type ?? 'LOG').toUpperCase(),
-        agent: 'Orchestrator',
-        message: String(obj.message ?? ''),
-      });
-    }
-  }
-
-  const mapReadiness = Array.isArray(opMap.readiness)
-    ? (opMap.readiness as Array<Record<string, unknown>>).map((r) => ({
-        operation: String(r.operation ?? 'read_runs'),
-        level: String(r.level ?? 'A1'),
-        status: String(r.status ?? 'unknown'),
-        reason: String(r.reason ?? ''),
-      }))
-    : [];
-
-  const mapSampleFiles = Array.isArray(opMap.files)
-    ? (opMap.files as Array<Record<string, unknown>>).slice(0, 10).map((f) => ({
-        path: String(f.path ?? ''),
-        sha256: String(f.sha256 ?? ''),
-      }))
-    : [];
-
-  const hostResourceSummary = (() => {
-    const cpu = typeof resources.cpu === 'number' ? `${resources.cpu.toFixed(0)}% CPU` : null;
-    const mem =
-      typeof resources.memory === 'number' && typeof resources.memoryLimit === 'number' && resources.memoryLimit > 0
-        ? `${(resources.memory / 1024 ** 3).toFixed(1)}/${(resources.memoryLimit / 1024 ** 3).toFixed(0)} GB (rsidemo.slice)`
-        : null;
-    const parts = [cpu, mem].filter(Boolean);
-    return parts.length > 0 ? parts.join(' · ') : 'rsidemo.slice (14 CPUs / 32 GB cap)';
-  })();
-
-  const iteratorSlots = (snapshot?.slots ?? []).filter(
-    (s) => s?.loop === 'rsi' || (typeof s?.direction === 'string' && s.direction.includes('rsi')),
-  );
-
-  return {
-    status: rsi?.status ?? 'degraded_offline',
-    source: rsi?.source ?? 'none',
-    degradedReason: rsi?.degraded_reason ?? null,
-    operatorConfigured: current && Boolean(rsi?.operator_configured),
-    autonomyLevel,
-    autonomyIndex: autonomyLevelToIndex(autonomyLevel),
-    mode,
-    modeVersion,
-    started: Boolean(sum.started ?? orch.started),
-    orchestrationState: String(sum.orchestration_state ?? orch.state ?? (rsi?.status === 'live' ? 'Watching for diagnosis requests' : 'RSI daemon offline')),
-    tokensTotal,
-    tokensUsed,
-    tokensRemaining,
-    modelCalls: typeof sum.model_calls === 'number' ? sum.model_calls : typeof usage.modelCalls === 'number' ? usage.modelCalls : null,
-    activeWorkers: typeof sum.active_workers === 'number' ? sum.active_workers : 0,
-    pollingObservers: typeof sum.polling_observers === 'number' ? sum.polling_observers : Number(sources.polling ?? 0),
-    totalObservers: typeof sum.total_observers === 'number' ? sum.total_observers : Number(sources.observers ?? 0),
-    monitoredRuns: typeof sum.monitored_runs === 'number' ? sum.monitored_runs : Number(sources.monitoredRuns ?? 0),
-    triageDecision: String(observe.decision ?? 'Decision unavailable'),
-    diagnosisDisposition: String(observe.diagnosis ?? 'Waiting for verified Lab report or Observer nomination.'),
-    mapFilesCount:
-      typeof sum.map_files === 'number'
-        ? sum.map_files
-        : typeof mapObj.files === 'number'
-          ? mapObj.files
-          : mapSampleFiles.length || null,
-    mapFindings: typeof mapObj.findings === 'number' ? mapObj.findings : null,
-    mapGaps: typeof mapObj.gaps === 'number' ? mapObj.gaps : null,
-    mapReadiness,
-    mapSampleFiles,
-    hostResourceSummary,
-    handoffs,
-    pendingProposals,
-    activityLogs,
-    iteratorSlots,
-  };
-}
-
-export function buildOrchestrationReplyPayload(
-  proposal: RsiProposalItem,
-  decision: 'approve' | 'reject',
-  modeVersion: string | null,
-): Record<string, unknown> {
-  return {
-    action: 'reply',
-    expected: modeVersion,
-    key: proposal.key,
-    kind: proposal.kind,
-    approval: proposal.approval,
-    text: decision,
-  };
-}
-
-export function buildOrchestrationModePayload(params: {
-  action: 'start' | 'mode';
-  mode: 'Manual' | 'Autonomous';
-  modeVersion: string | null;
-  tokens?: number;
-  days?: 1 | 7 | 30;
-}): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    action: params.action,
-    expected: params.modeVersion,
-    mode: params.mode,
-    modeVersion: params.modeVersion ?? 'v1',
-  };
-  if (typeof params.tokens === 'number' && Number.isFinite(params.tokens)) {
-    payload.tokens = Math.max(params.action === 'start' ? 1 : 0, Math.floor(params.tokens));
-    payload.days = params.days ?? 7;
-  }
-  return payload;
-}
 
 /**
  * Build a read-only cryptographic artifact snapshot from real BFF snapshot data.
@@ -2961,18 +2640,19 @@ export function buildCockpitArtifact(
     case 'rsi_observer':
       return {
         kind,
-        loopLabel: 'LOOP 3 · RSI OBSERVER RO HANDOFF',
+        loopLabel: 'LOOP 3 · SPARK RSI L3 VERIFICATION RECEIPT',
         accentColor: '#7c3aed',
-        filename: `${reqId}-rsi-handoff.json`,
-        path: `rsi/observer/handoffs/${reqId}.json`,
-        schema: 'rsi.report-handoff/1',
+        filename: `${reqId}-l3-receipt.json`,
+        path: `spark_rsi/receipts/${reqId}.json`,
+        schema: 'factory.spark-rsi-receipt/1',
         sha256: String((lineage?.rsi_handoffs?.[0] as Record<string, unknown> | undefined)?.receipt_sha256 ?? reportSha),
         content: JSON.stringify(
           lineage?.rsi_handoffs?.[0] ??
+            snapshot?.loops.rsi.receipts?.[0] ??
             snapshot?.loops.rsi.report_handoffs?.[0] ?? {
               status: snapshot?.loops.rsi.status ?? 'degraded_offline',
               degraded_reason: snapshot?.loops.rsi.degraded_reason ?? null,
-              handoffs: [],
+              receipts: [],
             },
           null,
           2,
@@ -2981,19 +2661,19 @@ export function buildCockpitArtifact(
     case 'rsi_diagnosis':
       return {
         kind,
-        loopLabel: 'LOOP 3 · RSI ORCHESTRATOR DIAGNOSIS',
+        loopLabel: 'LOOP 3 · SPARK RSI HARDWARE TACTICS LEDGER',
         accentColor: '#7c3aed',
-        filename: `${point?.rsi_driver?.diagnosis_key ?? 'rsi-diagnosis'}-proposal.json`,
-        path: `rsi/orchestrator/diagnoses/${point?.rsi_driver?.diagnosis_key ?? 'latest'}.json`,
-        schema: 'rsi.causal-diagnosis/1',
+        filename: `${point?.rsi_driver?.diagnosis_key ?? 'spark-rsi-tactics'}.json`,
+        path: `spark_rsi/knowledge/${point?.rsi_driver?.diagnosis_key ?? 'tactics'}.json`,
+        schema: 'factory.spark-rsi-tactics/1',
         sha256: reportSha,
         content: JSON.stringify(
           lineage?.diagnoses?.[0] ??
+            snapshot?.loops.rsi.tactics?.[0] ??
             snapshot?.loops.rsi.diagnoses?.[0] ?? {
-              autonomy_level: snapshot?.kpi.rsi.autonomy_level ?? 'A0',
-              mode: snapshot?.kpi.rsi.mode ?? 'Manual',
-              pending_approvals: snapshot?.kpi.rsi.pending_approvals ?? 0,
-              diagnoses: [],
+              phase: snapshot?.kpi.rsi.phase ?? 'IDLE',
+              mode: snapshot?.kpi.rsi.mode ?? 'IDLE',
+              tactics: [],
             },
           null,
           2,
@@ -3003,16 +2683,17 @@ export function buildCockpitArtifact(
     default:
       return {
         kind: 'rsi_iterator',
-        loopLabel: 'LOOP 3 · RSI ITERATOR & EVOLUTION SLOTS',
+        loopLabel: 'LOOP 3 · SPARK RSI OUTBOX & SLOTS',
         accentColor: '#7c3aed',
-        filename: 'rsi-iterator-contract.json',
-        path: 'rsi/iterator/contract-slots.json',
+        filename: 'spark-rsi-outbox-slots.json',
+        path: 'spark_rsi/outbox/slots.json',
         schema: 'factory.cockpit-slots/1',
         sha256: releaseDigest,
         content: JSON.stringify(
           {
-            autonomy_level: snapshot?.kpi.rsi.autonomy_level ?? 'A0',
-            future_links: lineage?.future_links ?? { child_intent_ids: [], admitted_cc_versions: [] },
+            phase: snapshot?.kpi.rsi.phase ?? 'IDLE',
+            unacked_commands: snapshot?.kpi.rsi.unacked_commands ?? 0,
+            gain_attribution: snapshot?.gain_attribution ?? null,
             slots: (snapshot?.slots ?? []).filter((s) => s?.loop === 'rsi' || (typeof s?.direction === 'string' && s.direction.includes('rsi'))),
           },
           null,

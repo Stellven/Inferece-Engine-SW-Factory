@@ -469,7 +469,7 @@ export function CcFactoryPanel({
                               type="button"
                               className="ck-btn ck-btn-ghost"
                               style={{ padding: '2px 7px', fontSize: 10.5, color: '#b45309', borderColor: '#fde68a' }}
-                              onClick={() => onNavigate('rsi', 'orchestrator')}
+                              onClick={() => onNavigate('rsi')}
                               title={entry.rsi_repair.summary}
                               data-testid={`cc-rsi-link-${entry.dir_name}`}
                             >

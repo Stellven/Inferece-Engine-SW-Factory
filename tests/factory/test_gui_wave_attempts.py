@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
+from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, SparkRsiBridgeAdapter
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor, wave_id
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FactoryCockpitService
 
@@ -134,7 +134,7 @@ def cockpit(root):
     return FactoryCockpitService(
         wave_executor=WaveExecutor(root),
         lab_adapter=LabBridgeAdapter(manager_url='', token='', rsi_token='', mailbox_dir=root / 'lab'),
-        rsi_adapter=RsiBridgeAdapter(cockpit_url='', operator_token='', operations_dir=root / 'rsi'),
+        rsi_adapter=SparkRsiBridgeAdapter(cockpit_url='', operator_token='', operations_dir=root / 'rsi'),
     )
 
 

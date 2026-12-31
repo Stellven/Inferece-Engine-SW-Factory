@@ -60,7 +60,7 @@ test('cockpitModel 8-step E2E derivation and Roofline chart geometry remain hone
   assert.equal(E2E_STEPS.length, 8);
   assert.equal(E2E_STEPS[0].short, 'Intent');
   assert.equal(E2E_STEPS[4].short, 'Lab Agent');
-  assert.equal(E2E_STEPS[7].short, 'Iterator');
+  assert.equal(E2E_STEPS[7].short, 'Outbox');
 
   assert.equal(deriveCompletedStep(null, null), 0);
   assert.equal(

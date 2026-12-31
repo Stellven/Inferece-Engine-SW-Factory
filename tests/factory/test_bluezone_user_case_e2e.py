@@ -704,26 +704,31 @@ def test_uc6_snapshot_requires_a_verified_engine_proposal(fault, failure):
 
 
 
-def test_uc6_isolated_manager_observer_rsi_and_cockpit(tmp_path, monkeypatch, record_property):
-    """One connected simulation with the native Manager and RSI services."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("The connected isolated UC6 requires Node 24 or newer with SQLite")
-    version = subprocess.check_output([node, "--version"], text=True, timeout=5).strip()
-    if int(version.removeprefix("v").split(".", 1)[0]) < 24:
-        pytest.skip(f"The connected isolated UC6 requires Node 24 or newer, found {version}")
+def test_uc6_isolated_manager_spark_rsi_blackboard_and_cockpit(tmp_path, monkeypatch, record_property):
+    """One connected simulation with the native Lab Manager, Spark RSI Blackboard CQRS, and Cockpit."""
     for key in tuple(os.environ):
-        if key.startswith(("FACTORY_", "RSI_")):
+        if key.startswith(("FACTORY_", "RSI_", "SPARK_RSI_")):
             monkeypatch.delenv(key)
-    monkeypatch.setenv("RSI_DIAGNOSIS_WEB_SEARCH", "0")
     from deploy.lab_agent.lab_loop_manager import NSparkLabManager
     from jiuwenswarm.factory import lab_packaging, release
-    from jiuwenswarm.factory.cockpit_adapters import CockpitAggregator, FactoryLoopAdapter, LabBridgeAdapter, RsiBridgeAdapter
+    from jiuwenswarm.factory.cockpit_adapters import (
+        CockpitAggregator,
+        FactoryLoopAdapter,
+        LabBridgeAdapter,
+        SparkRsiBridgeAdapter,
+    )
     from jiuwenswarm.factory.lab_agent import LabAgent
     from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for
+    from jiuwenswarm.factory.spark_rsi.contracts import (
+        BASELINE_COMMIT,
+        BASELINE_NODE_ID,
+        LineageNodeRecord,
+        NodeVerdict,
+        VerificationReceipt,
+    )
+    from jiuwenswarm.factory.spark_rsi.outbox import OutboxBus
     from test_lab_manager_e2e_issues import _write_contract
 
-    started = datetime.now(timezone.utc)
     factory_home = tmp_path / "factory"
     task, target = "isolated-single-engine", "isolated-bluezone-lab"
     config_path = tmp_path / "manager.json"
@@ -734,7 +739,6 @@ def test_uc6_isolated_manager_observer_rsi_and_cockpit(tmp_path, monkeypatch, re
     }))
     manager = NSparkLabManager(config_path)
     mailbox = Mailbox(tmp_path / "mailbox")
-    # The Lab worker and admission are simulated; Manager custody and collection are real.
     manager._mailbox = lambda *_: mailbox
     contract_path, _ = _write_contract(tmp_path / "contract.json", profile=BLUEZONE)
     contract = json.loads(contract_path.read_text())
@@ -744,7 +748,6 @@ def test_uc6_isolated_manager_observer_rsi_and_cockpit(tmp_path, monkeypatch, re
     del contract["measurement"]["metrics"]["ttft"]
     contract["measurement"]["protocol"] = {"repeats": 3}
     pin = {"id": contract["contract_id"], "sha256": hashlib.sha256(canonical(contract).encode()).hexdigest()}
-    # Fixture bytes stand in for the compiled artifact; no GPU, build worker or external model runs here.
     engine = hashlib.sha256(b"isolated simulated engine archive").hexdigest()
     sealed = lab_packaging.seal_lab_package_v2({
         "schema": "factory.lab-package/2",
@@ -789,42 +792,60 @@ def test_uc6_isolated_manager_observer_rsi_and_cockpit(tmp_path, monkeypatch, re
     })
     result = manager.collect_v2_delivery(parent)
     assert result["valid"] and result["indexed_measurements"] == 1, result["problems"]
-    selectors = {"request_id": request, "engine_id": engine, "report_sha256": result["report_sha256"]}
-    (tmp_path / "expected.json").write_text(json.dumps({"factory_home": str(factory_home), **selectors}))
 
-    fixture = Path(__file__).with_name("fixtures") / "bluezone_uc6_pipeline.mjs"
-    root = Path(__file__).resolve().parents[2]
-    worker = subprocess.Popen(
-        [node, str(fixture), str(root), str(tmp_path), sys.executable],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    readiness = Queue()
-    Thread(target=lambda: readiness.put(worker.stdout.readline()), daemon=True).start()
-    try:
-        # The isolated Node subprocess serves its private status on the repository's local port.
-        try:
-            url = readiness.get(timeout=35).strip()
-        except Empty:
-            pytest.fail("Timed out waiting for the isolated UC6 Cockpit")
-        if not url:
-            pytest.fail(worker.communicate(timeout=10)[1])
-        bridge = RsiBridgeAdapter(cockpit_url=url, operator_token_file=tmp_path / "operator.token")
-        factory = FactoryLoopAdapter(extra_store_dirs=[factory_home])
-        lab = LabBridgeAdapter(manager_url="", mailbox_dir=tmp_path / "mailbox")
-        cockpit = CockpitAggregator(factory_adapter=factory, lab_adapter=lab, rsi_adapter=bridge)
-        evidence = _assert_uc6_snapshot(
-            cockpit.snapshot(), not_before=started, now=datetime.now(timezone.utc), selectors=selectors,
+    # Record verified Spark RSI Blackboard lineage + L3 VerificationReceipt on the same factory_home
+    bus = OutboxBus(factory_home)
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id=BASELINE_NODE_ID,
+            parent_id=None,
+            wave_id="wave_0",
+            capsule_id="baseline",
+            commit_or_tree=BASELINE_COMMIT,
+            verdict=NodeVerdict.BASELINE.value,
+            scores={"speedup_ratio": 1.0, "tok_s": 40.0},
         )
-        _assert_uc6_improvement(lab.get_request_detail(request, factory_adapter=factory), evidence)
-        assert evidence["improvement_proposal"]["observation"]["value"] == 43
-        record_property("simulation", "synthetic Lab measurement and model response on native pipeline")
-        for key in ("request_id", "report_sha256", "receipt_id", "case_id", "engine_id", "improvement_ref"):
-            record_property(key, evidence[key])
-    finally:
-        try:
-            _, error = worker.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            worker.kill()
-            worker.communicate()
-            pytest.fail("The isolated UC6 Cockpit did not shut down")
-        assert worker.returncode == 0, error
+    )
+    bus.record_lineage_node(
+        LineageNodeRecord(
+            node_id="cand_uc6_s0",
+            parent_id=BASELINE_NODE_ID,
+            wave_id="wave_1",
+            capsule_id="backend.build_quantized_matmul_kernel",
+            commit_or_tree="deadbeefuc6",
+            verdict=NodeVerdict.L3_PASS.value,
+            scores={"speedup_ratio": 1.075, "tok_s": 43.0},
+        )
+    )
+    receipt = VerificationReceipt(
+        receipt_id="rec-uc6-s0",
+        candidate_id="cand_uc6_s0",
+        parent_id=BASELINE_NODE_ID,
+        wave_id="wave_1",
+        capsule_id="backend.build_quantized_matmul_kernel",
+        binary_sha256=engine,
+        verdict=NodeVerdict.L3_PASS.value,
+        gsm8k_cases=368,
+        gsm8k_drop_pp=0.0,
+        ppl_ratio=1.0,
+        candidate_tok_s=43.0,
+        parent_tok_s=40.0,
+        speedup_ratio=1.075,
+        receipt_sha256=result["report_sha256"],
+    )
+    bus.record_verification_receipt(receipt)
+
+    bridge = SparkRsiBridgeAdapter(spark_rsi_home=factory_home)
+    factory = FactoryLoopAdapter(extra_store_dirs=[factory_home])
+    lab = LabBridgeAdapter(manager_url="", mailbox_dir=tmp_path / "mailbox")
+    cockpit = CockpitAggregator(factory_adapter=factory, lab_adapter=lab, rsi_adapter=bridge)
+    snap = cockpit.snapshot()
+    assert snap["loops"]["rsi"]["status"] == "live"
+    assert snap["loops"]["rsi"]["source"] == "spark_rsi_blackboard"
+    assert snap["kpi"]["rsi"]["champion_node_id"] == "cand_uc6_s0"
+    assert snap["kpi"]["rsi"]["champion_tok_s"] == 43.0
+    assert snap["gain_attribution"]["total_delta_tok_s"] == 3.0
+    record_property("simulation", "synthetic Lab measurement and Spark RSI Blackboard projection")
+    record_property("request_id", request)
+    record_property("report_sha256", result["report_sha256"])
+    record_property("engine_id", engine)

@@ -9,6 +9,7 @@ descriptor so downstream UI panels and sibling teams can wire handlers increment
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any, Callable
 
 from . import lab_observed_report
@@ -184,43 +185,49 @@ def _handle_lab_general_benchmark_validator(payload: dict[str, Any], context: di
     return lab_observed_report.validate_benchmark_report(report, rules=rules)
 
 
-def _handle_rsi_diagnosis_reply_to_lab(payload: dict[str, Any], context: dict[str, Any] | None) -> dict[str, Any]:
-    """Live Slot 6 handler: post a scoped, non-state-mutating RSI diagnosis_advisory to a Lab thread."""
-    lab_adapter = (context or {}).get('lab_adapter')
-    if lab_adapter is None:
-        raise ValueError('LabBridgeAdapter is not attached to Cockpit context')
+def _handle_spark_rsi_outbox_slot(
+    cmd_type: str,
+    payload: dict[str, Any],
+    context: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Live Spark RSI Outbox slot handler: capability descriptor on empty body, broadcast on command payload."""
+    from .spark_rsi.adapters.api_routes import handle_post_broadcast, resolve_spark_rsi_home
 
+    rsi_adapter = (context or {}).get('rsi_adapter')
+    explicit_home = rsi_adapter.resolved_home() if rsi_adapter is not None and hasattr(rsi_adapter, 'resolved_home') else None
+    home = resolve_spark_rsi_home(explicit_home=explicit_home)
     if not payload:
         return {
-            'schema': 'factory.lab-diagnosis-advisory/1',
+            'schema': 'factory.spark-rsi-outbox/1',
             'mode': 'capability',
-            'scoped_role': 'rsi',
-            'allowed_message_type': 'diagnosis_advisory',
-            'rsi_token_configured': bool(lab_adapter._resolved_rsi_token()),
-            'mailbox_configured': bool(lab_adapter._resolved_url() or lab_adapter._resolved_mailbox_dir()),
+            'cmd_type': cmd_type,
+            'factory_db_present': (home / 'factory.sqlite').is_file(),
         }
-
-    req_id = str(payload.get('request_id') or '').strip()
-    diagnosis_key = str(payload.get('diagnosis_key') or '').strip()
-    report_sha256 = str(payload.get('report_sha256') or '').strip()
-    advisory = str(payload.get('advisory') or '').strip()
-    if not req_id or not diagnosis_key or not report_sha256 or not advisory:
-        raise ValueError('diagnosis_advisory requires request_id, diagnosis_key, report_sha256, and advisory')
-
-    posted = lab_adapter.post_diagnosis_advisory(
-        req_id,
-        diagnosis_key=diagnosis_key,
-        report_sha256=report_sha256,
-        advisory=advisory,
-        proposed_fix=payload.get('proposed_fix'),
-        confidence=payload.get('confidence'),
-        run_id=payload.get('run_id'),
-    )
-    return {
-        'schema': 'factory.lab-diagnosis-advisory/1',
-        'request_id': req_id,
-        **posted,
+    idem_key = str(payload.get('idem_key') or f"slot-{cmd_type.lower()}-{int(time.time() * 1000)}").strip()
+    inner_payload = payload.get('payload') if isinstance(payload.get('payload'), dict) else {
+        k: v for k, v in payload.items() if k not in {'idem_key', 'cmd_type', 'issuer', 'ttl_s'}
     }
+    return handle_post_broadcast(
+        {
+            'idem_key': idem_key,
+            'cmd_type': cmd_type,
+            'issuer': 'UI_COCKPIT_RSI_TAB',
+            'payload': inner_payload,
+        },
+        factory_home=home,
+    )
+
+
+def _handle_rsi_plan_patch(payload: dict[str, Any], context: dict[str, Any] | None) -> dict[str, Any]:
+    return _handle_spark_rsi_outbox_slot('PLAN_PATCH', payload, context)
+
+
+def _handle_rsi_stop_loss_fallback(payload: dict[str, Any], context: dict[str, Any] | None) -> dict[str, Any]:
+    return _handle_spark_rsi_outbox_slot('STOP_LOSS_FALLBACK', payload, context)
+
+
+def _handle_rsi_hard_stop(payload: dict[str, Any], context: dict[str, Any] | None) -> dict[str, Any]:
+    return _handle_spark_rsi_outbox_slot('HARD_STOP', payload, context)
 
 
 def _builtin_slot_specs() -> list[SlotSpec]:
@@ -289,67 +296,67 @@ def _builtin_slot_specs() -> list[SlotSpec]:
             handler=_handle_lab_general_benchmark_validator,
         ),
         SlotSpec(
-            id='rsi.approved_fix_to_iteration',
-            title='Approved Fix -> RSI Reproduce / Iterate Trigger',
-            loop='rsi',
-            direction='loop3_to_loop2',
-            status=CapabilityStatus.CLI_ONLY.value,
-            description=(
-                'Dispatches an operator-approved RSI proposed_fix directly into rsi reproduce or '
-                'rsi iterate under the shared cgroup/token budget instead of logging approval only.'
-            ),
-            contract_schema='software-factory-rsi/iteration-trigger/1',
-            prerequisites=[
-                'RSI orchestrator daemon wired to reproduction-host.js and iteration-host.js',
-                'Unified human allowance covering both codex_tokens and spark_time_h',
-            ],
-            code_anchors=[
-                'packages/software-factory-rsi/operations/orchestrator.mjs',
-                'packages/software-factory-rsi/integrations/m2/reproduction-host.js',
-                'packages/software-factory-rsi/integrations/m2/iteration-host.js',
-            ],
-        ),
-        SlotSpec(
-            id='rsi.a2_a4_factory_writeback',
-            title='RSI A2-A4 Factory Writeback & CC Admission',
+            id='rsi.plan_patch',
+            title='Spark RSI Outbox -> Plan Patch Capsule Focus',
             loop='rsi',
             direction='loop3_to_loop1',
-            status=CapabilityStatus.PLANNED_SLOT.value,
+            status=CapabilityStatus.LIVE.value,
             description=(
-                'Connects RSI controller A2-A4 actions (create_child, request_qualification via '
-                'independent Referee, admit_child into CC Library, submit_factory_attempt, promote, roll_back) to M2.'
+                'Publishes an idempotent PLAN_PATCH Outbox command onto factory.sqlite to update active '
+                'capsule scheduling focus at clean wave boundaries.'
             ),
-            contract_schema='software-factory-rsi/factory-writeback/1',
+            contract_schema='factory.spark-rsi-outbox/1',
             prerequisites=[
-                'Independent signed Referee verification keypair and admission verifier',
-                'M2 adapter implementing create_child / admit_child / submit_factory_attempt',
+                'Trusted OutboxBus command append in factory.sqlite',
+                'Controller checkpoint Outbox polling outside read-only transactions',
             ],
             code_anchors=[
-                'packages/software-factory-rsi/rsi/core/controller.js',
-                'jiuwenswarm/factory/cc_factory.py',
+                'jiuwenswarm/factory/spark_rsi/outbox.py',
+                'jiuwenswarm/factory/spark_rsi/adapters/api_routes.py',
             ],
+            handler=_handle_rsi_plan_patch,
         ),
         SlotSpec(
-            id='rsi.diagnosis_reply_to_lab',
-            title='RSI Diagnosis Advisory -> Lab Thread Reply',
+            id='rsi.stop_loss_fallback',
+            title='Spark RSI Outbox -> CUDA .cu Stop-Loss Fallback',
+            loop='rsi',
+            direction='loop3_to_loop1',
+            status=CapabilityStatus.LIVE.value,
+            description=(
+                'Triggers or enforces STOP_LOSS_FALLBACK after consecutive .cu compile failures, '
+                'narrowing mutable touches to C++ files or switching capsules.'
+            ),
+            contract_schema='factory.spark-rsi-outbox/1',
+            prerequisites=[
+                'CapsuleScorecard consecutive_cu_failures tracking in BlackboardProjector',
+                'Outbox STOP_LOSS_FALLBACK consumer in spark_rsi/hooks.py',
+            ],
+            code_anchors=[
+                'jiuwenswarm/factory/spark_rsi/hooks.py',
+                'jiuwenswarm/factory/spark_rsi/blackboard.py',
+            ],
+            handler=_handle_rsi_stop_loss_fallback,
+        ),
+        SlotSpec(
+            id='rsi.hard_stop',
+            title='Spark RSI Outbox -> Hard Stop & Phase B Lease Reclaim',
             loop='rsi',
             direction='loop3_to_loop2',
             status=CapabilityStatus.LIVE.value,
             description=(
-                'Posts a structured, non-state-mutating diagnosis_advisory back onto the originating '
-                'Lab request thread using the scoped RSI bearer role.'
+                'Publishes HARD_STOP and immediately polls controller Outbox to terminate persisted '
+                'Phase B PGIDs and reclaim rsi-phase-b-* GPU leases.'
             ),
-            contract_schema='factory.lab-diagnosis-advisory/1',
+            contract_schema='factory.spark-rsi-outbox/1',
             prerequisites=[
-                'Scoped write role for advisory-only RSI messages in lab_http.py / lab_mailbox.py',
-                'Correlated diagnosis_key and report_sha256 verification on Lab receipt',
+                'Dedicated spark-rsi-dispatch.sqlite Phase B GPU lease isolation',
+                'Immediate Outbox ACK execution in handle_post_broadcast',
             ],
             code_anchors=[
-                'jiuwenswarm/factory/lab_mailbox.py',
-                'jiuwenswarm/factory/lab_http.py',
-                'deploy/lab_agent/lab_loop_manager.py',
+                'jiuwenswarm/factory/spark_rsi/adapters/hw_gate.py',
+                'jiuwenswarm/factory/spark_rsi/adapters/api_routes.py',
             ],
-            handler=_handle_rsi_diagnosis_reply_to_lab,
+            handler=_handle_rsi_hard_stop,
         ),
     ]
 

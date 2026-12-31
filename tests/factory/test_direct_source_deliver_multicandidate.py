@@ -2,6 +2,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from jiuwenswarm.factory import lab_build, lab_manager, scheduler_direct
 from jiuwenswarm.factory.store import Store
 
@@ -22,7 +24,8 @@ def _init_repo(root: Path) -> tuple[str, str]:
     return base, tree
 
 
-def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize('shared_stock', [True, False])
+def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Path, monkeypatch, shared_stock):
     repo = tmp_path / 'repo'
     base, head_tree = _init_repo(repo)
     home = tmp_path / 'home'
@@ -48,18 +51,23 @@ def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Pat
                 ]
             },
         }
+        constraints = {'lab_delivery': 'custody'}
+        source = {'subpath': 'llama.cpp.git', 'pre_integration_commit': base}
+        if shared_stock:
+            constraints['shared_stock_policy'] = {'mode': 'reuse_compatible_or_measure_once', 'owner': 'lab_manager'}
+        else:
+            contract['correctness']['checks'][0]['applies_to'].remove('parent')
+            stock_tree = lab_build._git(repo, 'rev-parse', base + '^{tree}')
+            source['baseline_subject'] = dict(kind='source', identity=dict(base_commit=base, head_tree=stock_tree))
         store.create_task({
             'task_id': 't-multi',
             'objective': 'Multi-candidate direct custody test.',
             'contract_id': 'c-multi',
-            'constraints': {
-                'lab_delivery': 'custody',
-                'shared_stock_policy': {'mode': 'reuse_compatible_or_measure_once', 'owner': 'lab_manager'},
-            },
+            'constraints': constraints,
             'allowed_effects': ['workspace.read', 'workspace.write'],
             'target': 'bluezone-sm89',
             'budget': {'max_steps': 16},
-            'source': {'subpath': 'llama.cpp.git', 'pre_integration_commit': base},
+            'source': source,
         })
         store.put_artifact('t-multi', 'contract:c-multi', json.dumps(contract).encode('utf-8'), 'application/json', None)
         node = {

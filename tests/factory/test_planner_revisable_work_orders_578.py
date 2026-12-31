@@ -373,11 +373,21 @@ def test_578_acceptance_1_2_3_4_direct_delivery_isolation_build_reuse_and_stock_
         assert res['failed_combinations'] == 1  # Acceptance #1: bad combo isolated, healthy delivered!
         assert res['search_outcome']['outcome'] == 'completed'
         assert res['search_outcome']['qualified_winners'] == 2
-        pkg = json.loads(store.artifact_bytes('t-578', f"lab-package:{res['package_id']}"))
-        assert set(pkg['lab_task']['arms']) == {'stock', 'candidate-1', 'candidate-2'}
-        assert pkg['lab_task']['arms']['candidate-1']['subject'] == pkg['lab_task']['arms']['candidate-2']['subject']
-        assert pkg['lab_task']['arms']['candidate-1']['args'] != pkg['lab_task']['arms']['candidate-2']['args']
-        assert pkg['lab_task']['arms']['candidate-1']['subject'] != pkg['lab_task']['arms']['stock']['subject']
+        from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject
+        packages = [lm.mailbox.package(rid) for rid in res['request_ids']]
+        assert len(set(res['request_ids'])) == len(lm.mailbox.requests()) == 2
+        assert [pkg['package_id'] for pkg in packages] == res['package_ids']
+        assert [list(pkg['lab_task']['arms']) for pkg in packages] == [['candidate-1'], ['candidate-2']]
+        assert [native_source_subject(pkg) for pkg in packages] == ['candidate', 'candidate']
+        assert packages[0]['subjects'] == packages[1]['subjects']
+        assert packages[0]['subjects']['candidate']['identity']['head_tree'] == good_tree != base_tree
+        arms = [pkg['lab_task']['arms'] for pkg in packages]
+        assert arms[0]['candidate-1']['args'] != arms[1]['candidate-2']['args']
+        # A caller bypassing Scheduler still cannot execute both arms as one native build.
+        packed = copy.deepcopy(packages[0])
+        packed['lab_task']['arms'].update(arms[1])
+        with pytest.raises(SourceModelError, match='one source candidate'):
+            native_source_subject(packed)
 
         # Acceptance #4: Stock-identical candidate with no runtime/env flags MUST NOT be delivered as a candidate.
         manifest_stock_only = {

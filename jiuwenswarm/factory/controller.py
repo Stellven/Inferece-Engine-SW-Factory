@@ -448,6 +448,9 @@ class Controller:
         return snapshot
 
     def _reconcile(self, task_id):
+        from .spark_rsi import hooks as _spark_rsi_hooks
+        _spark_rsi_hooks.maybe_on_controller_checkpoint(self.home)
+        _spark_rsi_hooks.maybe_on_scheduler_checkpoint(self.store, task_id)
         for attempt in self._snapshot(task_id)['attempts']:
             if attempt['state'] in ACTIVE | {'unknown'}:
                 if attempt['kind'] == 'lab':

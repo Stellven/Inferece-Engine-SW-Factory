@@ -120,11 +120,15 @@ def record_tactic(store, task_id: str, tactic: dict) -> dict:
         evidence_ids=list(tactic.get('evidence_ids') or ()),
     )
     for key in ('target_profile', 'model_id', 'base_commit', 'kernel_bottleneck', 'gate_policy',
-                'candidate_request_id', 'quality_evidence_id'):
+                'candidate_request_id', 'quality_evidence_id', 'polarity', 'capsule_id'):
         if (value := tactic.get(key)) is not None:
             if not isinstance(value, str) or not value:
                 raise ValueError(f'{key} must be a nonempty identifier')
             entry[key] = value
+    if (ev_nodes := tactic.get('evidence_node_ids')) is not None:
+        if not isinstance(ev_nodes, (list, tuple)) or any(not isinstance(item, str) or not item for item in ev_nodes):
+            raise ValueError('evidence_node_ids must list nonempty node identifiers')
+        entry['evidence_node_ids'] = list(ev_nodes)
     if (gain := tactic.get('decode_gain_pct')) is not None:
         if type(gain) not in (float, int) or not math.isfinite(gain):
             raise ValueError('decode_gain_pct must be a finite matched decode gain')

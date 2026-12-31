@@ -1,0 +1,302 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.1.0",
+      "from_release": "d48acc6c7076d8489fcc4b11da52f49f505d95dfc348ebd1ac5fa671ba1b72da",
+      "from_commit": "18dd28763767f90af0df8c46c68af1067ae33e03",
+      "to_version": "1.2.0",
+      "to_release": "62bafde5dbbf88d44f26769632b7721558ca7ada8140624548f0f6656f52f1b4",
+      "changed_files": [
+        "CHECKER.md",
+        "GUIDE.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/quantized_matmul_kernel/component.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "6d867846b83b1ab6093e77e89ebe437745b9df6e",
+          "version": "1.1.0",
+          "release": "0eb18c678e982514e782bea760043da56f80f8c62d3a6323753067be78b3cabc"
+        },
+        {
+          "commit": "512636cce291c572073c0023fab0f49abb0ecfb2",
+          "version": "1.1.0",
+          "release": "e3c3ca084d3d20f1057058d18a75fd350568bb0e56e99e38f93198c755c7bb83"
+        }
+      ],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "cuda_decode_optimizer/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "2.0.0",
+      "to_release": "152a95f468a3e9544c86cdc63bda63d3ba14adbc98add554eca6c5a5e53608fd",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/cuda_decode_optimizer/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "between_kernel_fuser/cc.yaml",
+      "from_version": "1.2.0",
+      "from_release": "9b31aa68156d524122d9c16973c5b234834c63d8d76672891041fd4d99376fc4",
+      "from_commit": "ca31a17bf0096e97a4d2384b33ed8f667d163a40",
+      "to_version": "1.3.0",
+      "to_release": "90b6d10de39be2759d47cb46f46ebb537e018dadaf500c8f99ca234008a644b3",
+      "changed_files": [
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "cdr_wave_selector/cc.yaml",
+      "from_version": "1.1.0",
+      "from_release": "e9e43b2e3c443a355546467144ab4c7914d39e2db6f0796de47d5567deec1821",
+      "from_commit": "1a99dc1c1122431f94807bbd195a1b03999b9865",
+      "to_version": "1.2.0",
+      "to_release": "d8d09ba303f182807419f48343f7f4f3760f909e5f325b8a86143b661af5f867",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "cc.yaml",
+        "run.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "9ed6fc7b70a14c623c7b8d97adfe64d0f1714d24",
+          "version": "1.2.0",
+          "release": "bfe714cc5bff2c0fba0176155c36e36315e2d02e4bc0badd1ff79fa2fde133c6"
+        },
+        {
+          "commit": "3f467877229a736f77ff6783c1c2997b4ba7f14e",
+          "version": "1.2.0",
+          "release": "c368e04eb6513dd80532f759979252ec8e1131ff097db2fbd52c1d4cec76d93f"
+        }
+      ],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "engine_inspector/cc.yaml",
+      "from_version": "1.3.2",
+      "from_release": "9fe325a476f958f790c0afe2c29bade62c56fe370db845786b4ec2009097c2ae",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.3.3",
+      "to_release": "bf562e91cb25e36d1eb8eced7a96c55d45184a9ded89a2862af6fec052f5b291",
+      "changed_files": [
+        "CHECKER.md",
+        "cc.yaml",
+        "verify.py"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "29136dcadb8399e76af14c3a0ce71d3d323fb5a9",
+          "version": "1.3.2",
+          "release": "8d45f9387f60682f99a25124092f36405565235824284b74dcaca645a68c9757"
+        }
+      ],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.7",
+      "from_release": "f08684cf04c0af4a5cf9b469b9af4b4ffb2fdeceea4d7c84032a733416db4dfc",
+      "from_commit": "796520eb35ffd8ae2af0acaccfc0cdc2920c5cb1",
+      "to_version": "1.1.8",
+      "to_release": "a8563f6b3fc7bdca26ba3c2cdb842db5623eb0b98efd0f9f3a0351d8a0cf8f9d",
+      "changed_files": [
+        "LAB-MANAGER.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "859f442d66d0419e84d144076f56c0b17c841458",
+          "version": "1.1.7",
+          "release": "a2100140abbd4fc2884168d20b3d7a8f9e1597eff3cb9cd66e2fd8212741d74d"
+        },
+        {
+          "commit": "5720db74a9b1cffb4ee23e1c14f2d671783a4672",
+          "version": "1.1.5",
+          "release": "4c896ed8140d05699eaf5553f8db8515d8ddf2e63a61ff5be2fe37738bc23021"
+        }
+      ],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "profile_critical_path/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "3320d02fafc66879fd4671a3634144eb4f468bc9e8f9b9e10f36481849607ec4",
+      "from_commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+      "to_version": "1.0.1",
+      "to_release": "d40ce25243dbd3de8a4e19b0672e3fe0bc8ef38954fcb8ef53c82949933ba398",
+      "changed_files": [
+        "cc.yaml",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "speculative_verify/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "823ec6e4639fcfd41fee8a1fbd7c714157efe304114a2caf68ec2ac791e749a4",
+      "from_commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+      "to_version": "1.0.1",
+      "to_release": "180de69939d512401eddaf6ae2bbbcb5f7277f4311f9ae69094e6376ef8c49d1",
+      "changed_files": [
+        "cc.yaml",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "cuda_op_timer/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "c3694b36b5f7163216494d7e54c4d75d628c208a92b028a050df8b8d6d30fde5",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "draft_spec_decode/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "8bbba49c5bd6fad8d86c914749cb24a8b608f84c75cbb9499151f69dfab7e17c",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "kernel_variant_evolver/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "0097fddd2160797e00e4fbdd5df23001cf072857bb6629e3dd42bb9294355526",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "mamba_moe_fusion_methods/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "abdffc0a067f4ddd98d42af6ec7d9eafa43009b3c7d5ff77f00f5c3e54ee452f",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "moe_router_fusion_methods/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "807c900fccc7d748d59e1ffc3ccb345a580a6b3bb15251d5455d97c45d3c58d1",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "rmsnorm_epilogue_fusion_methods/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "347ef1680e0f79e2fe36a54b620249ee3ffa0054d600ce6860f1b4cef4fd00b8",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    },
+    {
+      "path": "speculative_decode_suite/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "b434176af000cb26a51ae10bddc321c0089372e119e578d1b1269b65a5f8d684",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "manifest.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Seal Spark GB10 SM121 upgraded capsules (quantized_matmul_kernel 1.2.0, cuda_decode_optimizer 2.0.0) and reconcile unpinned M2 capsules"
+    }
+  ]
+}

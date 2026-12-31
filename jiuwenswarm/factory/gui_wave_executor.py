@@ -913,6 +913,8 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
+        from .spark_rsi import hooks as _spark_rsi_hooks
+        _spark_rsi_hooks.maybe_on_wave_checkpoint(self.root, spec)
         with (self.root / f'.gui-wave-{wave}.lock').open('a') as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

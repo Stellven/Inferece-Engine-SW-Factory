@@ -42,6 +42,10 @@
       "kind": "tool",
       "for": "actor"
     },
+    "local_patch_check": {
+      "kind": "tool",
+      "for": "actor"
+    },
     "verify": {
       "kind": "tool",
       "for": "checker"

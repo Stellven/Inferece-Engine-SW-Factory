@@ -2297,6 +2297,7 @@ def test_wave_executor_cancel_logs_and_surfaces_abandon_dispatch_error(
             raise OSError('dispatcher queue db locked')
 
         monkeypatch.setattr(wave_exec, '_abandon_dispatch', boom_abandon)
+        monkeypatch.setattr(logging.getLogger('jiuwenswarm'), 'propagate', True)
 
         with caplog.at_level(logging.WARNING, logger='jiuwenswarm.factory.gui_wave_executor'):
             res = wave_exec.cancel(cid, grace_s=0.5)
